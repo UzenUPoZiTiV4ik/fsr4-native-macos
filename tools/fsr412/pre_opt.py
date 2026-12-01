@@ -85,11 +85,47 @@ def pre_tile(text):
         fill += f"""    threadgroup float fsr412DepthTile[{side * side}];
     fsr412DepthTile[fsr412LaneIndex] = r_depth.read(uint2(fsr412Coord), 0u).x;
 """
+        center_depth = re.search(
+            r"^( +)int2 (_\d+) = int2\(rint\((_\d+) \+ (_\d+)\)\);\n",
+            text,
+            re.M,
+        )
+        pix_expr = re.search(r"float2 (_\d+) = float2\(_\d+\);\n\s+float2 " + (re.escape(center_depth[3]) if center_depth else "_"), text)
+        if not center_depth or not pix_expr:
+            raise ValueError("Lite PRE depth dilation coordinates changed")
+        ind, p_vec, off_vec, pix_vec = center_depth[1], center_depth[3], center_depth[4], pix_expr[1]
+        scal_decls = (
+            f"{ind}const int fsr412DxM1 = int(rint((({pix_vec}.x - 1.0f) * {_FRAME}.inv_scale.x) + {off_vec}.x));\n"
+            f"{ind}const int fsr412Dx0 = int(rint({p_vec}.x + {off_vec}.x));\n"
+            f"{ind}const int fsr412DxP1 = int(rint((({pix_vec}.x + 1.0f) * {_FRAME}.inv_scale.x) + {off_vec}.x));\n"
+            f"{ind}const int fsr412DyM1 = int(rint((({pix_vec}.y - 1.0f) * {_FRAME}.inv_scale.y) + {off_vec}.y));\n"
+            f"{ind}const int fsr412Dy0 = int(rint({p_vec}.y + {off_vec}.y));\n"
+            f"{ind}const int fsr412DyP1 = int(rint((({pix_vec}.y + 1.0f) * {_FRAME}.inv_scale.y) + {off_vec}.y));\n"
+            f"{ind}int2 {center_depth[2]} = int2(fsr412Dx0, fsr412Dy0);\n"
+        )
+        text = text[:center_depth.start()] + scal_decls + text[center_depth.end():]
+        dx_map = {"-1.0": "fsr412DxM1", "0.0": "fsr412Dx0", "1.0": "fsr412DxP1"}
+        dy_map = {"-1.0": "fsr412DyM1", "0.0": "fsr412Dy0", "1.0": "fsr412DyP1"}
+
+        def replace_nbr(m):
+            ox = m[2]
+            oy = m[3] if m[3] is not None else m[2]
+            return f"{ind}int2 {m[1]} = int2({dx_map[ox]}, {dy_map[oy]});\n"
+
+        nbr_pat = re.compile(
+            rf"^{re.escape(ind)}int2 (_\d+) = int2\(rint\(\(\({re.escape(pix_vec)} \+ float2\((-?1\.0|0\.0)(?:, (-?1\.0|0\.0))?\)\) \* {_FRAME}\.inv_scale\) \+ {re.escape(off_vec)}\)\);\n",
+            re.M,
+        )
+        text, nbr_count = nbr_pat.subn(replace_nbr, text)
+        if nbr_count != 8:
+            raise ValueError(f"Lite PRE depth neighbor rint count changed: {nbr_count}")
         text = _DEPTH.sub(lambda tap: f"float4(fsr412DepthTile[fsr412PreIndex({tap[1]}, fsr412Origin)])", text)
     fill += "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    text = _COLOR.sub(lambda tap: f"float3(fsr412ColorTile[fsr412PreIndex(int2({tap[1]}, {tap[2]}), fsr412Origin)])", text)
+    text = _COLOR.sub(lambda tap: f"fsr412_pre_read(fsr412ColorTile, fsr412PreIndex(int2({tap[1]}, {tap[2]}), fsr412Origin))", text)
     helper = ("static inline uint fsr412PreIndex(int2 coord, int2 origin) {\n"
-              f"    const int2 cell = coord - origin;\n    return uint(cell.y * {side} + cell.x);\n}}\n\n")
+              f"    const int2 cell = coord - origin;\n    return uint(cell.y * {side} + cell.x);\n}}\n\n"
+              "static inline float3 fsr412_pre_read(threadgroup const packed_float3 *tile, uint index) {\n"
+              "    float3 value;\n    __builtin_memcpy(&value, &tile[index], sizeof(packed_float3));\n    return value;\n}\n\n")
     return text[:header.start()] + helper + text[header.start():header.end()] + fill + text[header.end():]
 
 

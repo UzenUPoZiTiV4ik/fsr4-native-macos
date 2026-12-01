@@ -13,7 +13,7 @@ except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from common.hlsl_parse import balanced_end
 
-REVISION = 4
+REVISION = 5
 
 _CT2D_PRODUCT = re.compile(
     r"reduce_add\(int4\(as_type<char4>\((_\d+)\)\) \* int4\(as_type<char4>\((_\d+)\[([^\]]+)\]\)\)\)")

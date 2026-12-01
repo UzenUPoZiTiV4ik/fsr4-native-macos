@@ -123,6 +123,9 @@ void check_post_tiles(fsr412::Runtime &runtime, id<MTLDevice> device, id<MTLComm
             encode(runtime,device,queue,plain,a,options,metal4);
             setenv("FSR4_LITE_POST_TILE","1",1);
             encode(runtime,device,queue,tiled,b,options,metal4);
+            const MTLPixelFormat expectedCache = mode ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
+            require(plain.preparedColor.pixelFormat == expectedCache && tiled.preparedColor.pixelFormat == expectedCache,
+                    "unexpected prepared color precision for Lite profile");
             if (mode && index == 1) require(tiled.skippedInference,"reuse POST was not exercised");
             std::printf("checking tiled POST mode=%u frame=%u\n",mode,index);
             compare(a.output,b.output,8,"tiled POST output",true);

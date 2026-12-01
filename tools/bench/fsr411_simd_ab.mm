@@ -4,7 +4,9 @@
 // B = exact Winograd. Both runtimes share textures, weights and caches and are
 // interleaved frame by frame (ABBA order), so power/clock changes affect both.
 // Also checks that A and B produce byte-identical output, history and state.
-// usage: fsr411_simd_ab ROOT [--rounds N] [--size RW RH UW UH] [--models lite,exact,lossy2]
+// --compare-root compares two SIMD shader revisions with Winograd enabled
+// in both. This mode needs prepared sessions in ROOT/build; only sources,
+// not model weights or the host runtime, differ between the two arms.
 #include "../../src/fsr41x/fsr412_runtime.h"
 #include "bench_gpu.h"
 #include <algorithm>
@@ -32,12 +34,14 @@ fsr411::Frame frame(const Inputs &in, id<MTLTexture> output, unsigned rw, unsign
 }
 
 int main(int argc, char **argv) { @autoreleasepool { try {
-    require(argc >= 2, "usage: fsr411_simd_ab ROOT [--rounds N] [--size RW RH UW UH] [--models lite,exact,lossy2]");
+    require(argc >= 2, "usage: fsr411_simd_ab ROOT [--compare-root OLD_ROOT] [--rounds N] [--size RW RH UW UH] [--models lite,exact,lossy2]");
     const std::string root = argv[1];
+    std::string compareRoot;
     unsigned rounds = 30, rw = 1000, rh = 648, uw = 1712, uh = 1112; std::string models = "lite,exact,lossy2";
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--rounds" && i+1 < argc) rounds = unsigned(std::stoul(argv[++i]));
+        if (a == "--compare-root" && i+1 < argc) compareRoot = argv[++i];
+        else if (a == "--rounds" && i+1 < argc) rounds = unsigned(std::stoul(argv[++i]));
         else if (a == "--size" && i+4 < argc) { rw = std::stoul(argv[++i]); rh = std::stoul(argv[++i]); uw = std::stoul(argv[++i]); uh = std::stoul(argv[++i]); }
         else if (a == "--models" && i+1 < argc) models = argv[++i];
         else throw std::runtime_error("unknown option " + a);
@@ -47,8 +51,9 @@ int main(int argc, char **argv) { @autoreleasepool { try {
     const auto inputs = bench::inputs(dev, rw, rh, 0x41a8u, true);
     // Variant A must load its sessions while Winograd is disabled; the runtime
     // caches its device decision on the first SIMD library load.
-    setenv("FSR4_SIMD_WINOGRAD", "0", 1);
-    fsr411::Runtime direct(dev, root, root + "/build");
+    if (compareRoot.empty()) setenv("FSR4_SIMD_WINOGRAD", "0", 1);
+    else unsetenv("FSR4_SIMD_WINOGRAD");
+    fsr411::Runtime direct(dev, compareRoot.empty() ? root : compareRoot, root + "/build");
     struct Model { std::string name; bool lite; fsr411::Profile profile; };
     std::vector<Model> list;
     for (const auto &m : std::vector<Model>{{"lite",true,fsr411::Profile::Int8Lite},{"exact",false,fsr411::Profile::Exact},
@@ -66,7 +71,9 @@ int main(int argc, char **argv) { @autoreleasepool { try {
     for (size_t i = 0; i < list.size(); ++i) {
         auto &s = states[i];
         if (list[i].lite) s.options = fsr412::Options(); else s.options.profile = list[i].profile;
-        s.options.backend = fsr411::Backend::Simd; s.options.allowCompile = true; s.options.optimize = 1;
+        s.options.backend = fsr411::Backend::Simd;
+        s.options.allowCompile = compareRoot.empty();
+        s.options.optimize = 1;
         for (unsigned v = 0; v < 2; ++v) s.output[v] = texture(dev, MTLPixelFormatRGBA16Float, uw, uh);
         encode(direct, s, 0, 0); // loads A's sessions (direct 3x3)
         require(s.view[0].backendLabel == "int8-simd", "SIMD backend not selected");
@@ -97,8 +104,16 @@ int main(int argc, char **argv) { @autoreleasepool { try {
             && readback(queue,s.view[0].recurrent,4) == readback(queue,s.view[1].recurrent,4);
         identical &= same;
         const double a = median(s.neural[0]), b = median(s.neural[1]);
-        std::printf("%-6s neural frame median: direct %.3f ms, winograd %.3f ms, paired %+.1f%% (%zu pairs); reused %zu; output/history/recurrent %s\n",
-                    list[i].name.c_str(), a, b, (median(s.ratio)-1)*100, s.ratio.size(), s.reused[0].size(), same ? "IDENTICAL" : "DIFFER");
+        const char *first = compareRoot.empty() ? "direct" : "before";
+        const char *second = compareRoot.empty() ? "winograd" : "after";
+        std::printf("%-6s neural frame median: %s %.3f ms, %s %.3f ms, paired %+.1f%% (%zu pairs); reused %zu; output/history/recurrent %s\n",
+                    list[i].name.c_str(), first, a, second, b, (median(s.ratio)-1)*100, s.ratio.size(), s.reused[0].size(), same ? "IDENTICAL" : "DIFFER");
+        if (!compareRoot.empty()) {
+            [rows addObject:@{@"model":fsr411::ns(list[i].name), @"before_ms":numbers(s.neural[0]),
+                @"after_ms":numbers(s.neural[1]), @"before_median_ms":@(a), @"after_median_ms":@(b),
+                @"paired_change_percent":@((median(s.ratio)-1)*100), @"byte_identical":@(same)}];
+            continue;
+        }
         [rows addObject:@{@"model":fsr411::ns(list[i].name),@"neural_direct_ms":numbers(s.neural[0]),@"neural_winograd_ms":numbers(s.neural[1]),
             @"reused_direct_ms":numbers(s.reused[0]),@"reused_winograd_ms":numbers(s.reused[1]),
             @"neural_direct_median_ms":@(a),@"neural_winograd_median_ms":@(b),
@@ -106,6 +121,7 @@ int main(int argc, char **argv) { @autoreleasepool { try {
     }
     NSDictionary *report = @{@"device":dev.name,@"scope":@"full frame command buffer, forced SIMD, interleaved in one process",
         @"render":@[@(rw),@(rh)],@"output":@[@(uw),@(uh)],@"rounds":@(rounds),
+        @"shader_compare_root":fsr411::ns(compareRoot),
         @"low_power_mode":@(NSProcessInfo.processInfo.lowPowerModeEnabled),
         @"thermal_state_end":@(NSProcessInfo.processInfo.thermalState),@"models":rows};
     NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];

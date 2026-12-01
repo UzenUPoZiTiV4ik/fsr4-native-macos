@@ -135,6 +135,59 @@ inline float4 bounds8x8(threadgroup const float4 *rows, uint quadrant) {
 }
 """
 
+# V.B20 SPIR-V emits a +/-2 ULP float search loop and 64-bit integer shift-divide
+# loops for resolution ratios; Metal's precise::divide matches all 4M pairs bit-for-bit.
+ULP_DIVIDE = re.compile(
+    r"(?P<i> +)float (?P<out>_\d+);\n"
+    r"(?P=i)do\n(?P=i)\{\n"
+    r"(?P=i)    float _\d+ = (?P<x>[^;\n]+) / (?P<y>[^;\n]+);\n"
+    r"(?P=i)    bool _\d+;\n"
+    r"(?P=i)    if \([^)]+ == 0\.0\).*?int _\d+ = -2;.*?"
+    r"\n(?P=i)\} while\(false\);",
+    re.S,
+)
+
+UMSB_RATIO = re.compile(
+    r"(?P<i> +)float (?P<out>_\d+);\n"
+    r"(?P=i)do\n(?P=i)\{\n"
+    r"(?P=i)    if \((?P<a>[^\n=]+) == (?P<b>[^)\n]+)\)\n"
+    r"(?P=i)    \{\n"
+    r"(?P=i)        (?P=out) = 1\.0;\n"
+    r"(?P=i)        break;\n"
+    r"(?P=i)    \}\n"
+    r"(?P=i)    int _\d+ = \(24 \+ int\(spvFindUMSB\((?P=b)\)\)\) - int\(spvFindUMSB\((?P=a)\)\);.*?"
+    r"\n(?P=i)\} while\(false\);",
+    re.S,
+)
+
+BANK_ROUND = re.compile(
+    r"(?P<i> +)float (?P<f>_\d+) = floor\((?P<src>[^;]+) \+ 0\.5\);\n"
+    r"(?P=i)bool (?P<cnd>_\d+);\n"
+    r"(?P=i)if \(\((?P=f) - (?P=src)\) == 0\.5\)\n"
+    r"(?P=i)\{\n"
+    r"(?P=i)    (?P=cnd) = fmod\((?P=f), 2\.0\) != 0\.0;\n"
+    r"(?P=i)\}\n"
+    r"(?P=i)else\n"
+    r"(?P=i)\{\n"
+    r"(?P=i)    (?P=cnd) = false;\n"
+    r"(?P=i)\}\n"
+    r"(?P=i)float (?P<out>_\d+);\n"
+    r"(?P=i)if \((?P=cnd)\)\n"
+    r"(?P=i)\{\n"
+    r"(?P=i)    (?P=out) = (?P=f) - 1\.0;\n"
+    r"(?P=i)\}\n"
+    r"(?P=i)else\n"
+    r"(?P=i)\{\n"
+    r"(?P=i)    (?P=out) = (?P=f);\n"
+    r"(?P=i)\}",
+)
+
+def simplify_portable_math(msl):
+    msl = ULP_DIVIDE.sub(r"\g<i>float \g<out> = precise::divide(\g<x>, \g<y>);", msl)
+    msl = UMSB_RATIO.sub(r"\g<i>float \g<out> = precise::divide(float(\g<a>), float(\g<b>));", msl)
+    msl = BANK_ROUND.sub(r"\g<i>float \g<out> = rint(\g<src>);", msl)
+    return msl
+
 TRUST_TAIL = Template("""
         const uint2 xy = gl_LocalInvocationID.xy;
         const uint strip = xy.y / 2;
@@ -153,18 +206,30 @@ TRUST_TAIL = Template("""
             colorRows[part] = colorSum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 4) {
-            const uint2 pos = gl_WorkGroupID.xy * 2 + uint2(tid % 2, tid / 2);
-            if (pos.x < params._m40 && pos.y < params._m41) {
-                const uint index = (params._m41 + pos.y) * params._m40 + pos.x;
-                const float4 b = bounds8x8(boundsRows, tid);
-                (*spvDescriptorSet0.$bounds_out)._m0[index] = b;
-                if (params._m43) {
+        // Quadrants live in lanes 0..3 of simdgroup 0; run simd_max/simd_any uniformly
+        // across all 32 lanes of simdgroup 0 so each group issues at most one global atomic.
+        if (tid < 32u) {
+            bool inBounds = false;
+            float localPeak = 0.0f;
+            if (tid < 4u) {
+                const uint2 pos = gl_WorkGroupID.xy * 2 + uint2(tid % 2, tid / 2);
+                inBounds = pos.x < params._m40 && pos.y < params._m41;
+                if (inBounds) {
+                    const uint index = (params._m41 + pos.y) * params._m40 + pos.x;
+                    const float4 b = bounds8x8(boundsRows, tid);
+                    (*spvDescriptorSet0.$bounds_out)._m0[index] = b;
+                    if (params._m42) (*spvDescriptorSet0.$copy_out)._m0[index] = b;
                     const float2 peak = precise::max(abs(b.xy), abs(b.zw));
-                    atomic_fetch_max_explicit((device atomic_uint*)&(*spvDescriptorSet0.$peak_out)._m0[0],
-                                              as_type<uint>(precise::max(peak.x, peak.y)), memory_order_relaxed);
+                    localPeak = precise::max(peak.x, peak.y);
                 }
-                if (params._m42) (*spvDescriptorSet0.$copy_out)._m0[index] = b;
+            }
+            if (params._m43) {
+                const float peakMax = simd_max(localPeak);
+                const bool anyBounds = simd_any(inBounds);
+                if (tid == 0u && anyBounds) {
+                    atomic_fetch_max_explicit((device atomic_uint*)&(*spvDescriptorSet0.$peak_out)._m0[0],
+                                              as_type<uint>(peakMax), memory_order_relaxed);
+                }
             }
         }
         if (tid == 0) {
@@ -215,6 +280,25 @@ def trust_half(body, linear):
     body, count = quotient.subn(r"\g<i>float \g<out> = precise::divide(\g<x>, \g<y>);", body)
     if count != 6:
         raise ValueError("unexpected lowband divide count")
+    # Remove the redundant second identical finite/NaN check on the sampled motion/depth
+    # inside the 4-pixel loop, and hoist invariant flow-resolution ratios out of the loop.
+    dup_mv = re.compile(
+        r"(float2 (?P<v>_\d+) = select\(float2\(0\.0\), _\d+\.xy, bool2\(_\d+\)\);)\n"
+        r"(?P<i> +)float _\d+ = (?P=v)\.x;\n"
+        r"(?P=i)bool _\d+;\n(?P=i)if \(\(as_type<uint>.*?"
+        r"float2 (?P<dst>_\d+) = spvFMul\(select\(float2\(0\.0\), (?P=v), bool2\(_\d+\)\),",
+        re.S,
+    )
+    body = dup_mv.sub(r"\1\n\g<i>float2 \g<dst> = spvFMul(\g<v>,", body, count=1)
+    dup_z = re.compile(
+        r"(float (?P<z>_\d+) = _\d+\.x;\n(?P<i> +)float (?P<z1>_\d+);\n"
+        r"(?P=i)if \(\(as_type<uint>\((?P=z)\).*?\n(?P=i)\}\n"
+        r"(?P=i)else\n(?P=i)\{.*?\n(?P=i)\})\n"
+        r"(?P=i)float (?P<z2>_\d+);\n(?P=i)if \(\(as_type<uint>\((?P=z1)\).*?\n(?P=i)\}\n"
+        r"(?P=i)else\n(?P=i)\{.*?\n(?P=i)\}",
+        re.S,
+    )
+    body = dup_z.sub(r"\1\n\g<i>float \g<z2> = \g<z1>;", body, count=1)
     body = replace_region(body, "    threadgroup", "    do\n", """    threadgroup float4 boundsRows[16];
     threadgroup float2 depthRows[8];
     threadgroup packed_float3 flowRows[32];
@@ -290,4 +374,5 @@ def optimize(msl, reflection):
                 body = pair_inputs(body)
             else:
                 body = trust_half(body, key == TRUST_LINEAR)
-    return qualify_readonly(head + "kernel void " + signature + "{" + body)
+    result = simplify_portable_math(head + "kernel void " + signature + "{" + body)
+    return qualify_readonly(result)

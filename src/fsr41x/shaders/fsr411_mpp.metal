@@ -85,7 +85,7 @@ __attribute__((always_inline)) inline uint quantize_cnb_intermediate(int4 acc, i
 // expansion reads all a1 before a2 replaces it. Both matrix products complete
 // before the next stage writes the shared activation allocation.
 template <int TW, int TH, int SG = 4>
-__attribute__((always_inline)) inline void conv3x3(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline void conv3x3(device uchar *scratch, device const uchar *weights,
                     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, threadgroup int *acc, uint2 group, uint bank = 0) {
     auto input = tensor<device int8_t, dextents<int32_t, 4>, tensor_inline>(
         (device int8_t *)(scratch + fsr411::tensor_address(p.input, 0, 0, bank * 16u)),
@@ -142,7 +142,7 @@ __attribute__((always_inline)) inline void pointwise(threadgroup int8_t *activat
 namespace fsr411_gpu {
 template <uint TW, uint TH, uint SG>
 __attribute__((always_inline)) inline void cnb(
-    device uchar *scratch, device uchar *weights,
+    device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, threadgroup uint *activation,
     threadgroup int *acc, uint2 group, uint tid) {
     static_assert(SG == 1 || SG == 2 || SG == 4, "CNB needs one, two or four SIMD32 groups");
@@ -191,7 +191,7 @@ __attribute__((always_inline)) inline void cnb(
 } // namespace fsr411_gpu
 
 #define FSR411_CNB(NAME, TW, TH, SG) \
-kernel void NAME(device uchar *scratch [[buffer(0)]], device uchar *weights [[buffer(1)]], \
+kernel void NAME(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]], \
                  constant fsr411::PassParams &raw [[buffer(2)]], \
                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
     FSR411_LOCAL_PARAMS; \
@@ -208,7 +208,7 @@ FSR411_CNB(fsr411_cnb_32x1_sg1, 32, 1, 1)
 
 namespace fsr411_gpu {
 template <uint CIN, uint COUT, uint T>
-__attribute__((always_inline)) inline void downsample(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline void downsample(device uchar *scratch, device const uchar *weights,
                         FSR411_PARAMS_ADDRESS fsr411::PassParams &p, threadgroup int8_t *a,
                         threadgroup int *acc, uint2 group, uint tid) {
     constexpr uint K = 4u * CIN, CH = CIN / 16u;
@@ -236,7 +236,7 @@ __attribute__((always_inline)) inline void downsample(device uchar *scratch, dev
 } // namespace fsr411_gpu
 
 #define FSR411_DOWNSAMPLE(NAME, CIN, COUT, T) \
-kernel void NAME(device uchar *scratch [[buffer(0)]], device uchar *weights [[buffer(1)]], \
+kernel void NAME(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]], \
                  constant fsr411::PassParams &raw [[buffer(2)]], \
                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
     FSR411_LOCAL_PARAMS; \
@@ -256,7 +256,7 @@ __attribute__((always_inline)) inline int4 read_pixel(device uchar *scratch, fsr
 }
 
 template <uint NF, uint TW, uint TH, bool SPLIT_ROWS, uint SG = 4>
-__attribute__((always_inline)) inline void fnb_core(device uchar *scratch, device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p,
+__attribute__((always_inline)) inline void fnb_core(device uchar *scratch, device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p,
                       threadgroup int8_t *a, threadgroup int *acc, uint2 group, uint tid) {
     constexpr uint T = TW * TH;
     for (uint bank = 0; bank < NF / 32u; ++bank) {
@@ -293,7 +293,7 @@ __attribute__((always_inline)) inline void fnb_core(device uchar *scratch, devic
 }
 
 template <uint NF, uint TW, uint TH, bool UPSAMPLE, uint SG = 4>
-__attribute__((always_inline)) inline void fnb(device uchar *scratch, device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p,
+__attribute__((always_inline)) inline void fnb(device uchar *scratch, device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p,
                  threadgroup int8_t *a, threadgroup int *acc, uint2 group, uint tid) {
     constexpr uint T = TW * TH;
     constexpr bool SPLIT_ROWS = NF == 32u && T == 64u && !UPSAMPLE && SG == 4u;
@@ -330,7 +330,7 @@ __attribute__((always_inline)) inline void fnb(device uchar *scratch, device uch
 } // namespace fsr411_gpu
 
 #define FSR411_FNB(NAME, NF, TW, TH, UPSAMPLE, SG) \
-kernel void NAME(device uchar *scratch [[buffer(0)]], device uchar *weights [[buffer(1)]], \
+kernel void NAME(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]], \
                  constant fsr411::PassParams &raw [[buffer(2)]], \
                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
     FSR411_LOCAL_PARAMS; \
@@ -402,7 +402,7 @@ __attribute__((always_inline)) inline bool matching_layout(thread Source &src, t
 
 template <uint I, uint COUNT, bool RELU, class Source, class Destination>
 __attribute__((always_inline)) inline void quantize_into(thread Source &src, thread Destination &dst,
-    device uchar *weights, uint bias_offset, fsr411::Epilogue q, uint target_offset = 0, uint bias_channel = 0) {
+    device const uchar *weights, uint bias_offset, fsr411::Epilogue q, uint target_offset = 0, uint bias_channel = 0) {
     const auto c = src.get_multidimensional_index(I);
     const int4 accumulator(src[I], src[I + 1u], src[I + 2u], src[I + 3u]);
     const int4 bias = fsr411_gpu::load_bias(weights, bias_offset, uint(c[0]) + bias_channel);
@@ -417,7 +417,7 @@ __attribute__((always_inline)) inline void quantize_into(thread Source &src, thr
 
 template <uint I, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
 __attribute__((always_inline)) inline void store_scalar(thread Result &result, device uchar *scratch,
-    device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     if (result.is_valid_element(I)) {
         const auto c = result.get_multidimensional_index(I);
         const uint raw_channel = uint(c[0]), ix = group.x * TW + uint(c[1]) % TW, iy = group.y * TH + uint(c[1]) / TW;
@@ -441,7 +441,7 @@ __attribute__((always_inline)) inline void store_scalar(thread Result &result, d
 
 template <uint I, uint COUNT, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
 __attribute__((always_inline)) inline void store_result(thread Result &result, device uchar *scratch,
-    device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     const auto c0 = result.get_multidimensional_index(I);
     const auto c1 = result.get_multidimensional_index(I + 1u);
     const auto c2 = result.get_multidimensional_index(I + 2u);
@@ -507,7 +507,7 @@ __attribute__((always_inline)) inline bool matching_layout(thread Source &src, t
 
 template <uint I, uint COUNT, uint TW, uint TH, class Source, class Destination>
 __attribute__((always_inline)) inline void quantize_first_into(thread Source &src, thread Destination &dst,
-    device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     const auto c = src.get_multidimensional_index(I);
     const uint x = group.x * TW + uint(c[1]), y = group.y * TH + uint(c[2]);
     const int4 accumulator(src[I],src[I+1u],src[I+2u],src[I+3u]);
@@ -518,7 +518,7 @@ __attribute__((always_inline)) inline void quantize_first_into(thread Source &sr
 }
 
 template <uint TW = 32, uint TH = 1>
-__attribute__((always_inline)) inline bool cnb(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline bool cnb(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     constexpr uint T = TW * TH;
     constexpr auto expansion_descriptor = matmul2d_descriptor(T, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply);
@@ -566,7 +566,7 @@ __attribute__((always_inline)) inline bool cnb(device uchar *scratch, device uch
 // Fallback entries: the chain itself uses no threadgroup storage; on a failed
 // layout check the established SG1 kernel runs on these shared buffers.
 #define FSR411_COOP_CHAIN(NAME, CHAIN, FALLBACK) \
-kernel void NAME(device uchar *scratch [[buffer(0)]], device uchar *weights [[buffer(1)]], \
+kernel void NAME(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]], \
     constant fsr411::PassParams &raw [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]) { \
     FSR411_LOCAL_PARAMS; \
@@ -633,7 +633,7 @@ __attribute__((always_inline)) inline void load_bypass(thread Destination &dst, 
 
 template <uint I, uint TW, uint TH, uint NF, class Source, class Destination>
 __attribute__((always_inline)) inline void residual_into(thread Source &src, thread Destination &dst,
-    device uchar *scratch, device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    device uchar *scratch, device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     const auto c = src.get_multidimensional_index(I);
     const uint channel = uint(c[0]), x = group.x * TW + uint(c[1]) % TW, y = group.y * TH + uint(c[1]) / TW;
     const int4 accumulator(src[I], src[I + 1u], src[I + 2u], src[I + 3u]);
@@ -648,7 +648,7 @@ __attribute__((always_inline)) inline void residual_into(thread Source &src, thr
 }
 
 template <bool UPSAMPLE, uint TW = 16, uint TH = 1, uint NF = 32>
-__attribute__((always_inline)) inline bool fnb(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline bool fnb(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     static_assert(NF == 32u || NF == 64u, "Only imported NF32/NF64 blocks are supported");
     constexpr uint T = TW * TH, C = T * NF / 32u;
@@ -751,7 +751,7 @@ __attribute__((always_inline)) inline void load_input(thread Tensor &value, devi
 
 template <uint I, uint COUNT, uint COUT, uint TW, uint TH, class Tensor>
 __attribute__((always_inline)) inline void store_result(thread Tensor &value, device uchar *scratch,
-    device uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     const auto c = value.get_multidimensional_index(I);
     const uint channel = uint(c[0]), pixel = uint(c[1]);
     const uint x = group.x * TW + pixel % TW, y = group.y * TH + pixel / TW;
@@ -765,7 +765,7 @@ __attribute__((always_inline)) inline void store_result(thread Tensor &value, de
 }
 
 template <uint CIN, uint COUT, uint TW, uint TH = 1>
-__attribute__((always_inline)) inline bool downsample(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline bool downsample(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     constexpr uint T = TW * TH, K = 4u * CIN;
     constexpr auto descriptor = matmul2d_descriptor(T, COUT, K, false, false, false, matmul2d_descriptor::mode::multiply);
@@ -1012,7 +1012,7 @@ __attribute__((always_inline)) inline void store_fast(thread Result &result, dev
 }
 
 template <uint TW, uint TH>
-__attribute__((always_inline)) inline void cnb(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline void cnb(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     constexpr uint T = TW * TH;
     constexpr auto expansion_descriptor = matmul2d_descriptor(T, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply);
@@ -1060,7 +1060,7 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device uch
 }
 
 template <bool UPSAMPLE, uint TW, uint TH, uint NF>
-__attribute__((always_inline)) inline void fnb(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline void fnb(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     static_assert(NF == 32u || NF == 64u, "Only imported NF32/NF64 blocks are supported");
     constexpr uint T = TW * TH;
@@ -1170,7 +1170,7 @@ __attribute__((always_inline)) inline void ds_store_fast(thread Tensor &value, d
 }
 
 template <uint CIN, uint COUT, uint TW, uint TH = 1>
-__attribute__((always_inline)) inline void downsample(device uchar *scratch, device uchar *weights,
+__attribute__((always_inline)) inline void downsample(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
     constexpr uint T = TW * TH;
     constexpr uint K = 4u * CIN;
@@ -1283,7 +1283,7 @@ __attribute__((always_inline)) inline bool probe_ds(device uchar *dummy) {
 // established entry points above for old caches, unverified devices/toolchains
 // and the explicit opt-out.
 #define FSR411_COOP_FAST(NAME, ...) \
-kernel void NAME(device uchar *scratch [[buffer(0)]], device uchar *weights [[buffer(1)]], \
+kernel void NAME(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]], \
     constant fsr411::PassParams &raw [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]]) { \
     FSR411_LOCAL_PARAMS; __VA_ARGS__; \
 }

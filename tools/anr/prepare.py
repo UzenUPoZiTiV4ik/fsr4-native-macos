@@ -250,6 +250,51 @@ inline float apply_epilogue(float v, float res, uint flags, float alpha) {
     return v;
 }
 
+inline void conv_packed_scalar_fallback(constant spvDescriptorSetBuffer0& ds,
+                                        uint3 gid,
+                                        uint tid) {
+    const ConvParams p = *ds.m_12;
+    const uint batchIdx = gid.z / p.cBlocks;
+    const uint ocBase = (gid.z % p.cBlocks) * 16u;
+    const uint oyBase = gid.y * 8u;
+    const uint oxBase = gid.x * 32u;
+    const device half *inBase = ds.m_11 + size_t(batchIdx) * p.inH * p.inW * p.Cin;
+    const device half *resBase = ds.m_6 + size_t(batchIdx) * p.outH * p.outW * p.Cout;
+    device half *outBase = ds.m_7 + size_t(batchIdx) * p.outH * p.outW * p.Cout;
+    const bool inLrelu = (p.flags & 1u) != 0u;
+    const bool hasRes = (p.flags & 4u) != 0u;
+    const half hAlpha = half(p.lreluAlpha);
+
+    for (uint pix = tid; pix < 32u * 8u; pix += 128u) {
+        const uint ox = oxBase + (pix & 31u);
+        const uint oy = oyBase + (pix >> 5u);
+        if (ox >= p.outW || oy >= p.outH) continue;
+        for (uint ocLocal = 0; ocLocal < 16u; ++ocLocal) {
+            const uint oc = ocBase + ocLocal;
+            if (oc >= p.Cout) break;
+            float acc = 0.0f;
+            for (uint ic = 0; ic < p.Cin; ++ic) {
+                for (uint ky = 0; ky < p.K; ++ky) {
+                    for (uint kx = 0; kx < p.K; ++kx) {
+                        const int iy = int(oy * p.stride) - int(p.padH) + int(ky);
+                        const int ix = int(ox * p.stride) - int(p.padW) + int(kx);
+                        if (iy < 0 || iy >= int(p.inH) || ix < 0 || ix >= int(p.inW)) continue;
+                        half input = inBase[(size_t(iy) * p.inW + uint(ix)) * p.Cin + ic];
+                        if (inLrelu && input < half(0.0h)) input *= hAlpha;
+                        const uint tap = ky * p.K + kx;
+                        const half weight = ds.m_5[(tap * p.Cin + ic) * p.Cout + oc];
+                        acc += float(input) * float(weight);
+                    }
+                }
+            }
+            const size_t outIndex = (size_t(oy) * p.outW + ox) * p.Cout + oc;
+            const float residual = hasRes ? float(resBase[outIndex]) : 0.0f;
+            acc += ds.m_8[oc];
+            outBase[outIndex] = half(apply_epilogue(acc, residual, p.flags, p.lreluAlpha));
+        }
+    }
+}
+
 kernel void __ENTRY_NAME__(
     constant spvDescriptorSetBuffer0& ds [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
@@ -263,24 +308,31 @@ kernel void __ENTRY_NAME__(
     const uint oyBase = gid.y * 8u;
     const uint oxBase = gid.x * 32u;
     const uint tid = lid.y * 64u + lid.x;
-    const uint tileH = 7u + p.K;
-    const uint tileW = 31u + p.K;
-    const uint totalPix = tileH * tileW;
+    // The vector loads cover a full 16-channel block, including the last one.
+    if (p.K != 3u || p.Cout != 16u || p.stride != 1u || p.Cin == 0u || (p.Cin % 16u) != 0u) {
+        conv_packed_scalar_fallback(ds, gid, tid);
+        return;
+    }
+    constexpr uint tileH = 10u;
+    constexpr uint tileW = 34u;
+    constexpr uint totalPix = tileH * tileW;
+    constexpr uint taps = 9u;
     const int iy0 = int(oyBase) - int(p.padH);
     const int ix0 = int(oxBase) - int(p.padW);
     const bool inLrelu = (p.flags & 1u) != 0u;
     const half hAlpha = half(p.lreluAlpha);
-    const uint taps = p.K * p.K;
 
     threadgroup union {
         struct {
-            half in[340 * 16];
-            half w[9 * 16 * 16];
+            uint4 in[680];
+            uint4 w[288];
         } stage;
-        float out[4 * 32 * 16];
+        float out[4 * 2 * 32 * 16];
     } tg;
 
     const device half *inBase = ds.m_11 + size_t(batchIdx) * p.inH * p.inW * p.Cin;
+    threadgroup half *stageIn = (threadgroup half *)tg.stage.in;
+    threadgroup half *stageW = (threadgroup half *)tg.stage.w;
     constexpr auto descMul = matmul2d_descriptor(32, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply);
     constexpr auto descMac = matmul2d_descriptor(32, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descMul, execution_simdgroup> mmFirst;
@@ -290,70 +342,165 @@ kernel void __ENTRY_NAME__(
     using WTensor  = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>;
     auto acc0 = mmAcc.template get_destination_cooperative_tensor<InTensor, WTensor, float>();
     auto acc1 = mmAcc.template get_destination_cooperative_tensor<InTensor, WTensor, float>();
-    bool firstTap = true;
 
-    for (uint icBase = 0; icBase < p.Cin; icBase += 16u) {
-        for (uint idx = tid; idx < totalPix * 2u; idx += 128u) {
-            const uint pix = idx >> 1u;
-            const uint half8 = idx & 1u;
-            const uint ty = pix / tileW;
-            const uint tx = pix % tileW;
-            const int iy = iy0 + int(ty);
-            const int ix = ix0 + int(tx);
-            half4 v0 = half4(0.0h), v1 = half4(0.0h);
-            if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
-                const device half *src = inBase + ((size_t(iy) * p.inW + uint(ix)) * p.Cin + icBase + half8 * 8u);
-                v0 = *(const device half4 *)(src);
-                v1 = *(const device half4 *)(src + 4);
-                if (inLrelu) {
+    const uint r0 = simd_id * 2u;
+    const uint r1 = r0 + 1u;
+
+    if (p.Cin == 16u) {
+        // Fast path for Cin==16 (5 of 6 dispatches): single tile load, no icBase loop,
+        // no firstTap branch, and no trailing loop barrier.
+        if (inLrelu) {
+            #pragma clang loop unroll(full)
+            for (uint step = 0; step < 6u; ++step) {
+                const uint idx = tid + step * 128u;
+                if (idx >= totalPix * 2u) continue;
+                const uint pix = idx >> 1u;
+                const uint ty = pix / tileW;
+                const uint tx = pix % tileW;
+                const int iy = iy0 + int(ty);
+                const int ix = ix0 + int(tx);
+                uint4 packed = uint4(0);
+                if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
+                    const uint offIn = ((uint(iy) * p.inW + uint(ix)) * 16u) + ((idx & 1u) * 8u);
+                    packed = *(const device uint4 *)(inBase + offIn);
+                    half4 v0 = as_type<half4>(packed.xy);
+                    half4 v1 = as_type<half4>(packed.zw);
                     v0 = select(v0, v0 * hAlpha, v0 < half4(0.0h));
                     v1 = select(v1, v1 * hAlpha, v1 < half4(0.0h));
+                    packed.xy = as_type<uint2>(v0);
+                    packed.zw = as_type<uint2>(v1);
                 }
+                tg.stage.in[idx] = packed;
             }
-            threadgroup half *dst = tg.stage.in + pix * 16u + half8 * 8u;
-            *(threadgroup half4 *)(dst) = v0;
-            *(threadgroup half4 *)(dst + 4) = v1;
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint step = 0; step < 6u; ++step) {
+                const uint idx = tid + step * 128u;
+                if (idx >= totalPix * 2u) continue;
+                const uint pix = idx >> 1u;
+                const uint ty = pix / tileW;
+                const uint tx = pix % tileW;
+                const int iy = iy0 + int(ty);
+                const int ix = ix0 + int(tx);
+                uint4 packed = uint4(0);
+                if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
+                    const uint offIn = ((uint(iy) * p.inW + uint(ix)) * 16u) + ((idx & 1u) * 8u);
+                    packed = *(const device uint4 *)(inBase + offIn);
+                }
+                tg.stage.in[idx] = packed;
+            }
         }
         for (uint idx = tid; idx < taps * 32u; idx += 128u) {
             const uint row16 = idx >> 1u;
             const uint half8 = (idx & 1u) * 8u;
-            const uint tap = row16 >> 4u;
-            const uint ic = row16 & 15u;
-            half4 w0 = half4(0.0h), w1 = half4(0.0h);
+            uint4 packedWeights = uint4(0);
             if (ocBase + half8 < p.Cout) {
-                const device half *wsrc = ds.m_5 + ((tap * p.Cin + icBase + ic) * p.Cout + ocBase + half8);
-                w0 = *(const device half4 *)(wsrc);
-                w1 = *(const device half4 *)(wsrc + 4);
+                packedWeights = *(const device uint4 *)(ds.m_5 + row16 * 16u + ocBase + half8);
             }
-            threadgroup half *wdst = tg.stage.w + row16 * 16u + half8;
-            *(threadgroup half4 *)(wdst) = w0;
-            *(threadgroup half4 *)(wdst + 4) = w1;
+            tg.stage.w[idx] = packedWeights;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint r0 = simd_id * 2u;
-        const uint r1 = r0 + 1u;
-        for (uint ky = 0; ky < p.K; ++ky) {
-            for (uint kx = 0; kx < p.K; ++kx) {
-                const uint tap = ky * p.K + kx;
-                WTensor wT(tg.stage.w + tap * 256u, extents<int32_t, 16, 16>());
-                InTensor inT0(tg.stage.in + ((r0 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
-                InTensor inT1(tg.stage.in + ((r1 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
-                if (firstTap) {
-                    mmFirst.run(inT0, wT, acc0);
-                    mmFirst.run(inT1, wT, acc1);
-                    firstTap = false;
-                } else {
-                    mmAcc.run(inT0, wT, acc0);
-                    mmAcc.run(inT1, wT, acc1);
+        #pragma clang loop unroll(full)
+        for (uint tap = 0; tap < 9u; ++tap) {
+            const uint ky = tap / 3u;
+            const uint kx = tap % 3u;
+            WTensor wT(stageW + tap * 256u, extents<int32_t, 16, 16>());
+            InTensor inT0(stageIn + ((r0 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
+            InTensor inT1(stageIn + ((r1 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
+            if (tap == 0u) {
+                mmFirst.run(inT0, wT, acc0);
+                mmFirst.run(inT1, wT, acc1);
+            } else {
+                mmAcc.run(inT0, wT, acc0);
+                mmAcc.run(inT1, wT, acc1);
+            }
+        }
+    } else {
+        bool firstTap = true;
+        uint inputOffsets[6] = {};
+        uint inputValid = 0u;
+        #pragma clang loop unroll(full)
+        for (uint step = 0; step < 6u; ++step) {
+            const uint idx = tid + step * 128u;
+            if (idx >= totalPix * 2u) continue;
+            const uint pix = idx >> 1u;
+            const uint ty = pix / tileW;
+            const uint tx = pix % tileW;
+            const int iy = iy0 + int(ty);
+            const int ix = ix0 + int(tx);
+            if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
+                inputOffsets[step] = (uint(iy) * p.inW + uint(ix)) * p.Cin + (idx & 1u) * 8u;
+                inputValid |= 1u << step;
+            }
+        }
+
+        for (uint icBase = 0; icBase < p.Cin; icBase += 16u) {
+            #pragma clang loop unroll(full)
+            for (uint step = 0; step < 6u; ++step) {
+                const uint idx = tid + step * 128u;
+                if (idx >= totalPix * 2u) continue;
+                uint4 packed = uint4(0);
+                if ((inputValid & (1u << step)) != 0u) {
+                    packed = *(const device uint4 *)(inBase + inputOffsets[step] + icBase);
+                }
+                if (inLrelu) {
+                    half4 v0 = as_type<half4>(packed.xy);
+                    half4 v1 = as_type<half4>(packed.zw);
+                    v0 = select(v0, v0 * hAlpha, v0 < half4(0.0h));
+                    v1 = select(v1, v1 * hAlpha, v1 < half4(0.0h));
+                    packed.xy = as_type<uint2>(v0);
+                    packed.zw = as_type<uint2>(v1);
+                }
+                tg.stage.in[idx] = packed;
+            }
+            for (uint idx = tid; idx < taps * 32u; idx += 128u) {
+                const uint row16 = idx >> 1u;
+                const uint half8 = (idx & 1u) * 8u;
+                const uint tap = row16 >> 4u;
+                const uint ic = row16 & 15u;
+                uint4 packedWeights = uint4(0);
+                if (ocBase + half8 < p.Cout) {
+                    const device half *wsrc = ds.m_5 + ((tap * p.Cin + icBase + ic) * p.Cout + ocBase + half8);
+                    packedWeights = *(const device uint4 *)(wsrc);
+                }
+                tg.stage.w[idx] = packedWeights;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint ky = 0; ky < 3u; ++ky) {
+                #pragma clang loop unroll(full)
+                for (uint kx = 0; kx < 3u; ++kx) {
+                    const uint tap = ky * 3u + kx;
+                    WTensor wT(stageW + tap * 256u, extents<int32_t, 16, 16>());
+                    InTensor inT0(stageIn + ((r0 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
+                    InTensor inT1(stageIn + ((r1 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
+                    if (firstTap) {
+                        mmFirst.run(inT0, wT, acc0);
+                        mmFirst.run(inT1, wT, acc1);
+                        firstTap = false;
+                    } else {
+                        mmAcc.run(inT0, wT, acc0);
+                        mmAcc.run(inT1, wT, acc1);
+                    }
                 }
             }
+            if (icBase + 16u < p.Cin) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float *myOut = tg.out + simd_id * (32u * 16u);
-    auto outT = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>(myOut, extents<int32_t, 16, 32>());
+    // Coalesced TG store gives 32 consecutive threads per row while Cin==16 fast path
+    // skips the icBase loop and intra-loop barrier.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *myOut = tg.out + simd_id * (2u * 32u * 16u);
+    auto outT0 = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>(myOut, extents<int32_t, 16, 32>());
+    auto outT1 = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>(myOut + 32u * 16u, extents<int32_t, 16, 32>());
+    acc0.store(outT0);
+    acc1.store(outT1);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     const device half *resBase = ds.m_6 + size_t(batchIdx) * p.outH * p.outW * p.Cout;
     device half *outBase = ds.m_7 + size_t(batchIdx) * p.outH * p.outW * p.Cout;
     const bool hasRes = (p.flags & 4u) != 0u;
@@ -362,20 +509,34 @@ kernel void __ENTRY_NAME__(
     const float4 b2 = *(const device float4 *)(ds.m_8 + ocBase + 8);
     const float4 b3 = *(const device float4 *)(ds.m_8 + ocBase + 12);
 
+    if (p.flags == 0u) {
+        for (uint rr = 0; rr < 2u; ++rr) {
+            const uint oy = oyBase + simd_id * 2u + rr;
+            if (oy >= p.outH) continue;
+            const uint ox = oxBase + lane_id;
+            if (ox < p.outW) {
+                const size_t off = (size_t(oy) * p.outW + ox) * p.Cout + ocBase;
+                const threadgroup float *src = myOut + rr * (32u * 16u) + lane_id * 16u;
+                *(device half4 *)(outBase + off + 0u) = half4(*(const threadgroup float4 *)(src + 0u) + b0);
+                *(device half4 *)(outBase + off + 4u) = half4(*(const threadgroup float4 *)(src + 4u) + b1);
+                *(device half4 *)(outBase + off + 8u) = half4(*(const threadgroup float4 *)(src + 8u) + b2);
+                *(device half4 *)(outBase + off + 12u) = half4(*(const threadgroup float4 *)(src + 12u) + b3);
+            }
+        }
+        return;
+    }
+
     for (uint rr = 0; rr < 2u; ++rr) {
         const uint oy = oyBase + simd_id * 2u + rr;
         if (oy >= p.outH) continue;
-        if (rr == 0) acc0.store(outT);
-        else acc1.store(outT);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         const uint ox = oxBase + lane_id;
         if (ox < p.outW) {
             const size_t off = (size_t(oy) * p.outW + ox) * p.Cout + ocBase;
-            const threadgroup float *src = myOut + lane_id * 16u;
+            const threadgroup float *src = myOut + rr * (32u * 16u) + lane_id * 16u;
             const float4 bs[4] = {b0, b1, b2, b3};
+            #pragma clang loop unroll(full)
             for (uint ci = 0; ci < 4u; ++ci) {
                 const uint c = ci * 4u;
-                if (ocBase + c >= p.Cout) break;
                 float4 val = *(const threadgroup float4 *)(src + c) + bs[ci];
                 float4 rv = hasRes ? float4(*(const device half4 *)(resBase + off + c)) : float4(0.0f);
                 half4 out4;
@@ -386,7 +547,6 @@ kernel void __ENTRY_NAME__(
                 *(device half4 *)(outBase + off + c) = out4;
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 """
@@ -468,7 +628,7 @@ inline float tg_atomic_add_f32(threadgroup float *ptr, float delta) {
     return head + helper + body
 
 
-def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kernel_key=None):
+def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kernel_key=None, backend="packed"):
     spv_path = work_dir / (entry_name + ".spv")
     msl_path = work_dir / (entry_name + ".metal")
     air_path = work_dir / (entry_name + ".air")
@@ -714,7 +874,7 @@ def prepare_v20(addon, output, backend="packed"):
             prefix = module.removesuffix(".slang") + "/" + module + "." + entry
             slang_refl = json.loads(kernels_main[prefix + ".json"])
             spv_bytes = kernels_main[prefix + ".spv"]
-            air_path, meta, ufields = translate_spv_kernel(spv_bytes, slang_refl, "k" + str(index), compile_dir, kernel_key)
+            air_path, meta, ufields = translate_spv_kernel(spv_bytes, slang_refl, "k" + str(index), compile_dir, kernel_key, backend)
             return kernel_key, str(air_path), meta, ufields
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -742,7 +902,7 @@ def prepare_v20(addon, output, backend="packed"):
             mpp_air = compile_dir / (mpp_entry + ".air")
             mpp_src.write_text(CONV_PACKED_M1_MPP_MSL.replace("__ENTRY_NAME__", mpp_entry))
             mpp_compile = subprocess.run(
-                ["xcrun", "metal", "-std=metal4.0", "-O2", "-c", str(mpp_src), "-o", str(mpp_air)],
+                ["xcrun", "metal", "-std=metal4.0", "-O3", "-c", str(mpp_src), "-o", str(mpp_air)],
                 capture_output=True,
                 text=True,
                 timeout=60,

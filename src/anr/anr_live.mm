@@ -115,6 +115,14 @@ struct Failure {
     std::chrono::steady_clock::time_point retry;
 };
 
+struct RuntimePathCache {
+    std::string envBase;
+    bool isV2 = false;
+    bool rootManifestExists = false;
+    std::chrono::steady_clock::time_point expires{};
+    std::map<std::pair<uint32_t, uint32_t>, std::string> resolutions;
+};
+
 struct LiveState {
     std::mutex mutex;
     std::map<Key, std::shared_ptr<View>> views;
@@ -126,6 +134,8 @@ struct LiveState {
     int selectedMode = 0;
     Fsr4AnrStatus status = {};
     std::chrono::steady_clock::time_point lastPublish;
+    // runtime_path cache for the current env value. Guarded by mutex.
+    RuntimePathCache runtimePath;
 };
 
 LiveState &live_state() {
@@ -254,23 +264,56 @@ bool is_v2_manifest_file(NSString *manifestPath) {
     return [obj isKindOfClass:NSDictionary.class] && [obj[@"schema"] isEqual:@"fsr4_anr_runtime_v2"];
 }
 
+// v1-profile hits, misses and anything resolved under a transient verdict stay
+// cached only briefly: a runtime that is still being copied into place must be
+// picked up without a restart, and a half-written install must never freeze a
+// positive answer forever.
+constexpr auto kRuntimePathTTL = std::chrono::seconds(2);
+
+// Cap on distinct resolutions tracked per env base. Far beyond any real
+// session; hitting it just clears the map and re-probes a few stats.
+constexpr size_t kRuntimePathMaxResolutions = 32;
+
+// Caller holds live_state().mutex. A V2 root serves all resolutions; do not
+// construct paths or read its manifest again on the render thread.
 std::string runtime_path(uint32_t width, uint32_t height) {
     const char *base = getenv("FSR4_ANR_RUNTIME");
-    if (!base || !*base) return "";
-    NSString *root = [NSString stringWithUTF8String:base];
-    NSString *rootManifest = [root stringByAppendingPathComponent:@"manifest.json"];
-    // V.B20 dynamic-resolution runtime lives directly at root and serves 640x360..7680x4320.
-    if ([NSFileManager.defaultManager fileExistsAtPath:rootManifest] && is_v2_manifest_file(rootManifest)) {
-        return base;
+    if (!base) base = "";
+    auto &cache = live_state().runtimePath;
+    if (cache.envBase != base) {
+        cache = {};
+        cache.envBase = base;
     }
+    if (cache.isV2 || cache.envBase.empty()) return cache.envBase;
+
+    const auto now = std::chrono::steady_clock::now();
+    NSString *root = nil;
+    if (now >= cache.expires) {
+        cache.resolutions.clear();
+        root = [NSString stringWithUTF8String:base];
+        if (!root) return "";
+        NSString *manifest = [root stringByAppendingPathComponent:@"manifest.json"];
+        cache.rootManifestExists = [NSFileManager.defaultManager fileExistsAtPath:manifest];
+        cache.isV2 = cache.rootManifestExists && is_v2_manifest_file(manifest);
+        cache.expires = now + kRuntimePathTTL;
+        if (cache.isV2) return cache.envBase;
+    }
+
+    const auto resolutionKey = std::make_pair(width, height);
+    const auto cached = cache.resolutions.find(resolutionKey);
+    if (cached != cache.resolutions.end()) return cached->second;
+
+    std::string resolved;
+    if (!root) root = [NSString stringWithUTF8String:base];
     NSString *profile = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"%ux%u", width, height]];
     if ([NSFileManager.defaultManager fileExistsAtPath:[profile stringByAppendingPathComponent:@"manifest.json"]]) {
-        return profile.UTF8String;
+        resolved = profile.UTF8String;
+    } else if (cache.rootManifestExists) {
+        resolved = cache.envBase;
     }
-    if ([NSFileManager.defaultManager fileExistsAtPath:rootManifest]) {
-        return base;
-    }
-    return "";
+    if (cache.resolutions.size() >= kRuntimePathMaxResolutions) cache.resolutions.clear();
+    cache.resolutions.emplace(resolutionKey, resolved);
+    return resolved;
 }
 
 bool ui_format_matches(MTLPixelFormat a, MTLPixelFormat b) {

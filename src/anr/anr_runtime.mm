@@ -63,6 +63,17 @@ int64_t floordiv_i64(int64_t a, int64_t b) {
     return q;
 }
 
+// True when any half-open byte interval [a0, a1) overlaps any [b0, b1).
+bool intervals_overlap(const std::vector<std::pair<size_t, size_t>> &lhs,
+                       const std::vector<std::pair<size_t, size_t>> &rhs) {
+    for (const auto &a : lhs) {
+        for (const auto &b : rhs) {
+            if (a.first < b.second && b.first < a.second) return true;
+        }
+    }
+    return false;
+}
+
 const char *encoding_key(Encoding enc) {
     switch (enc) {
         case Encoding::SRGB8: return "srgb8";
@@ -128,6 +139,10 @@ struct ExternalImage {
 struct Stage {
     std::string label;
     std::string kernel;
+    // Resolved once at construction. std::map nodes are stable, so the
+    // per-dispatch hot path never re-looks-up kernels by name.
+    Kernel *kernelPtr = nullptr;
+    id<MTLComputePipelineState> pipeline = nil;
     MTLSize groups = {};
     MTLSize threads = {};
     id<MTLBuffer> constants = nil;
@@ -300,7 +315,8 @@ struct Runtime::Impl {
     std::map<std::string, InternalTexture> internalTextures;
     std::map<std::string, Kernel> kernels;
     std::map<std::string, std::vector<Stage>> stages[4];
-    std::vector<id<MTLResource>> staticMetal3Resources;
+    std::vector<id<MTLResource>> staticMetal3ReadResources;
+    std::vector<id<MTLResource>> staticMetal3RWResources;
 
     id<MTLTexture> inputColor = nil, inputDepth = nil, inputMotion = nil, output = nil;
 
@@ -320,11 +336,12 @@ struct Runtime::Impl {
                                    options:MTLResourceStorageModeShared];
     }
 
-    id<MTLBuffer> alloc_private(size_t bytes) {
+    id<MTLBuffer> alloc_private(size_t bytes, bool untracked = false) {
         const bool dumpMode = getenv("ANR_DUMP_BUFFERS") != nullptr;
         // Metal 3 needs tracked hazards across encoders (in particular the reset
-        // blit before the pair pass). Metal 4 is synchronized explicitly.
-        const MTLResourceOptions opts = dumpMode ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        // blit before the pair pass), except static read-only weight buffers.
+        MTLResourceOptions opts = dumpMode ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+        if (!dumpMode && untracked) opts |= MTLResourceHazardTrackingModeUntracked;
         return [device newBufferWithLength:std::max(bytes, size_t(256)) options:opts];
     }
 
@@ -384,9 +401,7 @@ struct Runtime::Impl {
     }
 
     bool prepare_stage_v1(Stage &stage, std::string &error) {
-        auto found = kernels.find(stage.kernel);
-        if (found == kernels.end()) return fail(error, "ANR kernel missing: " + stage.kernel);
-        Kernel &kernel = found->second;
+        Kernel &kernel = *stage.kernelPtr;
         auto *entries = (Descriptor *)stage.resources.contents;
         auto *samplerEntries = (Descriptor *)stage.samplers.contents;
         const bool buffersUpToDate = stage.bufferRevision == bufferRevision;
@@ -427,7 +442,7 @@ struct Runtime::Impl {
     bool prepare_stage_v2(Stage &stage, std::string &error) {
         auto &args = stage.parityArgs[swapParity];
         if (args.initialized && stage.externalImages.empty()) return true;
-        Kernel &kernel = kernels.at(stage.kernel);
+        Kernel &kernel = *stage.kernelPtr;
         auto encoder = kernel.argEncoder;
         bool bound = false;
         if (!args.initialized) {
@@ -492,25 +507,26 @@ struct Runtime::Impl {
             [(id<MTL4CommandBuffer>)command useResidencySet:borrowedSets[frameSlot]];
         }
 
-        std::vector<id<MTLResource>> m3Resources;
+        std::vector<id<MTLResource>> m3ReadResources, m3RWResources;
         if (!metal4) {
-            m3Resources = staticMetal3Resources;
+            m3ReadResources = staticMetal3ReadResources;
+            m3RWResources = staticMetal3RWResources;
             for (const auto &batch : batches) {
                 for (Stage &stage : *batch.first) {
-                    m3Resources.push_back(stage.constants);
+                    m3ReadResources.push_back(stage.constants);
                     if (isV2) {
-                        m3Resources.push_back(stage.parityArgs[swapParity].buffer);
+                        m3ReadResources.push_back(stage.parityArgs[swapParity].buffer);
                     } else {
-                        m3Resources.push_back(stage.resources);
-                        m3Resources.push_back(stage.samplers);
-                        m3Resources.push_back(stage.root);
+                        m3ReadResources.push_back(stage.resources);
+                        m3ReadResources.push_back(stage.samplers);
+                        m3ReadResources.push_back(stage.root);
                     }
                 }
-                if (batch.second) m3Resources.push_back(batch.second);
+                if (batch.second) m3RWResources.push_back(batch.second);
             }
-            if (inputColor) m3Resources.push_back(inputColor);
-            if (inputDepth) m3Resources.push_back(inputDepth);
-            if (inputMotion) m3Resources.push_back(inputMotion);
+            if (inputColor) m3ReadResources.push_back(inputColor);
+            if (inputDepth) m3ReadResources.push_back(inputDepth);
+            if (inputMotion) m3ReadResources.push_back(inputMotion);
         }
 
         for (const auto &batch : batches) {
@@ -547,7 +563,12 @@ struct Runtime::Impl {
                     if (firstDispatch && extras.fence) [enc waitForFence:extras.fence beforeEncoderStages:MTLStageDispatch];
                 } else {
                     auto enc = (id<MTLComputeCommandEncoder>)encoder;
-                    [enc useResources:m3Resources.data() count:m3Resources.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    if (!m3ReadResources.empty()) {
+                        [enc useResources:m3ReadResources.data() count:m3ReadResources.size() usage:MTLResourceUsageRead];
+                    }
+                    if (!m3RWResources.empty()) {
+                        [enc useResources:m3RWResources.data() count:m3RWResources.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    }
                     if (firstDispatch && extras.fence) [enc waitForFence:extras.fence];
                 }
             } else if (boundary || hazard) {
@@ -575,15 +596,14 @@ struct Runtime::Impl {
                     [(id<MTL4CommandBuffer>)command writeTimestampIntoHeap:profileHeap atIndex:profileBase + stageIdx * 2];
                 }
                 if (!beginDispatch(sIdx == 0, !dagBarriers || stage.needsBarrier)) return false;
-                Kernel &kernel = kernels.at(stage.kernel);
                 if (metal4) {
                     auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
-                    [enc setComputePipelineState:kernel.pipeline];
+                    [enc setComputePipelineState:stage.pipeline];
                     [enc setArgumentTable:isV2 ? stage.parityArgs[swapParity].table : stage.arguments];
                     [enc dispatchThreadgroups:stage.groups threadsPerThreadgroup:stage.threads];
                 } else {
                     auto enc = (id<MTLComputeCommandEncoder>)encoder;
-                    [enc setComputePipelineState:kernel.pipeline];
+                    [enc setComputePipelineState:stage.pipeline];
                     if (isV2) {
                         [enc setBuffer:stage.parityArgs[swapParity].buffer offset:0 atIndex:0];
                     } else {
@@ -801,6 +821,8 @@ struct Runtime::Impl {
                     auto it = kernels.find(stage.kernel);
                     if (it == kernels.end()) return fail(error, "ANR unknown stage kernel");
                     Kernel &kernel = it->second;
+                    stage.kernelPtr = &kernel;
+                    stage.pipeline = kernel.pipeline;
                     if (stage.threads.width * stage.threads.height * stage.threads.depth > kernel.pipeline.maxTotalThreadsPerThreadgroup) {
                         return fail(error, "ANR threadgroup exceeds pipeline limit");
                     }
@@ -854,9 +876,9 @@ struct Runtime::Impl {
         for (NSArray *pair in manifest[@"swaps"]) {
             bufferSwaps.emplace_back([pair[0] unsignedIntValue], [pair[1] unsignedIntValue]);
         }
-        for (id<MTLBuffer> b : buffers) staticMetal3Resources.push_back(b);
-        for (unsigned slot = 0; slot < 4; ++slot) staticMetal3Resources.push_back(frameBuffers[slot]);
-        staticMetal3Resources.push_back(empty);
+        for (id<MTLBuffer> b : buffers) staticMetal3RWResources.push_back(b);
+        for (unsigned slot = 0; slot < 4; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
+        staticMetal3ReadResources.push_back(empty);
 
         [residency commit];
         initialized = true;
@@ -1049,9 +1071,10 @@ struct Runtime::Impl {
                 scratchArena = alloc_private((arenaBytes + 255) & ~size_t(255));
                 if (!add_resident(scratchArena, error)) return false;
                 [initBlit fillBuffer:scratchArena range:NSMakeRange(0, scratchArena.length) value:0];
-                staticMetal3Resources.push_back(scratchArena);
+                staticMetal3RWResources.push_back(scratchArena);
             }
         }
+        std::vector<bool> isWeightBuffer(buffers.size(), false);
         for (NSDictionary *record in bufSpecs) {
             unsigned index = [record[@"index"] unsignedIntValue];
             if (offsets[index] != SIZE_MAX) {
@@ -1059,10 +1082,12 @@ struct Runtime::Impl {
                 continue;
             }
             const size_t bytes = sizes[index];
-            buffers[index] = alloc_private(bytes);
+            const bool isWeight = [record[@"kind"] isEqual:@"weight"];
+            isWeightBuffer[index] = isWeight;
+            buffers[index] = alloc_private(bytes, isWeight);
             if (!add_resident(buffers[index], error)) return false;
 
-            if ([record[@"kind"] isEqual:@"weight"]) {
+            if (isWeight) {
                 size_t offset = [record[@"data_offset"] unsignedLongLongValue];
                 if (offset > weights.length || bytes > weights.length - offset) {
                     return fail(error, "ANR v2 weight span out of bounds");
@@ -1125,11 +1150,11 @@ struct Runtime::Impl {
                 InternalTexture itex;
                 itex.main = [device newTextureWithDescriptor:td];
                 if (!add_resident(itex.main, error)) return false;
-                staticMetal3Resources.push_back(itex.main);
+                staticMetal3RWResources.push_back(itex.main);
                 if ([storageFmt isEqual:@"r32_uint"]) {
                     itex.r32uintView = [itex.main newTextureViewWithPixelFormat:MTLPixelFormatR32Uint];
                     if (!add_resident(itex.r32uintView, error)) return false;
-                    staticMetal3Resources.push_back(itex.r32uintView);
+                    staticMetal3RWResources.push_back(itex.r32uintView);
                 }
                 internalTextures.emplace(utf8(texName), itex);
             }
@@ -1298,6 +1323,8 @@ struct Runtime::Impl {
                     auto it = kernels.find(stage.kernel);
                     if (it == kernels.end()) return fail(error, "ANR v2 unknown stage kernel");
                     Kernel &kernel = it->second;
+                    stage.kernelPtr = &kernel;
+                    stage.pipeline = kernel.pipeline;
 
                     NSArray *gArr = record[@"groups"];
                     int64_t gx = 0, gy = 0, gz = 0;
@@ -1378,20 +1405,37 @@ struct Runtime::Impl {
                     slotStages.push_back(std::move(stage));
                 }
 
-                // Compute minimal barrier placement from exact read/write resource DAG.
+                // Compute minimal barrier placement from the exact read/write resource DAG.
+                // Non-arena resources are tracked by logical ID while arena-backed buffers are
+                // tracked as exact half-open byte intervals: collapsing them into one "arena"
+                // token would fabricate hazards between buffers that never share a single byte.
+                // Arena intervals never alias dedicated allocations, so the two trackers are
+                // independent and no cross-checks are needed.
                 std::set<std::string> dirty, readSinceBar;
+                std::vector<std::pair<size_t, size_t>> dirtyArena, readArena;
                 for (size_t i = 0; i < slotStages.size(); ++i) {
                     Stage &st = slotStages[i];
-                    const Kernel &k = kernels.at(st.kernel);
+                    const Kernel &k = *st.kernelPtr;
                     std::set<std::string> reads, writes;
+                    std::vector<std::pair<size_t, size_t>> readsArena, writesArena;
                     for (const Binding &b : k.bindings) {
                         if (b.kind == BindKind::Buffer) {
                             auto bit = st.buffers.find(b.name);
                             if (bit == st.buffers.end()) continue;
-                            // Logical buffer IDs alone miss WAR/WAW on reused arena bytes.
-                            std::string id = offsets[bit->second] == SIZE_MAX ? "b:" + std::to_string(bit->second) : "arena";
-                            if (b.writable) { writes.insert(id); reads.insert(id); }
-                            else { reads.insert(id); }
+                            if (offsets[bit->second] == SIZE_MAX) {
+                                // Dedicated allocation: the logical buffer ID is already exact.
+                                std::string id = "b:" + std::to_string(bit->second);
+                                if (b.writable) { writes.insert(id); reads.insert(id); }
+                                else { reads.insert(id); }
+                            } else {
+                                const std::pair<size_t, size_t> range = {
+                                    offsets[bit->second], offsets[bit->second] + sizes[bit->second]
+                                };
+                                // Writable buffers are read-write in Metal kernels, so they
+                                // conflict on RAW, WAW and WAR alike.
+                                if (b.writable) { writesArena.push_back(range); readsArena.push_back(range); }
+                                else { readsArena.push_back(range); }
+                            }
                         } else if (b.kind == BindKind::Texture || b.kind == BindKind::StorageTexture) {
                             auto iit = st.images.find(b.name);
                             if (iit == st.images.end()) continue;
@@ -1400,16 +1444,24 @@ struct Runtime::Impl {
                             else { reads.insert(id); }
                         }
                     }
+                    // RAW: this stage reads something written since the last barrier.
                     bool hazard = false;
                     for (const auto &r : reads) if (dirty.count(r)) { hazard = true; break; }
+                    if (!hazard) hazard = intervals_overlap(readsArena, dirtyArena);
+                    // WAW/WAR: this stage writes something written or read since the last barrier.
                     if (!hazard) for (const auto &w : writes) if (dirty.count(w) || readSinceBar.count(w)) { hazard = true; break; }
+                    if (!hazard) hazard = intervals_overlap(writesArena, dirtyArena) || intervals_overlap(writesArena, readArena);
                     st.needsBarrier = (i > 0 && hazard);
                     if (st.needsBarrier) {
                         dirty.clear();
                         readSinceBar.clear();
+                        dirtyArena.clear();
+                        readArena.clear();
                     }
                     dirty.insert(writes.begin(), writes.end());
                     readSinceBar.insert(reads.begin(), reads.end());
+                    dirtyArena.insert(dirtyArena.end(), writesArena.begin(), writesArena.end());
+                    readArena.insert(readArena.end(), readsArena.begin(), readsArena.end());
                 }
             }
         }
@@ -1427,9 +1479,13 @@ struct Runtime::Impl {
             textureSwaps.emplace_back(utf8(pair[0]), utf8(pair[1]));
         }
 
-        for (id<MTLBuffer> b : buffers) if (b != scratchArena) staticMetal3Resources.push_back(b);
-        for (unsigned slot = 0; slot < 4; ++slot) staticMetal3Resources.push_back(frameBuffers[slot]);
-        staticMetal3Resources.push_back(empty);
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            if (!buffers[i] || buffers[i] == scratchArena) continue;
+            if (isWeightBuffer[i]) staticMetal3ReadResources.push_back(buffers[i]);
+            else staticMetal3RWResources.push_back(buffers[i]);
+        }
+        for (unsigned slot = 0; slot < 4; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
+        staticMetal3ReadResources.push_back(empty);
 
         const char *devBar = getenv("FSR4_ANR_DEVICE_BARRIER");
         deviceInternalBarrier = !devBar || strcmp(devBar, "0") != 0;

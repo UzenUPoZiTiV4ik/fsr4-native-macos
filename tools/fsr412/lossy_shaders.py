@@ -782,28 +782,23 @@ def apply_lossy_post(text, tier, new_look=False, mode="unified"):
             bool fsr412SurfDiff = false;
             if (!fsr412ZeroMotion)
             {{
-                uint4 fsr412Surface = Fsr412LossyReadMotion(fsr412PreviousPixel / 2, Fsr412LossyMotion, MLSR_Optimized_Constants);
+                int2 fsr412PrevCell = fsr412PreviousPixel / 2;
+                if (any(fsr412PrevCell != fsr412LastPrevCell))
+                {{
+                    fsr412LastPrevCell = fsr412PrevCell;
+                    fsr412LastSurface = Fsr412LossyReadMotion(fsr412PrevCell, Fsr412LossyMotion, MLSR_Optimized_Constants);
+                }}
+                uint4 fsr412Surface = fsr412LastSurface;
                 fsr412SurfDiff = Fsr412LossyDifferent(fsr412CellMotion, as_type<int2>(fsr412Surface.xy));
                 fsr412Uncovered = fsr412Uncovered || ((fsr412CellOwn.w & fsr412Surface.w & 2u) != 0u &&
                     as_type<float>(fsr412Surface.z) < as_type<float>(fsr412CellOwn.z) && fsr412SurfDiff);
             }}
             bool fsr412OtherMotion = fsr412SurfDiff || fsr412NeighborDiff;
             bool fsr412AtRest = (fsr412CellOwn.w & 1u) != 0u && fsr412ZeroMotion && !fsr412OtherMotion;
-            int fsr412SubX = int({pixel_var}.x & 1u);
-            int fsr412SubY = int({pixel_var}.y & 1u);
-            float fsr412Lo = 3.402823466e+38f;
-            float fsr412Hi = -3.402823466e+38f;
-            bool fsr412LumaFinite = true;
-            for (int ry = 0; ry < 3; ++ry)
-            {{
-                for (int rx = 0; rx < 3; ++rx)
-                {{
-                    float v = fsr412RepLuma[(fsr412SubY + ry) * 4 + (fsr412SubX + rx)];
-                    fsr412LumaFinite = fsr412LumaFinite && isfinite(v);
-                    fsr412Lo = min(fsr412Lo, v);
-                    fsr412Hi = max(fsr412Hi, v);
-                }}
-            }}
+            uint fsr412SubIdx = (({pixel_var}.y & 1u) << 1u) | ({pixel_var}.x & 1u);
+            float fsr412Lo = fsr412Lo4[fsr412SubIdx];
+            float fsr412Hi = fsr412Hi4[fsr412SubIdx];
+            bool fsr412LumaFinite = ((fsr412FinMask >> fsr412SubIdx) & 1u) != 0u;
             float3 {blend_var} = Fsr412LossyResolve(fsr412Current, float3(r_reprojected_color.read(uint2({pixel_var}), 0u).xyz), {history_var}, fsr412Samples,
                 fsr412Lo, fsr412Hi, fsr412LumaFinite, fsr412AtRest, fsr412OtherMotion, fsr412Uncovered);"""
 
@@ -905,17 +900,60 @@ def apply_lossy_post(text, tier, new_look=False, mode="unified"):
                 fsr412NeighborDiff = fsr412NeighborDiff || Fsr412LossyDifferent(fsr412CellMotion, int2(fsr412MotTile[uint(q.y) * 32u + uint(q.x)]));
             }}
         }}
-        float fsr412RepLuma[16];
+        float4 fsr412Lo4;
+        float4 fsr412Hi4;
+        uint fsr412FinMask;
         {{
-            const int2 repLoc = fsr412LocCell * int2(2);
-            for (int ry = 0; ry < 4; ++ry)
-            {{
-                for (int rx = 0; rx < 4; ++rx)
-                {{
-                    fsr412RepLuma[ry * 4 + rx] = fsr412RepLumaTile[uint(repLoc.y + ry) * 34u + uint(repLoc.x + rx)];
-                }}
-            }}
+            const uint repBase = uint(fsr412LocCell.y * 2) * 34u + uint(fsr412LocCell.x * 2);
+            const float v00 = fsr412RepLumaTile[repBase + 0u];
+            const float v01 = fsr412RepLumaTile[repBase + 1u];
+            const float v02 = fsr412RepLumaTile[repBase + 2u];
+            const float v03 = fsr412RepLumaTile[repBase + 3u];
+            const float v10 = fsr412RepLumaTile[repBase + 34u + 0u];
+            const float v11 = fsr412RepLumaTile[repBase + 34u + 1u];
+            const float v12 = fsr412RepLumaTile[repBase + 34u + 2u];
+            const float v13 = fsr412RepLumaTile[repBase + 34u + 3u];
+            const float v20 = fsr412RepLumaTile[repBase + 68u + 0u];
+            const float v21 = fsr412RepLumaTile[repBase + 68u + 1u];
+            const float v22 = fsr412RepLumaTile[repBase + 68u + 2u];
+            const float v23 = fsr412RepLumaTile[repBase + 68u + 3u];
+            const float v30 = fsr412RepLumaTile[repBase + 102u + 0u];
+            const float v31 = fsr412RepLumaTile[repBase + 102u + 1u];
+            const float v32 = fsr412RepLumaTile[repBase + 102u + 2u];
+            const float v33 = fsr412RepLumaTile[repBase + 102u + 3u];
+            const float cMin = min(min(v11, v12), min(v21, v22));
+            const float cMax = max(max(v11, v12), max(v21, v22));
+            const float topMin = min(cMin, min(v01, v02));
+            const float botMin = min(cMin, min(v31, v32));
+            const float topMax = max(cMax, max(v01, v02));
+            const float botMax = max(cMax, max(v31, v32));
+            const float lefMin = min(v10, v20);
+            const float rigMin = min(v13, v23);
+            const float lefMax = max(v10, v20);
+            const float rigMax = max(v13, v23);
+            fsr412Lo4 = float4(
+                min(topMin, min(lefMin, v00)),
+                min(topMin, min(rigMin, v03)),
+                min(botMin, min(lefMin, v30)),
+                min(botMin, min(rigMin, v33)));
+            fsr412Hi4 = float4(
+                max(topMax, max(lefMax, v00)),
+                max(topMax, max(rigMax, v03)),
+                max(botMax, max(lefMax, v30)),
+                max(botMax, max(rigMax, v33)));
+            const bool cFin = isfinite(v11) && isfinite(v12) && isfinite(v21) && isfinite(v22);
+            const bool topFin = cFin && isfinite(v01) && isfinite(v02);
+            const bool botFin = cFin && isfinite(v31) && isfinite(v32);
+            const bool lefFin = isfinite(v10) && isfinite(v20);
+            const bool rigFin = isfinite(v13) && isfinite(v23);
+            fsr412FinMask =
+                (uint(topFin && lefFin && isfinite(v00))) |
+                (uint(topFin && rigFin && isfinite(v03)) << 1u) |
+                (uint(botFin && lefFin && isfinite(v30)) << 2u) |
+                (uint(botFin && rigFin && isfinite(v33)) << 3u);
         }}
+        int2 fsr412LastPrevCell = int2(-1000000);
+        uint4 fsr412LastSurface = uint4(0u);
 """
         text = text.replace(tail["loop"][0], pre_loop + tail["loop"][0], 1)
         return _receipt(text, marker)

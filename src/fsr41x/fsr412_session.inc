@@ -29,9 +29,28 @@ bool load_kernel_entry(const std::string &dir,NSDictionary *entry,const std::str
         k.literalTables=[device_ newBufferWithBytes:bytes.bytes length:bytes.length options:MTLResourceStorageModeShared];
         if(!k.literalTables) {error=std::string("cannot allocate ")+family+" shader table";return false;}
     }
-    for(NSArray *a in entry[@"buffers"])k.buffers.emplace_back([a[0] unsignedIntegerValue],utf8(a[1]));
-    for(NSArray *a in entry[@"textures"])k.textures.emplace_back([a[0] unsignedIntegerValue],utf8(a[1]));
-    for(NSArray *a in entry[@"samplers"])k.samplers.emplace_back([a[0] unsignedIntegerValue],utf8(a[1]));
+    for(NSArray *a in entry[@"buffers"]) {
+        KernelBuffer binding;
+        binding.index=[a[0] unsignedIntegerValue];
+        const std::string name=utf8(a[1]);
+        if(!kernel_buffer_kind(stage,name,binding.kind)) {
+            error=std::string(family)+" unknown buffer binding "+name+" in "+stage;
+            return false;
+        }
+        k.buffers.push_back(binding);
+    }
+    for(NSArray *a in entry[@"textures"]) {
+        KernelTexture binding;
+        binding.index=[a[0] unsignedIntegerValue];
+        const std::string name=utf8(a[1]);
+        binding.kind=kernel_texture_kind(name);
+        if(binding.kind==KernelTextureBinding::Unknown) {
+            error=std::string(family)+" unknown texture binding "+name+" in "+stage;
+            return false;
+        }
+        k.textures.push_back(binding);
+    }
+    for(NSArray *a in entry[@"samplers"])k.samplers.push_back([a[0] unsignedIntegerValue]);
     return true;
 }
 
@@ -51,8 +70,8 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         +"_lm"+std::to_string(p.lowResMV)+"_jm"+std::to_string(p.jitteredMV)+"_cs"+std::to_string(o.colorspace)
         +"_ae"+std::to_string(p.autoExposure)+"_o"+std::to_string(o.optimize)
         +"_up"+std::to_string(o.ultraPerformance)+"_pc"+std::to_string(portable)
-        +(lossy?"_lossy5":"")+(o.newLook?"_nl"+std::to_string(kLiteNewLookRevision):"")+(o.neuralTileSize?"_nt"+std::to_string(o.neuralTileSize):"")
-        +(o.optimize && portable && o.colorspace==0?"_v4":"")+(o.pixelFix?"_px2":"");
+        +(lossy?"_lossy6":"")+(o.newLook?"_nl"+std::to_string(kLiteNewLookRevision):"")+(o.neuralTileSize?"_nt"+std::to_string(o.neuralTileSize):"")
+        +(o.optimize && portable && o.colorspace==0?"_v5":"")+(o.pixelFix?"_px2":"");
     const std::string cacheKey=key+"_"+kernels_label(kind);
     auto existing=sessions_.find(cacheKey);if(existing!=sessions_.end())return existing->second.get();
     if(lossy && !run(@[@"python3",ns(root_+"/tools/fsr412/model_data.py"),@"--verify",@"--root",ns(root_)],error)) return nullptr;

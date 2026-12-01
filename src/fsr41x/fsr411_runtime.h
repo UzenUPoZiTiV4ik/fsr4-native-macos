@@ -242,11 +242,34 @@ inline uint32_t padding_groups(int tier, int pad, uint32_t uw, uint32_t uh) {
     return ceil_div(f + h + h * c + f * d, 32);
 }
 
+// Manifest resource names are resolved once when a session is loaded. The
+// dispatch loop then switches on these small integer kinds instead of
+// comparing strings for every buffer and texture of every pass.
+enum class KernelTextureBinding : uint8_t {
+    Unknown, InputColor, PreparedColor, Depth, Motion, InputExposure, AutoExposure,
+    SpdAtomicTexture, Luma, Recurrent, History, Reprojected, MlsrOutput, RcasInput, RcasOutput,
+};
+enum class KernelBufferBinding : uint8_t {
+    Unknown, Scratch, LiteralTables, LossyConstants, LossyMotion, LossyPlane,
+    QualityConstants, QualityPrevious, QualityCurrent, LiteLossyConstants, LiteLossyMotion,
+    LiteLossyPrevious, LiteLossyCurrent, Initializer, FrameConstants, TensorConstants,
+    SpdConstants, RcasConstants, SpdAtomicBuffer,
+};
+struct KernelTexture {
+    NSUInteger index = 0;
+    KernelTextureBinding kind = KernelTextureBinding::Unknown;
+};
+struct KernelBuffer {
+    NSUInteger index = 0;
+    KernelBufferBinding kind = KernelBufferBinding::Unknown;
+};
 struct Kernel {
     id<MTLComputePipelineState> pso = nil;
     id<MTLBuffer> literalTables = nil;
     MTLSize threads = MTLSizeMake(1, 1, 1);
-    std::vector<std::pair<NSUInteger, std::string>> buffers, textures, samplers;
+    std::vector<KernelBuffer> buffers;
+    std::vector<KernelTexture> textures;
+    std::vector<NSUInteger> samplers;
     int tensorSlot = -1;
     unsigned tileX = 1, tileY = 1;
 };
@@ -288,6 +311,10 @@ struct FrameSlot {
     static constexpr size_t kSize = 32768, kDone = kSize - 4;
     id<MTLBuffer> constants = nil;
     std::unordered_map<std::string,id<MTL4ArgumentTable>> tables;
+    // Native pass ids are stable small integers (currently 1..13). Keeping
+    // their argument tables here avoids a string construction and hash lookup
+    // in every dispatch.
+    id<MTL4ArgumentTable> nativeTables[16] = {};
     std::vector<id<MTLAllocation>> resources;
     // Strong pointer identities: an address can't be recycled between frames.
     std::vector<id<MTLAllocation>> residencyKey;
@@ -331,7 +358,8 @@ struct View {
 class Runtime {
 public:
     Runtime(id<MTLDevice> dev, const std::string &root, const std::string &buildDir)
-        : device_(dev), root_(root), buildDir_(buildDir) {}
+        : device_(dev), root_(root), buildDir_(buildDir),
+          supportsApple10_(dev && [dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {}
 
     bool copy_output(id cb, View &lifetime, id<MTLTexture> source, Fsr4InputRect sourceRect,
                      id<MTLTexture> output, Fsr4InputRect outputRect, std::string &error) {
@@ -402,8 +430,10 @@ public:
         }
         if (!session) return fail(error);
         const bool native_or_portable = kind != Kernels::Reference;
-        status = fsr4_input_prepare(&frame.input, &view.inputHistory, view.variantKey != session->key, &p);
-        if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
+        if (view.variantKey != session->key) {
+            status = fsr4_input_prepare(&frame.input, &view.inputHistory, true, &p);
+            if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
+        }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
         if (!ensure_targets(view, *session, p, frame, options, metal4Buffer, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
@@ -661,6 +691,7 @@ private:
     int mppEnabled_ = -1;
     std::map<int,uint32_t> mppVerified_; // same library descriptors, one probe per tier
     bool simdFailed_ = false;
+    bool supportsApple10_ = false;
 
     bool native_capable() const {
         if (@available(macOS 26.0,*)) return [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]
@@ -861,7 +892,14 @@ private:
         }
         if (!v.autoExposure) v.autoExposure=texture(MTLPixelFormatR32Float,2,1);
         bool ok = v.scratch && v.history && v.reprojected && v.recurrent && v.autoExposure;
-        if (s.preparedColor) ok &= fit(v.preparedColor,MTLPixelFormatRGBA32Float,p.rw,p.rh,metal4);
+        if (s.preparedColor) {
+            // Lite Lossy's prepared colour is consumed only by its own PRE/
+            // POST pair. Half-float storage halves the bandwidth of all three
+            // passes; exact Int8Lite keeps float32 for bit-exact parity.
+            const MTLPixelFormat preparedFormat = s.liteCacheBytesPerPixel != 0
+                ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
+            ok &= fit(v.preparedColor,preparedFormat,p.rw,p.rh,metal4);
+        }
         if(profile_is_lossy(o.profile)) {
             const size_t blocks=size_t(p.alignedUW/4u)*(p.alignedUH/4u);
             const size_t motionCells=s.modelLite?size_t(p.alignedUW/2u)*(p.alignedUH/2u):blocks;
@@ -1318,9 +1356,21 @@ private:
         }
         error="Metal 4 argument tables unavailable"; return false;
     }
+    bool native_table(FrameSlot &slot, int pass, std::string &error) {
+        if(pass<0 || pass>=16) { error="native pass argument-table index out of range"; return false; }
+        if(slot.nativeTables[pass]) return true;
+        if (@available(macOS 26.0,*)) {
+            MTL4ArgumentTableDescriptor *d=[MTL4ArgumentTableDescriptor new];
+            d.maxBufferBindCount=16; d.maxTextureBindCount=16; d.maxSamplerStateBindCount=4; d.initializeBindings=YES;
+            NSError *e=nil; auto t=[device_ newArgumentTableWithDescriptor:d error:&e];
+            if (!t) { error=metal_error(e); return false; }
+            slot.nativeTables[pass]=t; return true;
+        }
+        error="Metal 4 argument tables unavailable"; return false;
+    }
     bool prepare_tables(FrameSlot &slot, const Session &s, const View &v, std::string &error) {
         for (const auto &k:s.kernels) if(!table(slot,k.first,error)) return false;
-        for (const auto &n:s.native) if(!table(slot,"native"+std::to_string(n.first),error)) return false;
+        for (const auto &n:s.native) if(!native_table(slot,n.first,error)) return false;
         const char *names[]={"clearScratch","clearHistory","clearReprojected","clearRecurrent","initExposure","copyColor",
             "copyDepth","copyMotion","copyOutput","clearAtomic","clearLuma","clearLossyPlane","updateExposure","retire"};
         for (auto n:names) if(!table(slot,n,error)) return false;
@@ -1371,7 +1421,7 @@ private:
         error="Metal 4 residency unavailable"; return false;
     }
     static void barrier(id enc,bool m4) {
-        if (m4) [enc barrierAfterEncoderStages:MTLStageDispatch|MTLStageBlit beforeEncoderStages:MTLStageDispatch|MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        if (m4) [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         else [(id<MTLComputeCommandEncoder>)enc memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];
     }
     static void queue_before(id enc) {
@@ -1422,57 +1472,100 @@ private:
         helper(enc,m4,slot,"capture_"+name,"fsr411_snapshot",
                {{view.scratch,0},{capture->second,0},{slot.constants,kCapture}},{},MTLSizeMake(count,1,1));
     }
-    id<MTLTexture> bind_texture(const std::string &name,const Bindings &b) {
-        if(name=="r_input_color") return b.color;
-        if(name=="r_prepared_color" || name=="rw_prepared_color") return b.view->preparedColor;
-        if(name=="r_depth") return b.depth;
-        if(name=="r_velocity") return b.motion;
-        if(name=="r_input_exposure") return b.exposure;
-        if(name=="r_auto_exposure_texture" || name=="rw_auto_exposure_texture") return b.view->autoExposure;
-        if(name=="rw_spd_global_atomic") return b.view->spdAtomicTexture;
-        if(name=="rw_autoexp_mip_5") return b.view->luma;
-        if(name=="r_recurrent_0") return b.view->recurrent;
-        if(name=="rw_recurrent_0") return b.view->recurrent;
-        if(name=="r_history_color") return b.view->history;
-        if(name=="rw_history_color") return b.view->history;
-        if(name=="r_reprojected_color" || name=="rw_reprojected_color") return b.view->reprojected;
-        if(name=="rw_mlsr_output_color") return b.rcas?b.view->rcasTemp:b.output;
-        if(name=="r_rcas_input") return b.view->rcasTemp;
-        if(name=="rw_rcas_output") return b.output;
-        [NSException raise:@"FSR411Binding" format:@"Unknown texture %s",name.c_str()]; return nil;
+    static KernelTextureBinding kernel_texture_kind(const std::string &name) {
+        if(name=="r_input_color") return KernelTextureBinding::InputColor;
+        if(name=="r_prepared_color" || name=="rw_prepared_color") return KernelTextureBinding::PreparedColor;
+        if(name=="r_depth") return KernelTextureBinding::Depth;
+        if(name=="r_velocity") return KernelTextureBinding::Motion;
+        if(name=="r_input_exposure") return KernelTextureBinding::InputExposure;
+        if(name=="r_auto_exposure_texture" || name=="rw_auto_exposure_texture") return KernelTextureBinding::AutoExposure;
+        if(name=="rw_spd_global_atomic") return KernelTextureBinding::SpdAtomicTexture;
+        if(name=="rw_autoexp_mip_5") return KernelTextureBinding::Luma;
+        if(name=="r_recurrent_0" || name=="rw_recurrent_0") return KernelTextureBinding::Recurrent;
+        if(name=="r_history_color" || name=="rw_history_color") return KernelTextureBinding::History;
+        if(name=="r_reprojected_color" || name=="rw_reprojected_color") return KernelTextureBinding::Reprojected;
+        if(name=="rw_mlsr_output_color") return KernelTextureBinding::MlsrOutput;
+        if(name=="r_rcas_input") return KernelTextureBinding::RcasInput;
+        if(name=="rw_rcas_output") return KernelTextureBinding::RcasOutput;
+        return KernelTextureBinding::Unknown;
     }
-    BufferBinding bind_buffer(const std::string &stage,const std::string &name,FrameSlot &slot,const Session &s,const Bindings &b) {
-        if(name=="ScratchBuffer") return {b.view->scratch,0};
-        if(name=="Fsr411Tables") return {s.kernels.at(stage).literalTables,0};
-        if(name=="Fsr411LossyConstants") return {slot.constants,kLossy};
-        if(name=="Fsr411LossyMotion") return {b.view->lossyMotion,0};
-        if(name=="Fsr411LossyPlane") return {b.view->lossyPlane,0};
-        if(name=="Fsr411QualityConstants") return {slot.constants,kQuality};
-        if(name=="Fsr411QualityPrevious") return {b.view->qualityPrevious,0};
-        if(name=="Fsr411QualityCurrent") return {b.view->qualityCurrent,0};
-        if(name=="Fsr412LossyConstants") return {slot.constants,kLiteLossy};
-        if(name=="Fsr412LossyMotion") return {b.view->lossyMotion,0};
-        if(name=="Fsr412LossyPrevious") return {b.view->litePrevious,0};
-        if(name=="Fsr412LossyCurrent") return {b.view->liteCurrent,0};
-        if(name=="InitializerBuffer" || name=="t18_initializer") return {s.initializer,0};
-        if(name=="MLSR_Optimized_Constants") {
+    static bool kernel_buffer_kind(const std::string &stage,const std::string &name,KernelBufferBinding &kind) {
+        kind=KernelBufferBinding::Unknown;
+        if(name=="ScratchBuffer") kind=KernelBufferBinding::Scratch;
+        else if(name=="Fsr411Tables") kind=KernelBufferBinding::LiteralTables;
+        else if(name=="Fsr411LossyConstants") kind=KernelBufferBinding::LossyConstants;
+        else if(name=="Fsr411LossyMotion") kind=KernelBufferBinding::LossyMotion;
+        else if(name=="Fsr411LossyPlane") kind=KernelBufferBinding::LossyPlane;
+        else if(name=="Fsr411QualityConstants") kind=KernelBufferBinding::QualityConstants;
+        else if(name=="Fsr411QualityPrevious") kind=KernelBufferBinding::QualityPrevious;
+        else if(name=="Fsr411QualityCurrent") kind=KernelBufferBinding::QualityCurrent;
+        else if(name=="Fsr412LossyConstants") kind=KernelBufferBinding::LiteLossyConstants;
+        else if(name=="Fsr412LossyMotion") kind=KernelBufferBinding::LiteLossyMotion;
+        else if(name=="Fsr412LossyPrevious") kind=KernelBufferBinding::LiteLossyPrevious;
+        else if(name=="Fsr412LossyCurrent") kind=KernelBufferBinding::LiteLossyCurrent;
+        else if(name=="InitializerBuffer" || name=="t18_initializer") kind=KernelBufferBinding::Initializer;
+        else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
                 stage=="post" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
-            return {slot.constants, frameStage ? 0 : kTensor};
+            kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
         }
-        if(name=="CsTensorSizes") return {slot.constants,kTensor};
-        if(name=="AutoExposureSPDConstants") return {slot.constants,kSpd};
-        if(name=="cbRCAS") return {slot.constants,kRcas};
-        if(name=="rw_spd_global_atomic_atomic") return {b.view->spdAtomic,0};
-        [NSException raise:@"FSR411Binding" format:@"Unknown buffer %s",name.c_str()]; return {nil,0};
+        else if(name=="CsTensorSizes") kind=KernelBufferBinding::TensorConstants;
+        else if(name=="AutoExposureSPDConstants") kind=KernelBufferBinding::SpdConstants;
+        else if(name=="cbRCAS") kind=KernelBufferBinding::RcasConstants;
+        else if(name=="rw_spd_global_atomic_atomic") kind=KernelBufferBinding::SpdAtomicBuffer;
+        return kind!=KernelBufferBinding::Unknown;
+    }
+    id<MTLTexture> bind_texture(KernelTextureBinding kind,const Bindings &b) {
+        switch(kind) {
+        case KernelTextureBinding::InputColor: return b.color;
+        case KernelTextureBinding::PreparedColor: return b.view->preparedColor;
+        case KernelTextureBinding::Depth: return b.depth;
+        case KernelTextureBinding::Motion: return b.motion;
+        case KernelTextureBinding::InputExposure: return b.exposure;
+        case KernelTextureBinding::AutoExposure: return b.view->autoExposure;
+        case KernelTextureBinding::SpdAtomicTexture: return b.view->spdAtomicTexture;
+        case KernelTextureBinding::Luma: return b.view->luma;
+        case KernelTextureBinding::Recurrent: return b.view->recurrent;
+        case KernelTextureBinding::History: return b.view->history;
+        case KernelTextureBinding::Reprojected: return b.view->reprojected;
+        case KernelTextureBinding::MlsrOutput: return b.rcas?b.view->rcasTemp:b.output;
+        case KernelTextureBinding::RcasInput: return b.view->rcasTemp;
+        case KernelTextureBinding::RcasOutput: return b.output;
+        case KernelTextureBinding::Unknown: break;
+        }
+        [NSException raise:@"FSR411Binding" format:@"Unknown texture binding %u",unsigned(kind)]; return nil;
+    }
+    BufferBinding bind_buffer(KernelBufferBinding kind,id<MTLBuffer> literalTables,FrameSlot &slot,const Session &s,const Bindings &b) {
+        switch(kind) {
+        case KernelBufferBinding::Scratch: return {b.view->scratch,0};
+        case KernelBufferBinding::LiteralTables: return {literalTables,0};
+        case KernelBufferBinding::LossyConstants: return {slot.constants,kLossy};
+        case KernelBufferBinding::LossyMotion: return {b.view->lossyMotion,0};
+        case KernelBufferBinding::LossyPlane: return {b.view->lossyPlane,0};
+        case KernelBufferBinding::QualityConstants: return {slot.constants,kQuality};
+        case KernelBufferBinding::QualityPrevious: return {b.view->qualityPrevious,0};
+        case KernelBufferBinding::QualityCurrent: return {b.view->qualityCurrent,0};
+        case KernelBufferBinding::LiteLossyConstants: return {slot.constants,kLiteLossy};
+        case KernelBufferBinding::LiteLossyMotion: return {b.view->lossyMotion,0};
+        case KernelBufferBinding::LiteLossyPrevious: return {b.view->litePrevious,0};
+        case KernelBufferBinding::LiteLossyCurrent: return {b.view->liteCurrent,0};
+        case KernelBufferBinding::Initializer: return {s.initializer,0};
+        case KernelBufferBinding::FrameConstants: return {slot.constants,0};
+        case KernelBufferBinding::TensorConstants: return {slot.constants,kTensor};
+        case KernelBufferBinding::SpdConstants: return {slot.constants,kSpd};
+        case KernelBufferBinding::RcasConstants: return {slot.constants,kRcas};
+        case KernelBufferBinding::SpdAtomicBuffer: return {b.view->spdAtomic,0};
+        case KernelBufferBinding::Unknown: break;
+        }
+        [NSException raise:@"FSR411Binding" format:@"Unknown buffer binding %u",unsigned(kind)]; return {nil,0};
     }
     bool lite_pre_tile_fits(const Session &s,const Fsr4InputPrepared &p) const {
         if (!s.preTileSide) return false;
         const char *forced = std::getenv("FSR4_LITE_PRE_TILE");
-        if (forced && *forced ? *forced == '0' : ![device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]) return false;
+        if (forced && *forced ? *forced == '0' : !supportsApple10_) return false;
         // See pre_opt.pre_tile: both footprints fit a single 16x16 tile.
         const float maxInvScale = float(s.preTileSide - 3u) / 18.f;
         return float(p.rw)/p.alignedUW <= maxInvScale && float(p.rh)/p.alignedUH <= maxInvScale &&
@@ -1488,7 +1581,7 @@ private:
     bool lite_post_tile_fits(const Session &s,const Fsr4InputPrepared &p) const {
         if(!s.modelLite || !s.postTileSide) return false;
         const char *forced=std::getenv("FSR4_LITE_POST_TILE");
-        if(forced && *forced ? *forced=='0' : ![device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]) return false;
+        if(forced && *forced ? *forced=='0' : !supportsApple10_) return false;
         const float inv[2]={float(p.rw)/p.alignedUW,float(p.rh)/p.alignedUH};
         for(float v:inv) if(!(v>0.f) || std::ceil(v*32.f)+6.f>float(s.postTileSide)) return false;
         return true;
@@ -1504,15 +1597,15 @@ private:
         const auto &k=s.kernels.at(name);
         if(m4) {
             id<MTL4ArgumentTable> t=slot.tables.at(name);
-            for(const auto &bb:k.buffers) {auto binding=bind_buffer(name,bb.second,slot,s,b); [t setAddress:binding.buffer.gpuAddress+binding.offset atIndex:bb.first];}
-            for(const auto &tx:k.textures) [t setTexture:bind_texture(tx.second,b).gpuResourceID atIndex:tx.first];
-            for(const auto &sm:k.samplers) [t setSamplerState:sampler_.gpuResourceID atIndex:sm.first];
+            for(const auto &bb:k.buffers) {auto binding=bind_buffer(bb.kind,k.literalTables,slot,s,b); [t setAddress:binding.buffer.gpuAddress+binding.offset atIndex:bb.index];}
+            for(const auto &tx:k.textures) [t setTexture:bind_texture(tx.kind,b).gpuResourceID atIndex:tx.index];
+            for(const auto &sm:k.samplers) [t setSamplerState:sampler_.gpuResourceID atIndex:sm];
             [enc setArgumentTable:t];
         } else {
             auto ce=(id<MTLComputeCommandEncoder>)enc;
-            for(const auto &bb:k.buffers) {auto binding=bind_buffer(name,bb.second,slot,s,b); [ce setBuffer:binding.buffer offset:binding.offset atIndex:bb.first];}
-            for(const auto &tx:k.textures) [ce setTexture:bind_texture(tx.second,b) atIndex:tx.first];
-            for(const auto &sm:k.samplers) [ce setSamplerState:sampler_ atIndex:sm.first];
+            for(const auto &bb:k.buffers) {auto binding=bind_buffer(bb.kind,k.literalTables,slot,s,b); [ce setBuffer:binding.buffer offset:binding.offset atIndex:bb.index];}
+            for(const auto &tx:k.textures) [ce setTexture:bind_texture(tx.kind,b) atIndex:tx.index];
+            for(const auto &sm:k.samplers) [ce setSamplerState:sampler_ atIndex:sm];
         }
         [enc setComputePipelineState:k.pso]; [enc dispatchThreadgroups:groups threadsPerThreadgroup:k.threads];
         if(publish || slot.stageProfiler) barrier(enc,m4);
@@ -1523,7 +1616,9 @@ private:
         const auto &n=s.native.at(pass); const unsigned shape=n.inputDispatch?n.inputSlot:n.outputSlot;
         uint32_t width=sizes.v[shape][0],height=sizes.v[shape][1];
         if(m4) {
-            id<MTL4ArgumentTable> t=slot.tables.at("native"+std::to_string(pass));
+            if(pass<0 || pass>=16 || !slot.nativeTables[pass])
+                [NSException raise:@"FSR411Binding" format:@"Missing native argument table %d",pass];
+            id<MTL4ArgumentTable> t=slot.nativeTables[pass];
             [t setAddress:v.scratch.gpuAddress atIndex:0]; [t setAddress:s.nativeWeights.gpuAddress atIndex:1];
             [t setAddress:slot.constants.gpuAddress+kNative+n.offset atIndex:2];
             if (s.halfWeights) [t setAddress:s.halfWeights.gpuAddress atIndex:3];

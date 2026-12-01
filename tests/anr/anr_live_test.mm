@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 #include "../../src/anr/anr_live.h"
 #include "../../src/common/fsr4_fg_settings.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +22,7 @@ static id<MTLTexture> texture(id<MTLDevice> device,unsigned w,unsigned h,MTLPixe
     return [device newTextureWithDescriptor:d];
 }
 int main(int argc,char **argv){@autoreleasepool{try{
-    need(argc>=3,"usage: anr_live_test <root> <runtime> [metal4|classic]");
+    need(argc>=3,"usage: anr_live_test <root> <runtime> [metal4|classic] [--bench-cpu]");
     setenv("FSR4_ROOT",argv[1],1);setenv("FSR4_ANR_RUNTIME",argv[2],1);setenv("FSR4_FG","anr",1);
     setenv("FSR4_ANR_STATUS_DISABLED","1",1);setenv("FSR4_FG_SETTINGS","none",1);
     const bool metal4=argc>3&&!strcmp(argv[3],"metal4");
@@ -80,6 +81,29 @@ int main(int argc,char **argv){@autoreleasepool{try{
     };
     encode();Fsr4AnrStatus s={};fsr4_anr_get_status(&s);need(s.primed==1,"ANR did not prime actual FG hook");
     base.shouldResetHistory=NO;encode();fsr4_anr_get_status(&s);need(s.generated==1&&s.active,"ANR did not replace actual FG hook");
+    if (argc == 5 && !strcmp(argv[4], "--bench-cpu")) {
+        need(!metal4, "CPU benchmark uses the classic MetalFX command encoder");
+        constexpr unsigned warmups = 8;
+        constexpr unsigned samples = 96;
+        std::vector<double> cpuMs;
+        for (unsigned i = 0; i < warmups + samples; ++i) { @autoreleasepool {
+            auto command = [q commandBuffer];
+            const auto start = std::chrono::steady_clock::now();
+            [(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:command];
+            const auto end = std::chrono::steady_clock::now();
+            [command commit];
+            [command waitUntilCompleted];
+            need(command.status == MTLCommandBufferStatusCompleted, "benchmark GPU failure");
+            if (i >= warmups) cpuMs.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+        }}
+        fsr4_anr_get_status(&s);
+        need(s.active && s.generated == 1 + warmups + samples, "benchmark hit a fallback or re-primed");
+        std::sort(cpuMs.begin(), cpuMs.end());
+        const double median = (cpuMs[samples / 2 - 1] + cpuMs[samples / 2]) * 0.5;
+        std::printf("ANR live CPU encode: %.6f ms median (%u frames, %ux%u, %s)\n",
+                    median, samples, w, h, device.name.UTF8String);
+        return 0;
+    }
     const uint64_t beforeNative=s.encodes;
     char preferenceDirectory[]="/tmp/anr-live-switch-XXXXXX";need(mkdtemp(preferenceDirectory)!=nullptr,"FG preference directory failed");
     const std::string preference=std::string(preferenceDirectory)+"/fg-settings.conf";

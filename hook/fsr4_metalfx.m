@@ -26,7 +26,7 @@ extern void fsr4_invalidate_live_owner(void *, void *) __attribute__((weak_impor
 extern void fsr4_release_live_owner(void *, void *) __attribute__((weak_import));
 
 @interface Fsr4OwnerLifetime : NSObject {
-@public int flags[4]; SEL offsets[8]; BOOL hasFence,replaced; IMP original;
+@public int flags[4]; SEL offsets[8]; SEL depthReversedSel; BOOL hasFence,replaced; IMP original;
 }
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, assign) void *owner;
@@ -94,6 +94,9 @@ static void remember_flags(id scaler, id desc, id<MTLDevice> device) {
     const char *names[]={"colorContentOffsetX","colorContentOffsetY","depthContentOffsetX","depthContentOffsetY",
                          "motionContentOffsetX","motionContentOffsetY","outputOffsetX","outputOffsetY"};
     for(unsigned i=0;i<8;++i){SEL sel=sel_registerName(names[i]);lifetime->offsets[i]=[scaler respondsToSelector:sel]?sel:NULL;}
+    if ([scaler respondsToSelector:@selector(isDepthReversed)]) lifetime->depthReversedSel = @selector(isDepthReversed);
+    else if ([scaler respondsToSelector:@selector(depthReversed)]) lifetime->depthReversedSel = @selector(depthReversed);
+    else lifetime->depthReversedSel = NULL;
     lifetime->hasFence=[scaler respondsToSelector:@selector(fence)];
     MTLFXTemporalScalerDescriptor *d = desc;
     hook_log("scaler %p created: desc in %lux%lu out %lux%lu color %lu depth %lu motion %lu out %lu "
@@ -166,10 +169,9 @@ static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lif
     // setter but not the protocol's `isDepthReversed` getter, so the property
     // read traps with an unrecognized selector. Probe both spellings instead
     // of trusting the declared protocol conformance.
-    BOOL reversed = NO;
-    if ([s respondsToSelector:@selector(isDepthReversed)]) reversed = s.depthReversed;
-    else if ([s respondsToSelector:@selector(depthReversed)])
-        reversed = ((BOOL (*)(id, SEL))objc_msgSend)(s, @selector(depthReversed));
+    const BOOL reversed = lifetime->depthReversedSel
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(s, lifetime->depthReversedSel)
+        : NO;
     f->depthReversed = reversed ? 1 : 0;
     f->jitteredMV=lifetime->flags[0];f->outputResMV=lifetime->flags[1];
     f->autoExposure=lifetime->flags[2];v2.inputContentProperties=lifetime->flags[3];
