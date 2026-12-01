@@ -1,5 +1,38 @@
 # Releases
 
+## v4.3 (2026-12-01)
+
+Further kernel and runtime optimizations across **ANR FG-V.B20** and **FSR 4.1.2**
+(Lite & Lite Lossy). No upscaler model or weight changes; FSR 4.1.2 cache keys
+advance to `v5` / `lossy6`, and local ANR V.B20 runtimes should be re-prepared
+via `tools/anr/prepare.py --addon` to pick up the new kernels.
+[Release notes](docs/releases/v4.3.md).
+
+- **ANR FG-V.B20 shaders & runtime**: `simplify_portable_math()` replaces emulated
+  ULP division loops and 64-bit `spvFindUMSB` ratio loops with `precise::divide`
+  (0 bit mismatches across 4M pairs) and `floor+fmod` with `rint`; `TRUST_TAIL`
+  collapses 4 global `atomic_fetch_max_explicit` calls to 1 via `simd_max`
+  (cutting 1440p `trust_half` **2.483 -> 0.719 ms**, 3.45x faster, and total
+  1440p 2x **6.985 -> 4.931 ms / -29.40%**); `phase_fast_batch` /
+  `reverse_fast_batch` share the middle-row traversal across 6 bins (-25%
+  linked-list walks, bit-exact); `phase_write_mip_stats` moves to
+  `simd_shuffle_xor` (14 KB -> 3.5 KB TG, drops 2nd barrier);
+  `CONV_PACKED_M1_MPP_MSL` adds a `Cin == 16u` fast path and branch-free epilogue;
+  `anr_runtime.mm` allocates untracked static weights and splits Metal 3
+  `useResources:` RW sets; `anr_live.mm` caches `runtime_path()` with a 2s TTL.
+  Measured on M5 ABBA: **1080p 2x -4.71%**, **1080p 3x -4.34%**,
+  **1440p 2x -29.40%**, realistic scene PSNR **83.71 dB** (max 2 RGB10 codes).
+- **FSR 4.1.2 & hook**: qualifies `device const uchar *weights` across 22 kernels
+  in `fsr411_mpp.metal`; packs half4 decode helpers and deduplicates
+  `Fsr412LossyReadMotion` in `lossy_shaders.py`; uses 12-byte `__builtin_memcpy`
+  and 6 scalar `rint`s in `pre_opt.py`; caches `supportsApple10_`, skips the
+  second `fsr4_input_prepare`, and narrows Metal 4 intra-encoder barriers to
+  `MTLStageDispatch` in `fsr411_runtime.h`; validates kernel binding names in
+  `fsr412_session.inc` (`v5` / `lossy6`); caches `SEL depthReversedSel` in
+  `hook/fsr4_metalfx.m`. Measured on M5 ABBA: 720p -> 1080p `lite full` **-3.2%**,
+  `lite-lossy reused` **-5.7%**, `lite-lossy-tiled partial` **-1.7%**;
+  1440p -> 2160p `lite-lossy reused` **-1.9%** (byte-exact).
+
 ## v4.2 (2026-11-25)
 
 Deep GPU kernel and Metal runtime optimizations across **ANR FG-V.B20** and

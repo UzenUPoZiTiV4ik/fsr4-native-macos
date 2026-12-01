@@ -1,6 +1,6 @@
 # fsr4-mac
 
-`FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.2`
+`FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.3`
 
 AMD **FSR 4.1.2 INT8 Lite** upscaling and **ANR frame generation**, running natively on Apple Silicon.
 Works as a standalone tool and inside games via CrossOver (**DLSS → FSR 4**).
@@ -9,7 +9,7 @@ Works as a standalone tool and inside games via CrossOver (**DLSS → FSR 4**).
 
 `12.7 → 1.84 ms  ·  6.9× faster upscaling  ·  −22% frame generation  ·  GPU time on a fanless M5, not game FPS`
 
-Full numbers: [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · [v3.0 model timings](docs/FSR_V3_BENCHMARKS.md) · [method](BENCHMARK.md)
+Full numbers: [v4.3](docs/releases/v4.3.md) · [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · [v3.0 model timings](docs/FSR_V3_BENCHMARKS.md) · [method](BENCHMARK.md)
 
 ---
 
@@ -26,7 +26,7 @@ Full numbers: [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · 
 
 ## 02 / Install with the app
 
-1. Download **FSR4-Installer-v4.2.dmg** from the
+1. Download **FSR4-Installer-v4.3.dmg** from the
    [latest release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest)
    and drag **FSR4 Installer** to Applications.
 2. First launch: the app is not notarized. Open **System Settings → Privacy & Security → Open Anyway**
@@ -146,7 +146,7 @@ make test-fsr411-mpp-fast   # GPU-probed M5 kernels and forced fallback
 make test-fsr-pre-m5        # forced SIMD and exact Winograd
 ```
 
-Installer app and DMG: `make installer INSTALLER_VERSION=v4.2`
+Installer app and DMG: `make installer INSTALLER_VERSION=v4.3`
 
 ---
 
@@ -171,6 +171,7 @@ Installer app and DMG: `make installer INSTALLER_VERSION=v4.2`
 
 | Release notes | |
 | --- | --- |
+| **v4.3** ANR FG-V.B20 1440p atomic-max & shader speedups, FSR 4.1.2 optimizations | [docs/releases/v4.3.md](docs/releases/v4.3.md) |
 | **v4.2** ANR kernel/runtime and FSR 4.1.2 PRE/POST speedups | [docs/releases/v4.2.md](docs/releases/v4.2.md) |
 | **v4.1** ANR FG-V.B20, 3x frame generation, M5 MPP | [docs/releases/v4.1.md](docs/releases/v4.1.md) |
 | **v4.0** Faster Lite Lossy, wider Winograd, MPP fast paths | [docs/releases/v4.0.md](docs/releases/v4.0.md) |
