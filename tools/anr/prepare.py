@@ -20,6 +20,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -295,6 +296,35 @@ inline void conv_packed_scalar_fallback(constant spvDescriptorSetBuffer0& ds,
     }
 }
 
+template<bool Activate>
+inline void stage_conv_input(threadgroup uint4 *tile, const device half *base, uint tid,
+                             int ix0, int iy0, uint width, uint height, uint channels,
+                             uint channelOffset, half alpha) {
+    // Five 32x2 strips, followed by the 2x10 right halo. The TG tensor
+    // still has a 34-pixel stride, but no lane has to divide/modulo by 34.
+    #pragma clang loop unroll(full)
+    for (uint strip = 0; strip < 6u; ++strip) {
+        const bool halo = strip == 5u;
+        if (halo && tid >= 40u) continue;
+        const uint ty = halo ? tid / 4u : strip * 2u + tid / 64u;
+        const uint tx = halo ? 32u + ((tid / 2u) & 1u) : ((tid / 2u) & 31u);
+        const int ix = ix0 + int(tx);
+        const int iy = iy0 + int(ty);
+        uint4 packed = 0u;
+        if (uint(ix) < width && uint(iy) < height) {
+            uint offset = (uint(iy) * width + uint(ix)) * channels + channelOffset + (tid & 1u) * 8u;
+            packed = *(const device uint4 *)(base + offset);
+            if (Activate) {
+                half4 low = as_type<half4>(packed.xy);
+                half4 high = as_type<half4>(packed.zw);
+                packed.xy = as_type<uint2>(select(low, low * alpha, low < 0.0h));
+                packed.zw = as_type<uint2>(select(high, high * alpha, high < 0.0h));
+            }
+        }
+        tile[(ty * 34u + tx) * 2u + (tid & 1u)] = packed;
+    }
+}
+
 kernel void __ENTRY_NAME__(
     constant spvDescriptorSetBuffer0& ds [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
@@ -313,9 +343,7 @@ kernel void __ENTRY_NAME__(
         conv_packed_scalar_fallback(ds, gid, tid);
         return;
     }
-    constexpr uint tileH = 10u;
     constexpr uint tileW = 34u;
-    constexpr uint totalPix = tileH * tileW;
     constexpr uint taps = 9u;
     const int iy0 = int(oyBase) - int(p.padH);
     const int ix0 = int(oxBase) - int(p.padW);
@@ -349,47 +377,8 @@ kernel void __ENTRY_NAME__(
     if (p.Cin == 16u) {
         // Fast path for Cin==16 (5 of 6 dispatches): single tile load, no icBase loop,
         // no firstTap branch, and no trailing loop barrier.
-        if (inLrelu) {
-            #pragma clang loop unroll(full)
-            for (uint step = 0; step < 6u; ++step) {
-                const uint idx = tid + step * 128u;
-                if (idx >= totalPix * 2u) continue;
-                const uint pix = idx >> 1u;
-                const uint ty = pix / tileW;
-                const uint tx = pix % tileW;
-                const int iy = iy0 + int(ty);
-                const int ix = ix0 + int(tx);
-                uint4 packed = uint4(0);
-                if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
-                    const uint offIn = ((uint(iy) * p.inW + uint(ix)) * 16u) + ((idx & 1u) * 8u);
-                    packed = *(const device uint4 *)(inBase + offIn);
-                    half4 v0 = as_type<half4>(packed.xy);
-                    half4 v1 = as_type<half4>(packed.zw);
-                    v0 = select(v0, v0 * hAlpha, v0 < half4(0.0h));
-                    v1 = select(v1, v1 * hAlpha, v1 < half4(0.0h));
-                    packed.xy = as_type<uint2>(v0);
-                    packed.zw = as_type<uint2>(v1);
-                }
-                tg.stage.in[idx] = packed;
-            }
-        } else {
-            #pragma clang loop unroll(full)
-            for (uint step = 0; step < 6u; ++step) {
-                const uint idx = tid + step * 128u;
-                if (idx >= totalPix * 2u) continue;
-                const uint pix = idx >> 1u;
-                const uint ty = pix / tileW;
-                const uint tx = pix % tileW;
-                const int iy = iy0 + int(ty);
-                const int ix = ix0 + int(tx);
-                uint4 packed = uint4(0);
-                if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
-                    const uint offIn = ((uint(iy) * p.inW + uint(ix)) * 16u) + ((idx & 1u) * 8u);
-                    packed = *(const device uint4 *)(inBase + offIn);
-                }
-                tg.stage.in[idx] = packed;
-            }
-        }
+        if (inLrelu) stage_conv_input<true>(tg.stage.in, inBase, tid, ix0, iy0, p.inW, p.inH, 16u, 0u, hAlpha);
+        else stage_conv_input<false>(tg.stage.in, inBase, tid, ix0, iy0, p.inW, p.inH, 16u, 0u, hAlpha);
         for (uint idx = tid; idx < taps * 32u; idx += 128u) {
             const uint row16 = idx >> 1u;
             const uint half8 = (idx & 1u) * 8u;
@@ -417,43 +406,9 @@ kernel void __ENTRY_NAME__(
             }
         }
     } else {
-        bool firstTap = true;
-        uint inputOffsets[6] = {};
-        uint inputValid = 0u;
-        #pragma clang loop unroll(full)
-        for (uint step = 0; step < 6u; ++step) {
-            const uint idx = tid + step * 128u;
-            if (idx >= totalPix * 2u) continue;
-            const uint pix = idx >> 1u;
-            const uint ty = pix / tileW;
-            const uint tx = pix % tileW;
-            const int iy = iy0 + int(ty);
-            const int ix = ix0 + int(tx);
-            if (iy >= 0 && iy < int(p.inH) && ix >= 0 && ix < int(p.inW)) {
-                inputOffsets[step] = (uint(iy) * p.inW + uint(ix)) * p.Cin + (idx & 1u) * 8u;
-                inputValid |= 1u << step;
-            }
-        }
-
         for (uint icBase = 0; icBase < p.Cin; icBase += 16u) {
-            #pragma clang loop unroll(full)
-            for (uint step = 0; step < 6u; ++step) {
-                const uint idx = tid + step * 128u;
-                if (idx >= totalPix * 2u) continue;
-                uint4 packed = uint4(0);
-                if ((inputValid & (1u << step)) != 0u) {
-                    packed = *(const device uint4 *)(inBase + inputOffsets[step] + icBase);
-                }
-                if (inLrelu) {
-                    half4 v0 = as_type<half4>(packed.xy);
-                    half4 v1 = as_type<half4>(packed.zw);
-                    v0 = select(v0, v0 * hAlpha, v0 < half4(0.0h));
-                    v1 = select(v1, v1 * hAlpha, v1 < half4(0.0h));
-                    packed.xy = as_type<uint2>(v0);
-                    packed.zw = as_type<uint2>(v1);
-                }
-                tg.stage.in[idx] = packed;
-            }
+            if (inLrelu) stage_conv_input<true>(tg.stage.in, inBase, tid, ix0, iy0, p.inW, p.inH, p.Cin, icBase, hAlpha);
+            else stage_conv_input<false>(tg.stage.in, inBase, tid, ix0, iy0, p.inW, p.inH, p.Cin, icBase, hAlpha);
             for (uint idx = tid; idx < taps * 32u; idx += 128u) {
                 const uint row16 = idx >> 1u;
                 const uint half8 = (idx & 1u) * 8u;
@@ -476,10 +431,9 @@ kernel void __ENTRY_NAME__(
                     WTensor wT(stageW + tap * 256u, extents<int32_t, 16, 16>());
                     InTensor inT0(stageIn + ((r0 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
                     InTensor inT1(stageIn + ((r1 + ky) * tileW + kx) * 16u, extents<int32_t, 16, 32>());
-                    if (firstTap) {
+                    if (tap == 0u && icBase == 0u) {
                         mmFirst.run(inT0, wT, acc0);
                         mmFirst.run(inT1, wT, acc1);
-                        firstTap = false;
                     } else {
                         mmAcc.run(inT0, wT, acc0);
                         mmAcc.run(inT1, wT, acc1);
@@ -509,7 +463,7 @@ kernel void __ENTRY_NAME__(
     const float4 b2 = *(const device float4 *)(ds.m_8 + ocBase + 8);
     const float4 b3 = *(const device float4 *)(ds.m_8 + ocBase + 12);
 
-    if (p.flags == 0u) {
+    if ((p.flags & ~1u) == 0u) {
         for (uint rr = 0; rr < 2u; ++rr) {
             const uint oy = oyBase + simd_id * 2u + rr;
             if (oy >= p.outH) continue;
@@ -539,17 +493,126 @@ kernel void __ENTRY_NAME__(
                 const uint c = ci * 4u;
                 float4 val = *(const threadgroup float4 *)(src + c) + bs[ci];
                 float4 rv = hasRes ? float4(*(const device half4 *)(resBase + off + c)) : float4(0.0f);
-                half4 out4;
-                out4.x = half(apply_epilogue(val.x, rv.x, p.flags, p.lreluAlpha));
-                out4.y = half(apply_epilogue(val.y, rv.y, p.flags, p.lreluAlpha));
-                out4.z = half(apply_epilogue(val.z, rv.z, p.flags, p.lreluAlpha));
-                out4.w = half(apply_epilogue(val.w, rv.w, p.flags, p.lreluAlpha));
+                const bool preResidual = (p.flags & 36u) == 36u;
+                if (preResidual) val += rv;
+                if (p.flags & 2u) val = select(val, val * p.lreluAlpha, val < 0.0f);
+                if (p.flags & 8u) {
+                    const float4 u = 0.79788458347320556640625f * (val + 0.0447149984538555145263671875f * val * val * val);
+                    val = 0.5f * val * (1.0f + precise::tanh(fast::clamp(u, -15.0f, 15.0f)));
+                }
+                if (p.flags & 16u) val = fast::clamp(val, -6.0f, 6.0f);
+                if (hasRes && !preResidual) val += rv;
+                const half4 out4 = half4(val);
                 *(device half4 *)(outBase + off + c) = out4;
             }
         }
     }
 }
 """
+
+
+CONV_FUSE_KEY = "fg_lite_mf.slang:conv_fuse_packed_m1"
+CONV_FUSE_MPP_MSL = r"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct FuseArgs {
+    constant uint *params [[id(0)]];
+    const device half4 *features [[id(1)]];
+    const device float2 *forward [[id(2)]];
+    const device float2 *backward [[id(3)]];
+    const device half *weights [[id(4)]];
+    const device float4 *bias [[id(5)]];
+    const device half4 *residual [[id(6)]];
+    device half4 *output [[id(7)]];
+};
+
+// One simdgroup handles a row of 32 pixels. The graph uses 16 current
+// features and 16 warped features; quantize the warp before multiplication.
+kernel void __ENTRY_NAME__(constant FuseArgs &args [[buffer(0)]],
+                           uint3 group [[threadgroup_position_in_grid]],
+                           uint row [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup union alignas(16) Scratch {
+        half4 input[32 * 8];
+        float output[32 * 16];
+    } scratch[8];
+    threadgroup uint4 packedWeights[64];
+    const uint tid = row * 32u + lane;
+    if (tid < 64u) packedWeights[tid] = ((const device uint4 *)args.weights)[tid];
+    constant uint *p = args.params;
+    const uint2 pixel = group.xy * uint2(32, 8) + uint2(lane, row);
+    const uint2 src = pixel - uint2(p[9], p[8]);
+    const uint2 featureSize(p[22], p[21]);
+    const uint plane = featureSize.x * featureSize.y;
+    threadgroup half4 *input = scratch[row].input + lane * 8u;
+    if (all(src < uint2(p[1], p[0]))) {
+        const uint pos = src.y * featureSize.x + src.x;
+        const float2 mv = group.z == 0u ? args.forward[pos] : args.backward[pos];
+        const float2 warp = clamp(float2(src) + mv * 0.25f, 0.0f, float2(featureSize - 1u));
+        const uint2 lo = uint2(warp);
+        const uint2 hi = min(lo + 1u, featureSize - 1u);
+        const float2 f = warp - float2(lo);
+        const float2 g = 1.0f - f;
+        const device half4 *other = args.features + (1u - group.z) * plane * 4u;
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            input[c] = args.features[(group.z * plane + pos) * 4u + c];
+            float4 sum = float4(other[(lo.y * featureSize.x + lo.x) * 4u + c]) * (g.x * g.y);
+            sum += float4(other[(lo.y * featureSize.x + hi.x) * 4u + c]) * (f.x * g.y);
+            sum += float4(other[(hi.y * featureSize.x + lo.x) * 4u + c]) * (g.x * f.y);
+            sum += float4(other[(hi.y * featureSize.x + hi.x) * 4u + c]) * (f.x * f.y);
+            input[c + 4u] = half4(sum);
+        }
+    } else {
+        for (uint c = 0; c < 8u; ++c) input[c] = half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    using Input = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;
+    using Weight = tensor<threadgroup half, extents<int32_t, 16, 32>, tensor_inline>;
+    using Output = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>;
+    Input tile((threadgroup half *)scratch[row].input, extents<int32_t, 32, 32>());
+    Weight weights((threadgroup half *)packedWeights, extents<int32_t, 16, 32>());
+    constexpr auto desc = matmul2d_descriptor(32, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<Input, Weight, float>();
+    mm.run(tile, weights, acc);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    Output result(scratch[row].output, extents<int32_t, 16, 32>());
+    acc.store(result);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (all(pixel < uint2(p[3], p[2]))) {
+        const uint dst = ((group.z * p[2] + pixel.y) * p[3] + pixel.x) * 4u;
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            float4 sum = ((threadgroup float4 *)scratch[row].output)[lane * 4u + c];
+            args.output[dst + c] = half4((sum + args.bias[c]) + float4(args.residual[dst + c]));
+        }
+    }
+}
+"""
+
+
+def supports_fuse_mpp(programs, fields):
+    # Only flag 4 (bias + post-activation residual, no LReLU) is present in
+    # B20. Keep the portable implementation if any encoding needs other flags,
+    # the three-bank difference mode, another workgroup layout or wider K.
+    expected = {16: 32, 20: 16, 24: 1, 28: 1, 40: 4, 44: 1, 96: 16}
+    for program in programs.values():
+        for variant in program["variants"]:
+            for stages in variant["stages"].values():
+                for stage in stages:
+                    if stage.get("kernel") != CONV_FUSE_KEY:
+                        continue
+                    uniforms = {fields[k][0]: v for k, v in stage["uniforms"].items() if k in fields}
+                    if stage["threads"] != [64, 4, 1] or stage["groups"][2] != 2:
+                        return False
+                    if any(uniforms.get(offset) != value for offset, value in expected.items()):
+                        return False
+    return True
 
 
 def strip_optnone_msl(msl_code):
@@ -896,25 +959,30 @@ def prepare_v20(addon, output, backend="packed"):
         mpp_kernels = {}
         metallib_mpp_name = None
         conv_key = "conv_mf.slang:conv_packed_m1"
-        if backend == "packed" and conv_key in kernel_meta:
-            mpp_entry = kernel_meta[conv_key]["entry"] + "_mpp"
+        overrides = {conv_key: CONV_PACKED_M1_MPP_MSL}
+        if CONV_FUSE_KEY in kernel_meta and supports_fuse_mpp(raw_programs, kernel_uniform_fields[CONV_FUSE_KEY]):
+            overrides[CONV_FUSE_KEY] = CONV_FUSE_MPP_MSL
+        mpp_objects = []
+        for key, shader in overrides.items():
+            if backend != "packed" or key not in kernel_meta:
+                continue
+            mpp_entry = kernel_meta[key]["entry"] + "_mpp"
             mpp_src = compile_dir / (mpp_entry + ".metal")
             mpp_air = compile_dir / (mpp_entry + ".air")
-            mpp_src.write_text(CONV_PACKED_M1_MPP_MSL.replace("__ENTRY_NAME__", mpp_entry))
-            mpp_compile = subprocess.run(
+            mpp_src.write_text(shader.replace("__ENTRY_NAME__", mpp_entry))
+            compiled = subprocess.run(
                 ["xcrun", "metal", "-std=metal4.0", "-O3", "-c", str(mpp_src), "-o", str(mpp_air)],
-                capture_output=True,
-                text=True,
-                timeout=60,
+                capture_output=True, text=True, timeout=60,
             )
-            if mpp_compile.returncode == 0:
-                metallib_mpp_name = "kernels_mpp.metallib"
-                subprocess.run(
-                    ["xcrun", "metallib", str(mpp_air), "-o", str(build / metallib_mpp_name)],
-                    check=True,
-                    timeout=60,
-                )
-                mpp_kernels[conv_key] = mpp_entry
+            if compiled.returncode:
+                print(f"ANR: portable fallback for {key}: {compiled.stderr}", file=sys.stderr)
+                continue
+            mpp_objects.append(str(mpp_air))
+            mpp_kernels[key] = mpp_entry
+        if mpp_objects:
+            metallib_mpp_name = "kernels_mpp.metallib"
+            subprocess.run(["xcrun", "metallib", *mpp_objects, "-o", str(build / metallib_mpp_name)],
+                           check=True, timeout=60)
 
         encodings_meta = {}
         for enc_name in ("pq10", "srgb8", "scrgb16"):

@@ -305,6 +305,7 @@ struct Session {
     std::map<int, NativePass> native;
     std::map<std::string,std::vector<int>> nativeSequence;
     std::vector<std::string> order;
+    bool nativeBordersUnused = false;
 };
 
 struct FrameSlot {
@@ -351,8 +352,9 @@ struct View {
     bool cacheValid = false, skippedInference = false, partialInference = false;
     bool qualityValid = false, retrainedWeights = false;
     bool zeroScratch = true, zeroTargets = true;
+    bool exposureIsOne = false; // both texels, not just this frame's input
     bool usedMetal4Intermediates = false;
-    void invalidate() { fsr4_input_invalidate(&inputHistory);cacheValid=false;qualityValid=false;partialInference=false; }
+    void invalidate() { fsr4_input_invalidate(&inputHistory);cacheValid=false;qualityValid=false;partialInference=false;exposureIsOne=false; }
 };
 
 class Runtime {
@@ -386,7 +388,7 @@ public:
         @try {
             if(m4) queue_before(enc);
             copy(enc,m4,*slot,"copyOnly",source,output,sourceRect,outputRect.x,outputRect.y,8192,false);
-            helper(enc,m4,*slot,"retire","fsr411_retire",{{slot->constants,FrameSlot::kDone}},{},MTLSizeMake(1,1,1));
+            helper(enc,m4,*slot,"retire","fsr411_retire",{{slot->constants,FrameSlot::kDone}},{},MTLSizeMake(1,1,1),!m4);
             if(m4) queue_after(enc);
             [enc endEncoding]; return true;
         } @catch(NSException *exception) {
@@ -463,6 +465,8 @@ public:
             sizes={};
             for(unsigned i=0;i<9;++i) {sizes.v[i][0]=p.alignedUW>>shifts[i];sizes.v[i][1]=p.alignedUH>>shifts[i];}
         }
+        const bool diagnostic = !options.captureStages.empty() || slot->stageProfiler;
+        const bool skipPads = native_or_portable && session->nativeBordersUnused && skipNativePad_ && !diagnostic;
         fill_constants(*slot, *session, p, sizes, rcas, options.sharpness,
                        options.pixelFix ? std::clamp(options.pixelFixFloor, 0.f, 1.f) : 0.f);
         const LossyConstants lc={skip?1u:0u,p.alignedUW/4u,p.alignedUH/4u,0};
@@ -474,7 +478,7 @@ public:
         const LiteLossyConstants llc={(skip?1u:0u)|(partial?2u:0u)|(reusable?4u:0u),
             session->neuralTileSize,uint32_t(view.encodes&1u),0u};
         put(*slot,kLiteLossy,llc);
-        for(const auto &item:session->native) {
+        if (session->neuralTileSize) for(const auto &item:session->native) {
             const auto &n=item.second;
             const unsigned shape=n.inputDispatch?n.inputSlot:n.outputSlot;
             const NeuralTileConstants tc={partial?session->neuralTileSize:0u,uint32_t(view.encodes&1u),item.first==13?0u:32u,
@@ -513,6 +517,7 @@ public:
         __atomic_store_n((uint32_t *)((uint8_t *)slot->constants.contents + FrameSlot::kDone), 0u, __ATOMIC_RELEASE);
         Bindings b{frame.color, frame.depth, frame.motion, frame.output,
                    p.exposureMode == FSR4_INPUT_EXPOSURE_TEXTURE ? frame.exposure : exposureOne_, &view, rcas};
+        bool exposureIsOne = view.exposureIsOne;
         @try {
             if (m4) queue_before(enc);
             if (view.zeroScratch) clear_buffer(enc, m4, *slot, "clearScratch", view.scratch, 8192);
@@ -523,11 +528,13 @@ public:
                 // subsequent frames can sample them. Preserve initialization
                 // for newly supplied targets when history is not reset.
                 if (!p.reset) {
-                    clear_texture(enc, m4, *slot, "clearHistory", view.history);
-                    clear_texture(enc, m4, *slot, "clearReprojected", view.reprojected);
-                    clear_texture(enc, m4, *slot, "clearRecurrent", view.recurrent);
+                    clear_texture(enc, m4, *slot, "clearHistory", view.history, false);
+                    clear_texture(enc, m4, *slot, "clearReprojected", view.reprojected, false);
+                    clear_texture(enc, m4, *slot, "clearRecurrent", view.recurrent, false);
                 }
-                helper(enc, m4, *slot, "initExposure", "fsr411_init_exposure", {}, {view.autoExposure}, MTLSizeMake(1,1,1));
+                helper(enc, m4, *slot, "initExposure", "fsr411_init_exposure", {}, {view.autoExposure}, MTLSizeMake(1,1,1), false);
+                if (!slot->stageProfiler) barrier(enc, m4);
+                exposureIsOne = true;
             }
             if (p.copyMask & FSR4_INPUT_COPY_COLOR) {
                 copy(enc, m4, *slot, "copyColor", frame.color, view.colorCopy, p.colorRegion, 0, 0, 8448, false, false);
@@ -541,9 +548,22 @@ public:
                 copy(enc, m4, *slot, "copyMotion", frame.motion, view.motionCopy, p.motionRegion, 0, 0, 8960, false, false);
                 b.motion = view.motionCopy;
             }
-            // All three copies write independent internal textures; publish
-            // them together before a snapshot, exposure or PRE can read them.
-            if (!slot->stageProfiler && (b.color != frame.color || b.depth != frame.depth || b.motion != frame.motion))
+            const bool copied = b.color != frame.color || b.depth != frame.depth || b.motion != frame.motion;
+            const bool neutral = !p.autoExposure && p.exposureMode != FSR4_INPUT_EXPOSURE_TEXTURE;
+            const bool updateExposure = !p.autoExposure && (!neutral || !exposureIsOne || view.zeroTargets);
+            if (updateExposure) {
+                const uint32_t reset = p.reset;
+                put(*slot, 9472, reset);
+                helper(enc, m4, *slot, "updateExposure", "fsr411_exposure",
+                       {{slot->constants,9472}}, {b.exposure,view.autoExposure}, MTLSizeMake(1,1,1), false);
+            }
+            // prepare_color depends only on color and exposure. With direct
+            // color and a stable neutral exposure it can overlap depth/MV copies.
+            const bool earlyPrepare = session->preparedColor && copied && b.color == frame.color &&
+                neutral && !updateExposure && !slot->snapshot && !slot->stageProfiler;
+            if (earlyPrepare)
+                dispatch(enc,m4,*slot,*session,"prepare_color",MTLSizeMake(ceil_div(p.rw,16),ceil_div(p.rh,16),1),b,false);
+            if (!slot->stageProfiler && (copied || updateExposure))
                 barrier(enc, m4);
             if (slot->snapshot) {
                 const Fsr4InputRect renderRegion{0,0,p.rw,p.rh}, motionRegion{0,0,p.mvW,p.mvH};
@@ -563,16 +583,15 @@ public:
                 // DirectX globallycoherent texture/atomic publication rules.
                 if(session->splitAutoExposure && std::max(p.rw,p.rh)>=128)
                     dispatch(enc,m4,*slot,*session,"ae_finalize",MTLSizeMake(1,1,1),b);
-            } else {
-                const uint32_t reset = p.reset;
-                put(*slot, 9472, reset);
-                helper(enc, m4, *slot, "updateExposure", "fsr411_exposure",
-                       {{slot->constants,9472}}, {b.exposure,view.autoExposure}, MTLSizeMake(1,1,1));
             }
-            if (session->preparedColor)
+            // Changing exposure mode resets history in fsr4_input_prepare.
+            // Without a reset, a manual update copies the old current texel.
+            exposureIsOne = neutral && (exposureIsOne || p.reset);
+            if (session->preparedColor && !earlyPrepare)
                 dispatch(enc,m4,*slot,*session,"prepare_color",MTLSizeMake(ceil_div(p.rw,16),ceil_div(p.rh,16),1),b);
             for (const auto &name : session->order) {
                 if (skip && name!="pre" && name!="post") continue;
+                if (skipPads && name.rfind("pad",0) == 0) continue;
                 if (name=="post" && session->externalPostCnb && !skip)
                     dispatch_native(enc,m4,*slot,*session,13,view,sizes);
                 const int pass = name.rfind("pass",0) == 0 ? std::atoi(name.c_str()+4) : 0;
@@ -580,7 +599,7 @@ public:
                 if(native_or_portable && sequence!=session->nativeSequence.end()) {
                     for(int id:sequence->second) dispatch_native(enc,m4,*slot,*session,id,view,sizes);
                 } else if (native_or_portable && pass && session->native.count(pass)) {
-                    dispatch_native(enc, m4, *slot, *session, pass, view, sizes);
+                    dispatch_native(enc,m4,*slot,*session,pass,view,sizes);
                 } else {
                     MTLSize groups;
                     if (name == "pre") groups = MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1);
@@ -638,7 +657,7 @@ public:
                 // token changes to one. Later frames never write these resources.
                 helper(enc,m4,*slot,"snapshotDone","fsr411_retire",{{slot->snapshot->completion,0}},{},MTLSizeMake(1,1,1));
             }
-            helper(enc,m4,*slot,"retire","fsr411_retire",{{slot->constants,FrameSlot::kDone}}, {}, MTLSizeMake(1,1,1));
+            helper(enc,m4,*slot,"retire","fsr411_retire",{{slot->constants,FrameSlot::kDone}}, {}, MTLSizeMake(1,1,1),!m4);
             if (m4) queue_after(enc);
             [enc endEncoding];
         } @catch (NSException *exception) {
@@ -648,6 +667,7 @@ public:
             return fail("FSR 4.1.1 encode: " + utf8(exception.reason));
         }
         view.zeroScratch = view.zeroTargets = false;
+        view.exposureIsOne = exposureIsOne;
         fsr4_input_commit(&view.inputHistory,&p);
         view.prepared = p;
         view.variantKey = session->key;
@@ -689,9 +709,18 @@ private:
     // Simd probe result per Runtime (one device): -1 unknown, 0 failed, 1 ok.
     int simdVerified_ = -1, winogradVerified_ = -1;
     int mppEnabled_ = -1;
-    std::map<int,uint32_t> mppVerified_; // same library descriptors, one probe per tier
+    std::map<std::pair<int,bool>,uint32_t> mppVerified_; // tiled no-compile source may be an older revision
     bool simdFailed_ = false;
     bool supportsApple10_ = false;
+    static bool enabled_by_default(const char *key) {
+        const char *value = std::getenv(key);
+        return !value || std::strcmp(value,"0") != 0;
+    }
+    const bool skipNativePad_ = enabled_by_default("FSR4_SKIP_NATIVE_PAD");
+    const bool preTileEnabled_ = [this] {
+        const char *value = std::getenv("FSR4_LITE_PRE_TILE");
+        return value && *value ? *value != '0' : supportsApple10_;
+    }();
 
     bool native_capable() const {
         if (@available(macOS 26.0,*)) return [device_ supportsFamily:static_cast<MTLGPUFamily>(1010)]
@@ -709,11 +738,12 @@ private:
         }
         return mppEnabled_ == 1;
     }
-    uint32_t verify_mpp(id<MTLLibrary> lib, int tier) {
+    uint32_t verify_mpp(id<MTLLibrary> lib, int tier, bool tiled) {
         if (!mpp_tuning_enabled()) return 0;
-        auto previous=mppVerified_.find(tier);
+        const auto key = std::make_pair(tier,tiled);
+        auto previous=mppVerified_.find(key);
         if (previous!=mppVerified_.end()) return previous->second;
-        mppVerified_.emplace(tier,0);
+        mppVerified_.emplace(key,0);
         // The probe and real entries instantiate exactly the same fixed
         // descriptors and operand types in this tier's library. Dimensions,
         // model weights and epilogues do not determine register ownership.
@@ -743,7 +773,7 @@ private:
         if(cb.status!=MTLCommandBufferStatusCompleted || (mask & ~kMppChainKnownMask)) {
             fsr4_logf("FSR INT8 MPP: layout probe failed; keeping established kernels");return 0;
         }
-        mppVerified_[tier]=mask;
+        mppVerified_[key]=mask;
         fsr4_logf("FSR INT8 MPP: register-layout mask 0x%02x verified for tier %d",mask,tier);
         return mask;
     }
@@ -890,7 +920,10 @@ private:
             v.recurrent = texture(MTLPixelFormatRGBA8Unorm,p.alignedUW,p.alignedUH);
             v.width=p.alignedUW; v.height=p.alignedUH; v.zeroTargets=true;
         }
-        if (!v.autoExposure) v.autoExposure=texture(MTLPixelFormatR32Float,2,1);
+        if (!v.autoExposure) {
+            v.autoExposure=texture(MTLPixelFormatR32Float,2,1);
+            v.zeroTargets=true;
+        }
         bool ok = v.scratch && v.history && v.reprojected && v.recurrent && v.autoExposure;
         if (s.preparedColor) {
             // Lite Lossy's prepared colour is consumed only by its own PRE/
@@ -1014,6 +1047,34 @@ private:
         if (![result isKindOfClass:[NSDictionary class]]) { error="invalid FSR 4.1.1 manifest: "+path+": "+metal_error(e); return nil; }
         return result;
     }
+    id<MTLComputePipelineState> native_pipeline(id<MTLLibrary> lib, const std::string &name, const NativePass &pass,
+            bool specialize, bool dynamicOffset, bool descriptorPso, bool simd32, std::string &error) {
+        NSError *e=nil;
+        id<MTLFunction> fn=nil;
+        if (specialize) {
+            const auto metadata=specialize_metadata(pass.parameters,dynamicOffset);
+            MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
+            [values setConstantValues:metadata.values type:MTLDataTypeUInt4 withRange:NSMakeRange(0,kPassSpecializationCount)];
+            fn=[lib newFunctionWithName:ns(name) constantValues:values error:&e];
+        } else fn=[lib newFunctionWithName:ns(name)];
+        id<MTLComputePipelineState> pso=nil;
+        if (fn && descriptorPso) {
+            MTLComputePipelineDescriptor *desc=[MTLComputePipelineDescriptor new];
+            desc.computeFunction=fn;
+            desc.maxTotalThreadsPerThreadgroup=pass.threads;
+            desc.threadGroupSizeIsMultipleOfThreadExecutionWidth=pass.threads%32u==0;
+            pso=[device_ newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&e];
+        } else if (fn) pso=[device_ newComputePipelineStateWithFunction:fn error:&e];
+        if (!pso) { error=metal_error(e); return nil; }
+        if (pso.maxTotalThreadsPerThreadgroup < pass.threads) {
+            error="pipeline "+name+" supports fewer threads than its tile needs"; return nil;
+        }
+        if (simd32 && (pso.threadExecutionWidth != 32 || pso.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength)) {
+            error="pipeline "+name+" exceeds the verified SIMD32/shared-memory contract"; return nil;
+        }
+        return pso;
+    }
+
     bool load_native(Session &s, bool compile, Kernels kind, std::string &error) {
         const bool useMpp=kind==Kernels::Mpp, useSimd=kind==Kernels::Simd;
         const std::string dir=buildDir_+(s.modelLite?"/fsr412_native_":"/fsr411_native_")+std::to_string(s.tier)+(s.ultraPerformance?"_ultraperformance":"")
@@ -1088,7 +1149,7 @@ private:
         id<MTLLibrary> lib=[device_ newLibraryWithSource:source options:co error:&e];
         if (!lib) { error=metal_error(e); return false; }
         if (useSimd && !verify_simd(lib,error)) return false;
-        s.mppFeatures=useMpp?verify_mpp(lib,s.tier):0;
+        s.mppFeatures=useMpp?verify_mpp(lib,s.tier,s.neuralTileSize!=0):0;
         // Exact F(2x2,3x3) for all 3x3 blocks (CNB16, FNB32, CT32, FNB64, CT64)
         // that pass the per-pass lossless bound gate. DS blocks stay direct.
         const bool winogradDevice=useSimd && verify_winograd(lib);
@@ -1148,31 +1209,9 @@ private:
             // for each logical pass. Dimensions remain per-frame parameters.
             const std::string pipelineKey=name+(specialize?"/"+utf8(key):"");
             if (!states.count(pipelineKey)) {
-                id<MTLFunction> fn=nil;
-                if (specialize) {
-                    const auto metadata=specialize_metadata(np.parameters,[key intValue]==13);
-                    MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
-                    [values setConstantValues:metadata.values type:MTLDataTypeUInt4
-                                    withRange:NSMakeRange(0,kPassSpecializationCount)];
-                    fn=[lib newFunctionWithName:ns(name) constantValues:values error:&e];
-                } else fn=[lib newFunctionWithName:ns(name)];
-                id<MTLComputePipelineState> pso=nil;
-                // Fixed dispatch contracts, including verified register-only
-                // MPP entries. Never budget for unused 1024-thread groups.
-                if (fn && (s.modelLite || useSimd || (useMpp && mpp_tuning_enabled()))) {
-                    MTLComputePipelineDescriptor *descriptor=[MTLComputePipelineDescriptor new];
-                    descriptor.computeFunction=fn;
-                    descriptor.maxTotalThreadsPerThreadgroup=np.threads;
-                    descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth=descriptor.maxTotalThreadsPerThreadgroup%32u==0;
-                    pso=[device_ newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&e];
-                } else if (fn) pso=[device_ newComputePipelineStateWithFunction:fn error:&e];
-                if (!pso) { error=metal_error(e); return false; }
-                if (pso.maxTotalThreadsPerThreadgroup < np.threads) {
-                    error="pipeline "+name+" supports fewer threads than its tile needs"; return false;
-                }
-                if ((useSimd || useMpp) && (pso.threadExecutionWidth != 32 || pso.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength)) {
-                    error="pipeline "+name+" exceeds the verified SIMD32/shared-memory contract"; return false;
-                }
+                auto pso=native_pipeline(lib,name,np,specialize,[key intValue]==13,
+                    s.modelLite || useSimd || (useMpp && mpp_tuning_enabled()),useSimd || useMpp,error);
+                if (!pso) return false;
                 states.emplace(pipelineKey,pso);
             }
             np.pso=states.at(pipelineKey);
@@ -1183,6 +1222,11 @@ private:
             if (np.inputSlot>=17 || np.outputSlot>=17 || np.skipSlot>=17 || !np.tileX || !np.tileY || !np.threads) { error="invalid native dispatch metadata"; return false; }
             s.native.emplace([key intValue],np);
         }
+        // Legacy caches may omit a native pass and fall back to an imported
+        // border-reading shader. Only elide pads on a fully native graph.
+        s.nativeBordersUnused = s.externalPostCnb;
+        for (int pass=1; pass <= (s.modelLite ? 4 : 12); ++pass)
+            if (!s.native.count(pass)) s.nativeBordersUnused = false;
         if (!transformed.empty()) {
             s.winogradWeights=[device_ newBufferWithBytes:transformed.data() length:transformed.size()*sizeof(_Float16) options:MTLResourceStorageModeShared];
             if (!s.winogradWeights) { error="cannot allocate simd Winograd weights"; return false; }
@@ -1319,7 +1363,7 @@ private:
     template <typename T> static void put(FrameSlot &slot, NSUInteger offset, const T &value) {
         memcpy((uint8_t *)slot.constants.contents+offset,&value,sizeof(T));
     }
-    void fill_constants(FrameSlot &slot, const Session &s, const Fsr4InputPrepared &p, const TensorSizes &sizes, bool rcas, float sharpness, float pixelFixFloor = 0.f) {
+    void fill_constants(FrameSlot &slot, const Session &s, const Fsr4InputPrepared &p, const TensorSizes &sizes, bool rcas, float sharpness, float pixelFixFloor) {
         FrameConstants c={};
         c.inv_size[0]=1.f/p.alignedUW; c.inv_size[1]=1.f/p.alignedUH;
         c.scale[0]=float(p.alignedUW)/p.rw; c.scale[1]=float(p.alignedUH)/p.rh;
@@ -1451,8 +1495,8 @@ private:
         if(publish || slot.stageProfiler) barrier(enc,m4);
         if(slot.stageProfiler) slot.stageProfiler->end_stage(enc);
     }
-    void clear_texture(id __strong &enc,bool m4,FrameSlot &s,const std::string &tag,id<MTLTexture> t) {
-        helper(enc,m4,s,tag,"fsr411_clear_texture",{},{t},MTLSizeMake(t.width,t.height,1));
+    void clear_texture(id __strong &enc,bool m4,FrameSlot &s,const std::string &tag,id<MTLTexture> t,bool publish=true) {
+        helper(enc,m4,s,tag,"fsr411_clear_texture",{},{t},MTLSizeMake(t.width,t.height,1),publish);
     }
     void clear_buffer(id __strong &enc,bool m4,FrameSlot &s,const std::string &tag,id<MTLBuffer> b,NSUInteger off) {
         uint32_t count=uint32_t(b.length/16); put(s,off,count);
@@ -1563,9 +1607,7 @@ private:
         [NSException raise:@"FSR411Binding" format:@"Unknown buffer binding %u",unsigned(kind)]; return {nil,0};
     }
     bool lite_pre_tile_fits(const Session &s,const Fsr4InputPrepared &p) const {
-        if (!s.preTileSide) return false;
-        const char *forced = std::getenv("FSR4_LITE_PRE_TILE");
-        if (forced && *forced ? *forced == '0' : !supportsApple10_) return false;
+        if (!s.preTileSide || !preTileEnabled_) return false;
         // See pre_opt.pre_tile: both footprints fit a single 16x16 tile.
         const float maxInvScale = float(s.preTileSide - 3u) / 18.f;
         return float(p.rw)/p.alignedUW <= maxInvScale && float(p.rh)/p.alignedUH <= maxInvScale &&

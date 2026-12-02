@@ -25,6 +25,25 @@ installer = module("anr_installer_test", "tools/crossover/crossover_fsr4.py")
 
 
 class AnrTest(unittest.TestCase):
+    def test_fuse_mpp_rejects_unsupported_dispatches(self):
+        values = {16: 32, 20: 16, 24: 1, 28: 1, 40: 4, 44: 1, 96: 16}
+        fields = {str(offset): (offset, 0) for offset in values}
+        stage = {
+            "kernel": prepare.CONV_FUSE_KEY,
+            "threads": [64, 4, 1],
+            "groups": [3, 5, 2],
+            "uniforms": {str(offset): value for offset, value in values.items()},
+        }
+        programs = {"pq10": {"variants": [{"stages": {"pair": [stage]}}]}}
+        self.assertTrue(prepare.supports_fuse_mpp(programs, fields))
+        for offset in values:
+            with self.subTest(offset=offset), patch.dict(stage["uniforms"], {str(offset): {"x": 1}}):
+                self.assertFalse(prepare.supports_fuse_mpp(programs, fields))
+        with patch.dict(stage, threads=[64, 2, 1]):
+            self.assertFalse(prepare.supports_fuse_mpp(programs, fields))
+        with patch.dict(stage, groups=[3, 5, 3]):
+            self.assertFalse(prepare.supports_fuse_mpp(programs, fields))
+
     def pack(self, members):
         try:
             import zstandard

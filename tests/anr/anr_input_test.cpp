@@ -39,5 +39,13 @@ int main(){
     uint32_t dimensions[4];memcpy(dimensions,buffer+36,16);assert(dimensions[0]==1920&&dimensions[1]==1080);
     for(unsigned i=204;i<208;++i)assert(buffer[i]==0xaa);
     fsr4_anr_frame_constants(&f,buffer,0);memcpy(&flags,buffer+32,4);assert(!(flags&256));
+    uint8_t original[208];
+    memcpy(original,buffer,sizeof(buffer));
+    fsr4_anr_render_dm_constants(&f,buffer,0);
+    memcpy(floats,buffer,32);
+    memcpy(dimensions,buffer+36,16);
+    assert(floats[4]==1280&&floats[5]==720);
+    assert(dimensions[0]==1280&&dimensions[1]==720&&dimensions[2]==1280&&dimensions[3]==720);
+    assert(!memcmp(original,buffer,16)&&!memcmp(original+24,buffer+24,12)&&!memcmp(original+52,buffer+52,156));
     puts("ANR frame ABI/input checks passed");
 }

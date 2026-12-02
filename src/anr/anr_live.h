@@ -95,6 +95,16 @@ static inline void fsr4_anr_frame_constants(const Fsr4AnrFrame *f,uint8_t out[20
     float camera[]={1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0};
     memcpy(out+76,camera,sizeof(camera));
 }
+
+// V.B20 d1 samples depth/motion on independent grids. With render-sized
+// inputs it applies the output/render motion ratio itself, after motionScale.
+static inline void fsr4_anr_render_dm_constants(const Fsr4AnrFrame *f, uint8_t out[204], int stateValid) {
+    fsr4_anr_frame_constants(f, out, stateValid);
+    const float scales[] = {f->motionScaleX, f->motionScaleY};
+    const uint32_t sizes[] = {f->rw, f->rh, f->rw, f->rh};
+    memcpy(out + 16, scales, sizeof(scales));
+    memcpy(out + 36, sizes, sizeof(sizes));
+}
 #ifdef __cplusplus
 }
 #endif

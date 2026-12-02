@@ -99,13 +99,14 @@ Turn on DLSS Frame Generation in the game.
 | **Resolution** | Any size from `640x360` to `7680x4320`, including `1710x1073` |
 | **Color** | Native `srgb8`, `pq10`, `scrgb16`, no round-trip conversion |
 | **Modes** | `ANR 2x` and `ANR 3x` (`t=1/3` and `t=2/3` from one pair pass) |
-| **M5 cost** | **3.18 ms** in 2x, **4.69 ms** in 3x (1080p PQ10) |
+| **M5 cost** | **2.82 ms** in 2x, **4.22 ms** in 3x (1080p PQ10, cool ABBA; post-v4.3 kernels: MPP NAX `conv_fuse_packed_m1` −62%..−70%, `occl_flags` −15%..−16%, `conv_packed_m1` −10%, `reverse_gather` −8%) |
 
 ```sh
 python3 tools/anr/prepare.py --addon /path/to/anr-fg-V.B20-addon.zip --output build/anr_runtime_v20
 ```
 
 ANR weights and compiled shaders stay local under `build/` and are never distributed.
+Live ANR now allocates depth/motion scratch lazily, uses render-sized `anr_import_dm` on exact 1:1/2:1 ratios (opt-in `FSR4_ANR_NATIVE_DM=1` for arbitrary ratios, `FSR4_ANR_WAVE_SCHEDULE=1` for opt-in wave reordering), and FSR 4.1.1/4.1.2 elide dead `pad*` dispatches on fully native graphs (`FSR4_SKIP_NATIVE_PAD=0` to disable), coalesce barriers, skip neutral `{1,1}` exposure passes, and deduplicate POST exposure loads.
 3x pacing in arbitrary games is still experimental. [Setup, cost and limits](docs/ANR_RESEARCH.md)
 
 ---

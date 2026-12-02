@@ -25,6 +25,7 @@
 namespace {
 
 constexpr uint32_t kNativeEncodingBit = 8u;
+constexpr uint32_t kRenderDmBit = 16u;
 
 struct Convert {
     uint32_t width, height, rw, rh, encoding, reversed;
@@ -62,6 +63,8 @@ struct View {
     unsigned activeSlot = 0, nextSlot = 0;
     uint32_t width = 0, height = 0, rw = 0, rh = 0;
     int encoding = 0;
+    float whiteNits = 203.f;
+    bool nativeRenderDm = false;
     MTLPixelFormat outputFormat = MTLPixelFormatInvalid;
     bool history = false, swapPending = false, failed = false;
     std::chrono::steady_clock::time_point lastFrame, nextUIStats;
@@ -374,6 +377,13 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
     v->rh = f.rh;
     v->encoding = f.colorEncoding;
     v->outputFormat = outputFmt;
+    const char *white = getenv("FSR4_ANR_WHITE_NITS");
+    if (white) {
+        const float value = strtof(white, nullptr);
+        if (std::isfinite(value) && value > 0) v->whiteNits = value;
+    }
+    const char *nativeDm = getenv("FSR4_ANR_NATIVE_DM");
+    v->nativeRenderDm = nativeDm && strcmp(nativeDm, "1") == 0;
     v->runtime = std::make_unique<anr::Runtime>(v->device, directory);
 
     const anr::Encoding v2Enc = pick_v2_encoding(f.colorEncoding);
@@ -418,10 +428,8 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
 
     const MTLPixelFormat colorFmt = internal_color_format(v->runtime->is_v2(), v->runtime->encoding());
     v->color = tex(v->device, colorFmt, f.uw, f.uh);
-    v->depth = tex(v->device, MTLPixelFormatR32Float, f.uw, f.uh);
-    v->motion = tex(v->device, MTLPixelFormatRG16Float, f.uw, f.uh);
     v->generated = tex(v->device, colorFmt, f.uw, f.uh);
-    if (!v->importPSO || !v->exportPSO || !v->retirePSO || !v->color || !v->depth || !v->motion || !v->generated) {
+    if (!v->importPSO || !v->exportPSO || !v->retirePSO || !v->color || !v->generated) {
         error = "ANR view allocation failed";
         return {};
     }
@@ -485,6 +493,15 @@ float ui_noise_floor(MTLPixelFormat format) {
     return 1.e-4f;
 }
 
+// In a 1:1 or 2:1 grid every sample is far from a texel boundary. A single
+// exact exponent shift also commutes with rounded motion multiplication (for
+// ordinary finite scales and the RG16F values produced by the old helper).
+bool exact_render_axis(uint32_t output, uint32_t render, float scale) {
+    if (output == render) return scale * float(output) / float(render) == scale;
+    if (output != 2 * render || std::abs(scale) < 1.e-8f || std::abs(scale) > 1.e8f) return false;
+    return scale * float(output) / float(render) == 2.f * scale;
+}
+
 // which: 0 = anr_import, 1 = anr_export (primary), 2 = anr_retire, 3 = anr_import_dm, 4 = anr_export (extra 3x)
 void encode_helper(View &v, id encoder, bool metal4, int which,
                    id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion,
@@ -497,7 +514,9 @@ void encode_helper(View &v, id encoder, bool metal4, int which,
                                     : which == 3 ? (v.importDmPSO ?: v.importPSO)
                                     : isExport ? v.exportPSO
                                     : v.retirePSO;
-    const MTLSize groups = isRetire ? MTLSizeMake(1, 1, 1) : MTLSizeMake((v.width + 15) / 16, (v.height + 15) / 16, 1);
+    const NSUInteger width = which == 3 ? v.depth.width : v.width;
+    const NSUInteger height = which == 3 ? v.depth.height : v.height;
+    const MTLSize groups = isRetire ? MTLSizeMake(1, 1, 1) : MTLSizeMake((width + 15) / 16, (height + 15) / 16, 1);
     const MTLSize group = isRetire ? MTLSizeMake(1, 1, 1) : MTLSizeMake(16, 16, 1);
     if (metal4) {
         auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
@@ -739,16 +758,37 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         slot.uiSequence = uiStats ? ++v.uiSequence : 0;
         memset((uint8_t *)slot.completion.contents + 16, 0, 5 * sizeof(uint32_t));
 
-        const uint32_t helperEncoding = (uint32_t)f.colorEncoding | (isV2 ? kNativeEncodingBit : 0u);
+        const bool colorNative = isV2
+            ? format_matches_v2_native(color.pixelFormat, v.runtime->encoding())
+            : (f.colorEncoding == 2 && color.pixelFormat == MTLPixelFormatRGB10A2Unorm);
+        const bool fullDm = f.rw == f.uw && f.rh == f.uh;
+        const bool exactGrid = !fullDm && exact_render_axis(f.uw, f.rw, f.motionScaleX)
+            && exact_render_axis(f.uh, f.rh, f.motionScaleY);
+        const bool renderDm = isV2 && !fullDm && (v.nativeRenderDm || exactGrid);
+        // Direct low-res input skips component-wise NaN/Inf cleanup. Make that
+        // opt-in; strict mode keeps the cleanup, even on an exact sampling grid.
+        const bool dmNative = depth.pixelFormat == MTLPixelFormatR32Float
+            && motion.pixelFormat == MTLPixelFormatRG16Float && (fullDm || (renderDm && v.nativeRenderDm));
+        const bool directImport = colorNative && dmNative;
+        const bool dmOnlyImport = !directImport && isV2 && colorNative && v.importDmPSO != nil;
+        const bool directExport = !ui && colorNative;
+        if (!directImport) {
+            const unsigned dw = renderDm ? f.rw : f.uw;
+            const unsigned dh = renderDm ? f.rh : f.uh;
+            if (!v.depth || !v.motion || v.depth.width != dw || v.depth.height != dh) {
+                // Older in-flight slots retain their previous conversion textures.
+                v.depth = tex(device, MTLPixelFormatR32Float, dw, dh);
+                v.motion = tex(device, MTLPixelFormatRG16Float, dw, dh);
+                if (!v.depth || !v.motion) return reject("ANR: depth/motion conversion allocation failed");
+            }
+        }
+
+        const uint32_t helperEncoding = (uint32_t)f.colorEncoding | (isV2 ? kNativeEncodingBit : 0u)
+            | (renderDm ? kRenderDmBit : 0u);
         Convert constants = {
-            f.uw, f.uh, f.rw, f.rh, helperEncoding, (uint32_t)f.depthReversed, 203.f,
+            f.uw, f.uh, f.rw, f.rh, helperEncoding, (uint32_t)f.depthReversed, v.whiteNits,
             (uint32_t)status.uiMode | (uiStats ? 256u : 0u), ui_noise_floor(color.pixelFormat)
         };
-        const char *white = getenv("FSR4_ANR_WHITE_NITS");
-        if (white) {
-            float value = strtof(white, nullptr);
-            if (std::isfinite(value) && value > 0) constants.whiteNits = value;
-        }
         memcpy(slot.constants.contents, &constants, sizeof(constants));
 
         update_slot_residency(slot, color, depth, motion, output, ui, v);
@@ -761,22 +801,8 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         __atomic_store_n((uint32_t *)slot.completion.contents, 0u, __ATOMIC_RELEASE);
         slot.busy = true;
         uint8_t hardFrame[204];
-        fsr4_anr_frame_constants(&f, hardFrame, !priming);
-
-        // Zero-conversion fast paths:
-        // - V.B20 natively processes srgb8 (RGBA8/BGRA8), scrgb16 (RGBA16F), and pq10 (RGB10A2).
-        // - When depth/motion also match full resolution + format, skip anr_import completely.
-        // - When only depth/motion differ, pass color directly and run fast anr_import_dm.
-        // - When no UI and color format matches native encoding, write output directly (skip anr_export).
-        const bool colorNative = isV2
-            ? format_matches_v2_native(color.pixelFormat, v.runtime->encoding())
-            : (f.colorEncoding == 2 && color.pixelFormat == MTLPixelFormatRGB10A2Unorm);
-        const bool dmNative = depth.pixelFormat == MTLPixelFormatR32Float
-            && motion.pixelFormat == MTLPixelFormatRG16Float
-            && f.rw == f.uw && f.rh == f.uh;
-        const bool directImport = colorNative && dmNative;
-        const bool dmOnlyImport = !directImport && isV2 && colorNative && v.importDmPSO != nil;
-        const bool directExport = !ui && colorNative;
+        if (renderDm) fsr4_anr_render_dm_constants(&f, hardFrame, !priming);
+        else fsr4_anr_frame_constants(&f, hardFrame, !priming);
 
         bool ok = !priming || v.runtime->reset_history(command, metal4, error);
         const unsigned phaseCount = priming ? 0 : (want3x ? 2 : 1);

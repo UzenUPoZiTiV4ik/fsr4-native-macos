@@ -14,7 +14,7 @@ import argparse, fcntl, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fsr412.optimization import (REVISION, POST_TILE_SIDE, input_color_cache, color_cache_source, pixelization_fix,
-                                 ct2d_float_dot, post_color_tile, pre_quad_routing)
+                                 ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing)
 from fsr412.model_data import initializer_for, patch_post_tail, load_lossy_initializer, patch_post_biases_by_tap
 from fsr412.pre_opt import pre_exposure, register_pre_tile
 from fsr412.new_look import REVISION as NEW_LOOK_REVISION
@@ -177,6 +177,8 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
         text = pre_exposure(text, skip_roundtrip=lossy)
     if prepared and stage == "pre":
         text = pre_quad_routing(text)
+    if is_post and (prepared or lossy):
+        text = post_exposure(text)
     if prepared and stage in ("post", "post_full"):
         text = ct2d_float_dot(text)
     generated = out.with_suffix(".metal")

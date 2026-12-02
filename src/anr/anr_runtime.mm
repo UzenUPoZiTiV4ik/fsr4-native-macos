@@ -63,17 +63,6 @@ int64_t floordiv_i64(int64_t a, int64_t b) {
     return q;
 }
 
-// True when any half-open byte interval [a0, a1) overlaps any [b0, b1).
-bool intervals_overlap(const std::vector<std::pair<size_t, size_t>> &lhs,
-                       const std::vector<std::pair<size_t, size_t>> &rhs) {
-    for (const auto &a : lhs) {
-        for (const auto &b : rhs) {
-            if (a.first < b.second && b.first < a.second) return true;
-        }
-    }
-    return false;
-}
-
 const char *encoding_key(Encoding enc) {
     switch (enc) {
         case Encoding::SRGB8: return "srgb8";
@@ -159,8 +148,63 @@ struct Stage {
     std::map<std::string, unsigned> buffers;
     std::map<std::string, std::string> images;
     bool hasExternalImage = false;
+};
+
+// Plans reference the same per-slot stages (and parity argument caches), but
+// barrier placement and scratch lifetimes belong to the execution plan.
+struct Dispatch {
+    std::array<Stage *, 4> slots;
+    size_t wave = 0;
     bool needsBarrier = true;
 };
+using Plan = std::vector<Dispatch>;
+
+struct Batch {
+    const Plan *plan;
+    id<MTLTexture> target;
+    int exportPhase = -1;
+};
+
+struct ResourceUse {
+    size_t id;
+    bool write;
+    size_t begin = 0;
+    size_t end = 1;
+};
+using AccessMap = std::map<const Stage *, std::vector<ResourceUse>>;
+
+bool conflict(const std::vector<ResourceUse> &left, const std::vector<ResourceUse> &right) {
+    for (const auto &a : left) {
+        for (const auto &b : right) {
+            if (a.id == b.id && (a.write || b.write) && a.begin < b.end && b.begin < a.end) return true;
+        }
+    }
+    return false;
+}
+
+// On the original order each conflict is a forward edge (RAW, WAW or WAR).
+// The longest path to a node is its earliest safe wave. In fixed-order mode
+// start a new wave only on a conflict with the current one.
+void schedule(Plan &plan, const AccessMap &access, bool asap) {
+    size_t first = 0;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const auto &current = access.at(plan[i].slots[0]);
+        size_t wave = asap || !i ? 0 : plan[i - 1].wave;
+        for (size_t j = asap ? 0 : first; j < i; ++j) {
+            if (!conflict(current, access.at(plan[j].slots[0]))) continue;
+            wave = std::max(wave, plan[j].wave + 1);
+            if (!asap) {
+                first = i;
+                break;
+            }
+        }
+        plan[i].wave = wave;
+    }
+    if (asap) {
+        std::stable_sort(plan.begin(), plan.end(), [](const Dispatch &a, const Dispatch &b) { return a.wave < b.wave; });
+    }
+    for (size_t i = 0; i < plan.size(); ++i) plan[i].needsBarrier = i && plan[i].wave != plan[i - 1].wave;
+}
 
 struct Descriptor {
     uint64_t address = 0;
@@ -289,6 +333,7 @@ struct Runtime::Impl {
     bool coalesced = true;
     bool deviceInternalBarrier = false;
     bool dagBarriers = true;
+    bool fuseGroups = true;
     Encoding encoding = Encoding::PQ10;
     std::string releaseName;
     std::string backendName;
@@ -315,6 +360,7 @@ struct Runtime::Impl {
     std::map<std::string, InternalTexture> internalTextures;
     std::map<std::string, Kernel> kernels;
     std::map<std::string, std::vector<Stage>> stages[4];
+    std::map<std::string, Plan> plans, combinedPlans;
     std::vector<id<MTLResource>> staticMetal3ReadResources;
     std::vector<id<MTLResource>> staticMetal3RWResources;
 
@@ -497,11 +543,10 @@ struct Runtime::Impl {
     }
 
     bool encode_groups(id command, bool metal4,
-                       const std::vector<std::pair<std::vector<Stage> *, id<MTLTexture>>> &batches,
+                       const std::vector<Batch> &batches,
                        std::string &error,
                        id<MTL4CounterHeap> profileHeap = nil, unsigned profileBase = 0,
-                       std::vector<StageProfile> *profileOut = nullptr, const FrameExtras &extras = {},
-                       bool fuseGroups = true) {
+                       std::vector<StageProfile> *profileOut = nullptr, const FrameExtras &extras = {}) {
         if (metal4) {
             [(id<MTL4CommandBuffer>)command useResidencySet:residency];
             [(id<MTL4CommandBuffer>)command useResidencySet:borrowedSets[frameSlot]];
@@ -512,7 +557,8 @@ struct Runtime::Impl {
             m3ReadResources = staticMetal3ReadResources;
             m3RWResources = staticMetal3RWResources;
             for (const auto &batch : batches) {
-                for (Stage &stage : *batch.first) {
+                for (const auto &dispatch : *batch.plan) {
+                    Stage &stage = *dispatch.slots[frameSlot];
                     m3ReadResources.push_back(stage.constants);
                     if (isV2) {
                         m3ReadResources.push_back(stage.parityArgs[swapParity].buffer);
@@ -522,7 +568,7 @@ struct Runtime::Impl {
                         m3ReadResources.push_back(stage.root);
                     }
                 }
-                if (batch.second) m3RWResources.push_back(batch.second);
+                if (batch.target) m3RWResources.push_back(batch.target);
             }
             if (inputColor) m3ReadResources.push_back(inputColor);
             if (inputDepth) m3ReadResources.push_back(inputDepth);
@@ -530,8 +576,9 @@ struct Runtime::Impl {
         }
 
         for (const auto &batch : batches) {
-            if (batch.second) output = batch.second;
-            for (Stage &stage : *batch.first) {
+            if (batch.target) output = batch.target;
+            for (const auto &dispatch : *batch.plan) {
+                Stage &stage = *dispatch.slots[frameSlot];
                 const bool ok = isV2 ? prepare_stage_v2(stage, error) : prepare_stage_v1(stage, error);
                 if (!ok) return false;
             }
@@ -588,14 +635,15 @@ struct Runtime::Impl {
             extras.import(encoder);
         }
 
-        for (size_t bIdx = 0; bIdx < batches.size(); ++bIdx) {
-            auto &group = *batches[bIdx].first;
+        for (const Batch &batch : batches) {
+            const auto &group = *batch.plan;
             for (size_t sIdx = 0; sIdx < group.size(); ++sIdx) {
-                Stage &stage = group[sIdx];
+                const Dispatch &dispatch = group[sIdx];
+                Stage &stage = *dispatch.slots[frameSlot];
                 if (profiling) {
                     [(id<MTL4CommandBuffer>)command writeTimestampIntoHeap:profileHeap atIndex:profileBase + stageIdx * 2];
                 }
-                if (!beginDispatch(sIdx == 0, !dagBarriers || stage.needsBarrier)) return false;
+                if (!beginDispatch(sIdx == 0, !dagBarriers || dispatch.needsBarrier)) return false;
                 if (metal4) {
                     auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
                     [enc setComputePipelineState:stage.pipeline];
@@ -621,9 +669,9 @@ struct Runtime::Impl {
                 }
                 ++stageIdx;
             }
-            if (bIdx && extras.exportPhase) {
+            if (batch.exportPhase >= 0 && extras.exportPhase) {
                 if (!beginDispatch(true, false)) return false;
-                extras.exportPhase(encoder, unsigned(bIdx - 1));
+                extras.exportPhase(encoder, unsigned(batch.exportPhase));
             }
         }
         if (extras.fence) {
@@ -638,10 +686,10 @@ struct Runtime::Impl {
         return true;
     }
 
-    bool encode_group(id command, bool metal4, std::vector<Stage> &group, std::string &error,
+    bool encode_group(id command, bool metal4, const Plan &group, std::string &error,
                       id<MTL4CounterHeap> profileHeap = nil, unsigned profileBase = 0,
                       std::vector<StageProfile> *profileOut = nullptr) {
-        std::vector<std::pair<std::vector<Stage> *, id<MTLTexture>>> batches = {{&group, output}};
+        std::vector<Batch> batches = {{&group, output}};
         return encode_groups(command, metal4, batches, error, profileHeap, profileBase, profileOut);
     }
 
@@ -880,37 +928,100 @@ struct Runtime::Impl {
         for (unsigned slot = 0; slot < 4; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
         staticMetal3ReadResources.push_back(empty);
 
+        build_plan_refs();
         [residency commit];
         initialized = true;
         return true;
     }
 
-    // Plan offsets once for all wanted phases. A phase can run on its own, or
-    // after another phase with no intervening pair. Pair features must survive both.
-    bool plan_scratch(NSDictionary *variant, PhaseMode mode, const std::vector<size_t> &sizes,
-                      std::vector<size_t> &offsets, size_t &arenaBytes, std::string &error) {
-        using Interval = std::pair<size_t, size_t>; // inclusive dispatch ordinals
-        std::vector<std::vector<Interval>> spans(sizes.size());
-        NSDictionary *groups = variant[@"stages"];
-        NSMutableArray *order = [NSMutableArray arrayWithObject:@"pair"];
-        for (NSString *key in groups) {
-            if (![key isEqual:@"pair"] && stage_wanted(key, mode)) [order addObject:key];
-        }
-        size_t ordinal = 0;
-        const size_t pairEnd = [groups[@"pair"] count];
-        for (NSString *key in order) {
-            const size_t start = ordinal;
-            for (NSDictionary *stage in groups[key]) {
-                for (NSNumber *number in [stage[@"buffers"] allValues]) {
-                    unsigned index = number.unsignedIntValue;
-                    if (index >= sizes.size()) return fail(error, "ANR v2 invalid scratch reference");
-                    auto &uses = spans[index];
-                    if (uses.empty() || uses.back().first < start) uses.emplace_back(ordinal, ordinal);
-                    else uses.back().second = ordinal;
-                }
-                ++ordinal;
+    void build_plan_refs() {
+        for (const auto &[name, group] : stages[0]) {
+            Plan &plan = plans[name];
+            for (size_t i = 0; i < group.size(); ++i) {
+                Dispatch dispatch;
+                for (unsigned slot = 0; slot < 4; ++slot) dispatch.slots[slot] = &stages[slot].at(name)[i];
+                plan.push_back(dispatch);
             }
         }
+    }
+
+    AccessMap build_v2_plans() {
+        // Opt-in only: ASAP wave reordering cuts barriers (31 -> 24) but hurts
+        // producer->consumer SLC/L2 cache locality on Apple M5 (+5% at 1440p).
+        const char *env = getenv("FSR4_ANR_WAVE_SCHEDULE");
+        const bool waves = env && strcmp(env, "1") == 0;
+        AccessMap access;
+        std::map<std::string, size_t> imageIDs;
+        for (auto &entry : stages[0]) {
+            for (Stage &stage : entry.second) {
+                auto &uses = access[&stage];
+                for (const Binding &binding : stage.kernelPtr->bindings) {
+                    if (binding.kind == BindKind::Buffer) {
+                        auto it = stage.buffers.find(binding.name);
+                        // Missing optional bindings resolve to the same empty MTLBuffer.
+                        const size_t id = it == stage.buffers.end() ? SIZE_MAX - 1 : it->second;
+                        uses.push_back({id, binding.writable});
+                    } else if (binding.kind == BindKind::Texture || binding.kind == BindKind::StorageTexture) {
+                        const auto &image = stage.images.at(binding.name);
+                        auto it = imageIDs.emplace(image, buffers.size() + imageIDs.size()).first;
+                        uses.push_back({it->second, binding.writable});
+                    }
+                }
+            }
+        }
+        // Copy references in original program order before scheduling either plan.
+        if (fuseGroups && waves) {
+            for (const char *key : {"phase:0.5:image", "phase:0.333333:image"}) {
+                auto phase = plans.find(key);
+                if (phase == plans.end()) continue;
+                auto &combined = combinedPlans[key] = plans.at("pair");
+                combined.insert(combined.end(), phase->second.begin(), phase->second.end());
+                schedule(combined, access, true);
+            }
+        }
+        for (auto &[name, plan] : plans) schedule(plan, access, waves && name == "pair");
+        return access;
+    }
+
+    void plan_scratch(NSDictionary *variant, const AccessMap &access, const std::vector<size_t> &sizes,
+                      std::vector<size_t> &offsets, size_t &arenaBytes) {
+        using Interval = std::pair<size_t, size_t>;
+        // Pin pair features through every phase: another interpolation can
+        // follow without an intervening pair, even if this phase didn't read it.
+        std::set<size_t> pairIDs, phaseIDs;
+        for (const auto &[name, plan] : plans) {
+            auto &ids = name == "pair" ? pairIDs : phaseIDs;
+            for (const auto &dispatch : plan) {
+                for (auto use : access.at(dispatch.slots[0])) if (use.id < sizes.size()) ids.insert(use.id);
+            }
+        }
+        std::vector<std::vector<bool>> neighbors(sizes.size(), std::vector<bool>(sizes.size()));
+        auto addLifetimes = [&](const Plan &plan, bool includesPair) {
+            if (plan.empty()) return;
+            std::vector<Interval> spans(sizes.size(), {SIZE_MAX, 0});
+            for (const auto &dispatch : plan) {
+                for (auto use : access.at(dispatch.slots[0])) {
+                    if (use.id >= sizes.size()) continue;
+                    auto &span = spans[use.id];
+                    span.first = std::min(span.first, dispatch.wave);
+                    span.second = dispatch.wave;
+                }
+            }
+            for (size_t id : pairIDs) {
+                if (!phaseIDs.count(id)) continue;
+                if (!includesPair) spans[id].first = 0;
+                spans[id].second = plan.back().wave;
+            }
+            for (size_t i = 0; i < spans.size(); ++i) {
+                for (size_t j = 0; j < i; ++j) {
+                    if (spans[i].first <= spans[j].second && spans[j].first <= spans[i].second) {
+                        neighbors[i][j] = neighbors[j][i] = true;
+                    }
+                }
+            }
+        };
+        for (const auto &[name, plan] : plans) addLifetimes(plan, name == "pair");
+        for (const auto &entry : combinedPlans) addLifetimes(entry.second, true);
         std::set<unsigned> dedicated;
         for (NSNumber *index in [variant[@"inputs"] allValues]) dedicated.insert(index.unsignedIntValue);
         for (NSArray *pair in variant[@"swaps"]) {
@@ -920,10 +1031,6 @@ struct Runtime::Impl {
         for (NSDictionary *record in variant[@"buffers"]) {
             unsigned index = [record[@"index"] unsignedIntValue];
             if (![record[@"kind"] isEqual:@"scratch"] || dedicated.count(index)) continue;
-            auto &uses = spans[index];
-            if (uses.size() > 1 && uses.front().first < pairEnd) {
-                uses = {{uses.front().first, ordinal - 1}};
-            }
             scratch.push_back(index);
         }
         // Largest-first, lowest fitting address among already-placed live neighbors.
@@ -932,14 +1039,7 @@ struct Runtime::Impl {
         for (unsigned index : scratch) {
             std::vector<Interval> occupied; // half-open byte ranges
             for (unsigned other : placed) {
-                bool overlaps = false;
-                for (auto a : spans[index]) {
-                    for (auto b : spans[other]) {
-                        if (a.first <= b.second && b.first <= a.second) { overlaps = true; break; }
-                    }
-                    if (overlaps) break;
-                }
-                if (overlaps) occupied.emplace_back(offsets[other], offsets[other] + sizes[other]);
+                if (neighbors[index][other]) occupied.emplace_back(offsets[other], offsets[other] + sizes[other]);
             }
             std::sort(occupied.begin(), occupied.end());
             size_t offset = 0;
@@ -951,7 +1051,40 @@ struct Runtime::Impl {
             arenaBytes = std::max(arenaBytes, offset + sizes[index]);
             placed.push_back(index);
         }
-        return true;
+    }
+
+    void finalize_v2_plans(AccessMap &access, const std::vector<size_t> &offsets, const std::vector<size_t> &sizes) {
+        // Keep the final order, but include physical alias hazards when placing
+        // barriers; logical IDs and texture views alone aren't enough.
+        for (auto &entry : access) {
+            auto &uses = entry.second;
+            const size_t logicalCount = uses.size();
+            for (size_t i = 0; i < logicalCount; ++i) {
+                const auto use = uses[i];
+                if (use.id < offsets.size() && offsets[use.id] != SIZE_MAX) {
+                    uses.push_back({SIZE_MAX, use.write, offsets[use.id], offsets[use.id] + sizes[use.id]});
+                }
+            }
+        }
+        const char *trace = getenv("FSR4_ANR_TRACE_PLANS");
+        for (auto *groups : {&plans, &combinedPlans}) {
+            for (auto &[name, plan] : *groups) {
+                schedule(plan, access, false);
+                if (trace && !strcmp(trace, "1") && !plan.empty()) {
+                    fprintf(stderr, "ANR plan %s%s: %zu dispatches, %zu internal barriers\n",
+                            groups == &combinedPlans ? "pair+" : "", name.c_str(), plan.size(), plan.back().wave);
+                }
+            }
+        }
+        for (auto &slot : stages) {
+            for (auto &entry : slot) {
+                for (Stage &stage : entry.second) {
+                    for (const auto &[name, index] : stage.buffers) {
+                        stage.bufferOffsets.emplace(name, offsets[index] == SIZE_MAX ? 0 : offsets[index]);
+                    }
+                }
+            }
+        }
     }
 
     bool init_v2(std::string &error, unsigned reqWidth, unsigned reqHeight, Encoding reqEncoding, PhaseMode phaseMode) {
@@ -1033,22 +1166,12 @@ struct Runtime::Impl {
         residency = [device newResidencySetWithDescriptor:rd error:&metalError];
         if (!residency) return fail(error, "ANR residency: " + utf8(metalError.localizedDescription));
 
-        // Allocate Private GPU buffers and upload weights / clear scratch once on a blit pass.
+        // Scratch offsets depend on the planned waves; resolve sizes now and allocate below.
         NSArray *bufSpecs = selectedVariant[@"buffers"];
         if (![bufSpecs isKindOfClass:NSArray.class] || bufSpecs.count < 64 || bufSpecs.count > 256) {
             return fail(error, "ANR v2 invalid buffer inventory");
         }
         buffers.resize(bufSpecs.count);
-
-        id<MTLBuffer> stagingWeights = [device newBufferWithBytes:weights.bytes
-                                                           length:weights.length
-                                                          options:MTLResourceStorageModeShared];
-        if (!stagingWeights) return fail(error, "ANR v2 weight staging allocation failed");
-
-        id<MTLCommandQueue> initQueue = [device newCommandQueue];
-        id<MTLCommandBuffer> initCmd = [initQueue commandBuffer];
-        id<MTLBlitCommandEncoder> initBlit = [initCmd blitCommandEncoder];
-        if (!initBlit) return fail(error, "ANR v2 init blit encoder failed");
 
         std::vector<size_t> sizes(buffers.size());
         std::vector<size_t> offsets(buffers.size(), SIZE_MAX); // dedicated unless packed below
@@ -1063,61 +1186,6 @@ struct Runtime::Impl {
             }
             sizes[index] = (size_t)sizeVal;
         }
-        const char *aliasEnv = getenv("FSR4_ANR_SCRATCH_ALIAS");
-        if ((!aliasEnv || strcmp(aliasEnv, "0") != 0) && !getenv("ANR_DUMP_BUFFERS")) {
-            size_t arenaBytes = 0;
-            if (!plan_scratch(selectedVariant, phaseMode, sizes, offsets, arenaBytes, error)) return false;
-            if (arenaBytes) {
-                scratchArena = alloc_private((arenaBytes + 255) & ~size_t(255));
-                if (!add_resident(scratchArena, error)) return false;
-                [initBlit fillBuffer:scratchArena range:NSMakeRange(0, scratchArena.length) value:0];
-                staticMetal3RWResources.push_back(scratchArena);
-            }
-        }
-        std::vector<bool> isWeightBuffer(buffers.size(), false);
-        for (NSDictionary *record in bufSpecs) {
-            unsigned index = [record[@"index"] unsignedIntValue];
-            if (offsets[index] != SIZE_MAX) {
-                buffers[index] = scratchArena;
-                continue;
-            }
-            const size_t bytes = sizes[index];
-            const bool isWeight = [record[@"kind"] isEqual:@"weight"];
-            isWeightBuffer[index] = isWeight;
-            buffers[index] = alloc_private(bytes, isWeight);
-            if (!add_resident(buffers[index], error)) return false;
-
-            if (isWeight) {
-                size_t offset = [record[@"data_offset"] unsignedLongLongValue];
-                if (offset > weights.length || bytes > weights.length - offset) {
-                    return fail(error, "ANR v2 weight span out of bounds");
-                }
-                [initBlit copyFromBuffer:stagingWeights
-                            sourceOffset:offset
-                                toBuffer:buffers[index]
-                       destinationOffset:0
-                                    size:bytes];
-                if (buffers[index].length > bytes) {
-                    [initBlit fillBuffer:buffers[index]
-                                   range:NSMakeRange(bytes, buffers[index].length - bytes)
-                                   value:0];
-                }
-            } else {
-                [initBlit fillBuffer:buffers[index]
-                               range:NSMakeRange(0, buffers[index].length)
-                               value:0];
-                if ([record[@"kind"] isEqual:@"persistent"]) {
-                    persistentBuffers.push_back(index);
-                }
-            }
-        }
-        [initBlit endEncoding];
-        [initCmd commit];
-        [initCmd waitUntilCompleted];
-        if (initCmd.status != MTLCommandBufferStatusCompleted) {
-            return fail(error, "ANR v2 weight upload GPU failure");
-        }
-
         // Allocate internal textures (tex.color0/1 with R32Uint views, tex.gain0/1).
         NSDictionary *texSpecs = selectedVariant[@"textures"];
         if ([texSpecs isKindOfClass:NSDictionary.class]) {
@@ -1373,7 +1441,6 @@ struct Runtime::Impl {
                     for (NSString *name in record[@"buffers"]) {
                         unsigned index = [record[@"buffers"][name] unsignedIntValue];
                         if (index >= buffers.size()) return fail(error, "ANR v2 buffer reference invalid");
-                        stage.bufferOffsets.emplace(utf8(name), offsets[index] == SIZE_MAX ? 0 : offsets[index]);
                         stage.buffers.emplace(utf8(name), index);
                     }
                     for (NSString *name in record[@"images"]) {
@@ -1404,67 +1471,76 @@ struct Runtime::Impl {
 
                     slotStages.push_back(std::move(stage));
                 }
+            }
+        }
 
-                // Compute minimal barrier placement from the exact read/write resource DAG.
-                // Non-arena resources are tracked by logical ID while arena-backed buffers are
-                // tracked as exact half-open byte intervals: collapsing them into one "arena"
-                // token would fabricate hazards between buffers that never share a single byte.
-                // Arena intervals never alias dedicated allocations, so the two trackers are
-                // independent and no cross-checks are needed.
-                std::set<std::string> dirty, readSinceBar;
-                std::vector<std::pair<size_t, size_t>> dirtyArena, readArena;
-                for (size_t i = 0; i < slotStages.size(); ++i) {
-                    Stage &st = slotStages[i];
-                    const Kernel &k = *st.kernelPtr;
-                    std::set<std::string> reads, writes;
-                    std::vector<std::pair<size_t, size_t>> readsArena, writesArena;
-                    for (const Binding &b : k.bindings) {
-                        if (b.kind == BindKind::Buffer) {
-                            auto bit = st.buffers.find(b.name);
-                            if (bit == st.buffers.end()) continue;
-                            if (offsets[bit->second] == SIZE_MAX) {
-                                // Dedicated allocation: the logical buffer ID is already exact.
-                                std::string id = "b:" + std::to_string(bit->second);
-                                if (b.writable) { writes.insert(id); reads.insert(id); }
-                                else { reads.insert(id); }
-                            } else {
-                                const std::pair<size_t, size_t> range = {
-                                    offsets[bit->second], offsets[bit->second] + sizes[bit->second]
-                                };
-                                // Writable buffers are read-write in Metal kernels, so they
-                                // conflict on RAW, WAW and WAR alike.
-                                if (b.writable) { writesArena.push_back(range); readsArena.push_back(range); }
-                                else { readsArena.push_back(range); }
-                            }
-                        } else if (b.kind == BindKind::Texture || b.kind == BindKind::StorageTexture) {
-                            auto iit = st.images.find(b.name);
-                            if (iit == st.images.end()) continue;
-                            std::string id = "i:" + iit->second;
-                            if (b.writable) { writes.insert(id); }
-                            else { reads.insert(id); }
-                        }
-                    }
-                    // RAW: this stage reads something written since the last barrier.
-                    bool hazard = false;
-                    for (const auto &r : reads) if (dirty.count(r)) { hazard = true; break; }
-                    if (!hazard) hazard = intervals_overlap(readsArena, dirtyArena);
-                    // WAW/WAR: this stage writes something written or read since the last barrier.
-                    if (!hazard) for (const auto &w : writes) if (dirty.count(w) || readSinceBar.count(w)) { hazard = true; break; }
-                    if (!hazard) hazard = intervals_overlap(writesArena, dirtyArena) || intervals_overlap(writesArena, readArena);
-                    st.needsBarrier = (i > 0 && hazard);
-                    if (st.needsBarrier) {
-                        dirty.clear();
-                        readSinceBar.clear();
-                        dirtyArena.clear();
-                        readArena.clear();
-                    }
-                    dirty.insert(writes.begin(), writes.end());
-                    readSinceBar.insert(reads.begin(), reads.end());
-                    dirtyArena.insert(dirtyArena.end(), writesArena.begin(), writesArena.end());
-                    readArena.insert(readArena.end(), readsArena.begin(), readsArena.end());
+        build_plan_refs();
+        AccessMap access = build_v2_plans();
+        id<MTLBuffer> stagingWeights = [device newBufferWithBytes:weights.bytes
+                                                           length:weights.length
+                                                          options:MTLResourceStorageModeShared];
+        if (!stagingWeights) return fail(error, "ANR v2 weight staging allocation failed");
+        id<MTLCommandQueue> initQueue = [device newCommandQueue];
+        id<MTLCommandBuffer> initCmd = [initQueue commandBuffer];
+        id<MTLBlitCommandEncoder> initBlit = [initCmd blitCommandEncoder];
+        if (!initBlit) return fail(error, "ANR v2 init blit encoder failed");
+
+        const char *aliasEnv = getenv("FSR4_ANR_SCRATCH_ALIAS");
+        if ((!aliasEnv || strcmp(aliasEnv, "0") != 0) && !getenv("ANR_DUMP_BUFFERS")) {
+            size_t arenaBytes = 0;
+            plan_scratch(selectedVariant, access, sizes, offsets, arenaBytes);
+            if (arenaBytes) {
+                scratchArena = alloc_private((arenaBytes + 255) & ~size_t(255));
+                if (!add_resident(scratchArena, error)) return false;
+                [initBlit fillBuffer:scratchArena range:NSMakeRange(0, scratchArena.length) value:0];
+                staticMetal3RWResources.push_back(scratchArena);
+            }
+        }
+        std::vector<bool> isWeightBuffer(buffers.size(), false);
+        for (NSDictionary *record in bufSpecs) {
+            unsigned index = [record[@"index"] unsignedIntValue];
+            if (offsets[index] != SIZE_MAX) {
+                buffers[index] = scratchArena;
+                continue;
+            }
+            const size_t bytes = sizes[index];
+            const bool isWeight = [record[@"kind"] isEqual:@"weight"];
+            isWeightBuffer[index] = isWeight;
+            buffers[index] = alloc_private(bytes, isWeight);
+            if (!add_resident(buffers[index], error)) return false;
+
+            if (isWeight) {
+                size_t offset = [record[@"data_offset"] unsignedLongLongValue];
+                if (offset > weights.length || bytes > weights.length - offset) {
+                    return fail(error, "ANR v2 weight span out of bounds");
+                }
+                [initBlit copyFromBuffer:stagingWeights
+                            sourceOffset:offset
+                                toBuffer:buffers[index]
+                       destinationOffset:0
+                                    size:bytes];
+                if (buffers[index].length > bytes) {
+                    [initBlit fillBuffer:buffers[index]
+                                   range:NSMakeRange(bytes, buffers[index].length - bytes)
+                                   value:0];
+                }
+            } else {
+                [initBlit fillBuffer:buffers[index]
+                               range:NSMakeRange(0, buffers[index].length)
+                               value:0];
+                if ([record[@"kind"] isEqual:@"persistent"]) {
+                    persistentBuffers.push_back(index);
                 }
             }
         }
+        [initBlit endEncoding];
+        [initCmd commit];
+        [initCmd waitUntilCompleted];
+        if (initCmd.status != MTLCommandBufferStatusCompleted) {
+            return fail(error, "ANR v2 weight upload GPU failure");
+        }
+
+        finalize_v2_plans(access, offsets, sizes);
 
         NSDictionary *inputs = selectedVariant[@"inputs"];
         inputColor0 = [inputs[@"color0"] unsignedIntValue];
@@ -1527,6 +1603,8 @@ bool Runtime::initialize(std::string &error, unsigned width, unsigned height,
     @autoreleasepool {
         auto &r = *impl;
         if (r.initialized) return true;
+        const char *fuse = getenv("FSR4_ANR_FUSE_GROUPS");
+        r.fuseGroups = !fuse || strcmp(fuse, "0") != 0;
         NSData *md = load_file(r.directory, @"manifest.json");
         if (!md || md.length > 32u * 1024u * 1024u) {
             return r.fail(error, "ANR missing/oversized manifest");
@@ -1577,7 +1655,7 @@ bool Runtime::pair(id command, bool metal4, id<MTLTexture> color, id<MTLTexture>
         ++r.bufferRevision;
     }
     std::memcpy(r.frameBuffers[r.frameSlot].contents, frame, frameBytes);
-    return r.encode_group(command, metal4, r.stages[r.frameSlot].at("pair"), error);
+    return r.encode_group(command, metal4, r.plans.at("pair"), error);
 }
 
 bool Runtime::encode_interpolation(id<MTL4CommandBuffer> command, double phase,
@@ -1597,8 +1675,8 @@ bool Runtime::interpolate(id command, bool metal4, double phase, id<MTLTexture> 
     }
     char name[64];
     snprintf(name, sizeof name, "phase:%.6g:image", phase);
-    auto found = r.stages[r.frameSlot].find(name);
-    if (found == r.stages[r.frameSlot].end()) {
+    auto found = r.plans.find(name);
+    if (found == r.plans.end()) {
         return r.fail(error, std::string("ANR unsupported phase: ") + name);
     }
     r.output = output;
@@ -1641,21 +1719,27 @@ bool Runtime::frame_combined(id command, bool metal4, id<MTLTexture> color, id<M
         return r.fail(error, "ANR frame output contract mismatch");
     }
 
-    const char *fuseEnv = getenv("FSR4_ANR_FUSE_GROUPS");
-    const bool fuse = !fuseEnv || strcmp(fuseEnv, "0") != 0;
-
-    std::vector<std::pair<std::vector<Stage> *, id<MTLTexture>>> batches;
+    std::vector<Batch> batches;
     batches.reserve(1 + phaseCount);
-    batches.push_back({&r.stages[r.frameSlot].at("pair"), nil});
+    batches.push_back({&r.plans.at("pair"), nil});
+    const Plan *previousPhase = nullptr;
     for (unsigned p = 0; p < phaseCount; ++p) {
         char name[64];
         snprintf(name, sizeof name, "phase:%.6g:image", phases[p]);
-        auto found = r.stages[r.frameSlot].find(name);
-        if (found == r.stages[r.frameSlot].end()) {
+        auto found = r.plans.find(name);
+        if (found == r.plans.end()) {
             return r.fail(error, std::string("ANR unsupported phase: ") + name);
         }
-        if (p && batches.back().first == &found->second) return r.fail(error, "ANR duplicate frame phase");
-        batches.push_back({&found->second, outputs[p]});
+        if (previousPhase == &found->second) return r.fail(error, "ANR duplicate frame phase");
+        previousPhase = &found->second;
+        if (p == 0) {
+            auto fused = r.combinedPlans.find(name);
+            if (fused != r.combinedPlans.end()) {
+                batches.front() = {&fused->second, o0, 0};
+                continue;
+            }
+        }
+        batches.push_back({previousPhase, outputs[p], int(p)});
     }
 
     r.inputColor = color;
@@ -1670,7 +1754,7 @@ bool Runtime::frame_combined(id command, bool metal4, id<MTLTexture> color, id<M
         ++r.bufferRevision;
     }
     std::memcpy(r.frameBuffers[r.frameSlot].contents, frame, frameBytes);
-    return r.encode_groups(command, metal4, batches, error, nil, 0, nullptr, extras, fuse);
+    return r.encode_groups(command, metal4, batches, error, nil, 0, nullptr, extras);
 }
 
 bool Runtime::profile_pair(id<MTL4CommandBuffer> command, id<MTL4CounterHeap> heap,
@@ -1692,7 +1776,7 @@ bool Runtime::profile_pair(id<MTL4CommandBuffer> command, id<MTL4CounterHeap> he
         ++r.bufferRevision;
     }
     std::memcpy(r.frameBuffers[r.frameSlot].contents, frame, frameBytes);
-    return r.encode_group(command, true, r.stages[r.frameSlot].at("pair"), error, heap, baseIndex, &stages);
+    return r.encode_group(command, true, r.plans.at("pair"), error, heap, baseIndex, &stages);
 }
 
 bool Runtime::profile_interpolation(id<MTL4CommandBuffer> command, id<MTL4CounterHeap> heap,
@@ -1704,8 +1788,8 @@ bool Runtime::profile_interpolation(id<MTL4CommandBuffer> command, id<MTL4Counte
     }
     char name[64];
     snprintf(name, sizeof name, "phase:%.6g:image", phase);
-    auto found = r.stages[r.frameSlot].find(name);
-    if (found == r.stages[r.frameSlot].end()) {
+    auto found = r.plans.find(name);
+    if (found == r.plans.end()) {
         return r.fail(error, std::string("ANR unsupported phase: ") + name);
     }
     r.output = output;

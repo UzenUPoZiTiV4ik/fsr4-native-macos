@@ -54,6 +54,23 @@ def ct2d_float_dot(text: str) -> str:
     return text
 
 
+def post_exposure(text):
+    read = "r_input_exposure.read(uint2(uint2(0u)), 0u).x"
+    if read not in text:
+        return text
+    block = re.compile(r"^( +)float (_\d+);\n\1if \(" + re.escape(read) + r" == 0\.0\)\n"
+                       r"\1\{\n\1    \2 = 1\.0;\n\1\}\n\1else\n\1\{\n\1    \2 = " + re.escape(read) + r";\n\1\}", re.M)
+    matches = list(block.finditer(text))
+    if not matches or len(matches) > 2 or text.count(read) != 2 * len(matches):
+        raise ValueError("Lite POST exposure layout changed")
+    # The nonlinear variant reads only on invocation zero. Keep its read there.
+    pos = text.index("    do\n", text.index("kernel void")) if len(matches) == 2 else matches[0].start()
+    indent = "    " if len(matches) == 2 else matches[0][1]
+    text = block.sub(r"\1const float \2 = fsr412Exposure;", text)
+    return (text[:pos] + f"{indent}const float fsr412InputExposure = {read};\n"
+            f"{indent}const float fsr412Exposure = fsr412InputExposure == 0.0 ? 1.0 : fsr412InputExposure;\n" + text[pos:])
+
+
 POST_TILE_SIDE = 28
 _TAP_READ = re.compile(
     r"r_prepared_color\.read\(uint2\(uint2\(clamp\(int2\(uint2\((_\d+), (_\d+)\)\), int2\(0\), (_\d+)\)\)\), 0u\)\.xyz")

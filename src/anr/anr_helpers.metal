@@ -25,6 +25,21 @@ inline uint2 depth_motion_coord(uint2 gid, constant AnrConvert &p) {
                uint2(p.renderWidth-1,p.renderHeight-1));
 }
 
+inline void import_dm(uint2 gid, constant AnrConvert &p,
+                      texture2d<float,access::read> depth, texture2d<float,access::read> motion,
+                      texture2d<float,access::write> depthCopy, texture2d<float,access::write> motionCopy) {
+    const bool renderGrid = (p.encoding & 16u) != 0u;
+    const uint2 size = renderGrid ? uint2(p.renderWidth,p.renderHeight) : uint2(p.width,p.height);
+    if (any(gid >= size)) return;
+    const uint2 source = renderGrid ? gid : depth_motion_coord(gid,p);
+    float z = depth.read(source).x;
+    if (!isfinite(z)) z = p.depthReversed ? 0 : 1;
+    depthCopy.write(float4(z,0,0,0),gid);
+    float2 mv = motion.read(source).xy;
+    mv = select(mv,float2(0),!isfinite(mv));
+    motionCopy.write(float4(mv,0,0),gid);
+}
+
 kernel void anr_import(texture2d<float,access::read> color [[texture(0)]],
                        texture2d<float,access::read> depth [[texture(1)]],
                        texture2d<float,access::read> motion [[texture(2)]],
@@ -41,10 +56,7 @@ kernel void anr_import(texture2d<float,access::read> color [[texture(0)]],
         if(enc!=2u)rgb=pq_encode(rgb,p.whiteNits);
     }
     rgb=select(rgb,float3(0),!isfinite(rgb));pq.write(float4(rgb,1),gid);
-    uint2 low=depth_motion_coord(gid,p);
-    float z=depth.read(low).x;if(!isfinite(z))z=p.depthReversed?0:1;
-    depthCopy.write(float4(z,0,0,0),gid);
-    float2 mv=motion.read(low).xy;mv=select(mv,float2(0),!isfinite(mv));motionCopy.write(float4(mv,0,0),gid);
+    import_dm(gid,p,depth,motion,depthCopy,motionCopy);
 }
 
 // Fast depth/motion-only import when color is passed directly to V.B20 without conversion.
@@ -53,11 +65,7 @@ kernel void anr_import_dm(texture2d<float,access::read> depth [[texture(1)]],
                           texture2d<float,access::write> depthCopy [[texture(4)]],
                           texture2d<float,access::write> motionCopy [[texture(5)]],
                           constant AnrConvert &p [[buffer(0)]],uint2 gid [[thread_position_in_grid]]) {
-    if(gid.x>=p.width||gid.y>=p.height)return;
-    uint2 low=depth_motion_coord(gid,p);
-    float z=depth.read(low).x;if(!isfinite(z))z=p.depthReversed?0:1;
-    depthCopy.write(float4(z,0,0,0),gid);
-    float2 mv=motion.read(low).xy;mv=select(mv,float2(0),!isfinite(mv));motionCopy.write(float4(mv,0,0),gid);
+    import_dm(gid,p,depth,motion,depthCopy,motionCopy);
 }
 
 kernel void anr_export(texture2d<float,access::read> pq [[texture(0)]],

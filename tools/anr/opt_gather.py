@@ -635,12 +635,125 @@ kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [
 """
 
 
+_CODEC = r"""
+struct MotionCodec {
+    float4 affine;
+    float2 stretch;
+    uint flags;
+    float scale;
+};
+
+inline MotionCodec load_codec(uint mode, bool needsScale, const device uint *peak, const device float *params) {
+    MotionCodec codec = {};
+    if (mode == 2u) {
+        codec.affine = float4(*(const device packed_float4 *)params);
+        codec.stretch = float2(*(const device packed_float2 *)(params + 4));
+        codec.flags = as_type<uint>(params[6]);
+    }
+    if (needsScale) codec.scale = precise::max(2.0f * as_type<float>(peak[0]), 64.0f) * (1.0f / 32767.0f);
+    return codec;
+}
+
+inline float2 decode_affine(float2 raw, MotionCodec codec) {
+    float2 value = raw * codec.affine.xy;
+    if (codec.flags & 1u) value += codec.affine.zw;
+    if (codec.flags & 2u) value.x *= codec.stretch.x;
+    if (codec.flags & 4u) value.y *= codec.stretch.y;
+    return value * 0.5f;
+}
+"""
+
+
+
+_BIN_WALK = r"""
+// One lane owns one source column. Keep the two output rows in registers;
+// the adjacent SIMD lane consumes the right-hand bilinear contributions.
+struct BinSums {
+    float4 value[2];
+    float depth[2];
+};
+
+inline float4 bin_sample(float4 sample) { return sample; }
+inline float4 bin_sample(packed_float3 sample) { return float4(float3(sample), 0.0f); }
+
+template<bool WithDepth, uint BinRow>
+inline void add_bin_sample(thread BinSums &sum, float4 sample, float fx, float fy) {
+    if (fx == 0.0f) return;
+    float4 value = float4(sample.xyz, 1.0f);
+    if (BinRow == 1u) {
+        value *= fx;
+        const float depth = sample.w * fx;
+        if (fy != 1.0f) {
+            sum.value[0] += value * (1.0f - fy);
+            if (WithDepth) sum.depth[0] += depth * (1.0f - fy);
+        }
+        if (fy != 0.0f) {
+            sum.value[1] += value * fy;
+            if (WithDepth) sum.depth[1] += depth * fy;
+        }
+    } else {
+        const uint row = BinRow / 2u;
+        const float weight = fx * (BinRow == 0u ? fy : 1.0f - fy);
+        if (weight != 0.0f) {
+            sum.value[row] += value * weight;
+            if (WithDepth) sum.depth[row] += sample.w * weight;
+        }
+    }
+}
+
+template<bool WithDepth, bool Halo, uint BinRow, typename Batch>
+inline void walk_bin(threadgroup const Batch &bins, uint column,
+                     thread BinSums &self, thread BinSums &right) {
+    uint node = bins.heads[column + BinRow * 33u];
+    while (node != 512u) {
+        const float2 frac = bins.fractions[node];
+        const float4 sample = bin_sample(bins.samples[node]);
+        if (!Halo) add_bin_sample<WithDepth, BinRow>(self, sample, 1.0f - frac.x, frac.y);
+        add_bin_sample<WithDepth, BinRow>(right, sample, frac.x, frac.y);
+        node = bins.links[node];
+    }
+}
+
+template<bool WithDepth, bool Halo, typename Batch>
+inline void walk_column(threadgroup const Batch &bins, uint column,
+                        thread BinSums &self, thread BinSums &right) {
+    walk_bin<WithDepth, Halo, 0>(bins, column, self, right);
+    walk_bin<WithDepth, Halo, 1>(bins, column, self, right);
+    walk_bin<WithDepth, Halo, 2>(bins, column, self, right);
+}
+
+template<bool WithDepth, typename Batch>
+inline void gather_columns(threadgroup const Batch &bins, uint tid, thread BinSums &sum) {
+    const uint lane = tid & 31u;
+    const uint column = (tid >> 5u) * 66u + lane;
+    BinSums right = {};
+    walk_column<WithDepth, false>(bins, column + 1u, sum, right);
+    BinSums left = {};
+    #pragma clang loop unroll(full)
+    for (uint row = 0; row < 2; ++row) {
+        left.value[row] = simd_shuffle_up(right.value[row], 1u);
+        if (WithDepth) left.depth[row] = simd_shuffle_up(right.depth[row], 1u);
+    }
+    if (lane == 0u) {
+        left = {};
+        walk_column<WithDepth, true>(bins, column, sum, left);
+    }
+    #pragma clang loop unroll(full)
+    for (uint row = 0; row < 2; ++row) {
+        sum.value[row] += left.value[row];
+        if (WithDepth) sum.depth[row] += left.depth[row];
+    }
+}
+"""
+
+
+
 _REVERSE = r"""
 struct BinBatch {
     // No depth component in the reverse pass. Use those four bytes for the
     // original float2 interpolation fraction rather than quantizing it.
     packed_float3 samples[512];
-    atomic_uint heads[33 * 33];
+    uint heads[33 * 33];
     float2 fractions[512];
     ushort links[512];
 };
@@ -651,9 +764,8 @@ struct ReverseOverflow {
 };
 
 struct ReverseMip {
-    float level0[1024 * 3];
-    float levelA[256 * 3];
-    float levelB[64 * 3];
+    packed_float3 first[256];
+    packed_float3 fourth[4];
 };
 
 union GatherTile {
@@ -669,29 +781,17 @@ struct ReverseSampleValue {
     float weight;
 };
 
-inline float2 reverse_motion(constant spvDescriptorSetBuffer0 &d, uint index) {
+inline float2 reverse_motion(constant spvDescriptorSetBuffer0 &d, uint index, MotionCodec codec) {
     constant auto &params = *d.m_29;
     if (params._m10 == 2u) {
-        const float4 affine = float4(d.m_28->_m0[0], d.m_28->_m0[1], d.m_28->_m0[2], d.m_28->_m0[3]);
-        const uint flags = as_type<uint>(d.m_28->_m0[6]);
-        const uint packed = d.m_27->_m0[index];
-        float2 value = spvFMul(float2(float(as_type<half>(ushort(packed & 65535u))),
-                                      float(as_type<half>(ushort(packed >> uint(16))))), affine.xy);
-        if ((flags & 1u) != 0u) value = spvFAdd(value, affine.zw);
-        if ((flags & 2u) != 0u) value.x = spvFMul(value.x, d.m_28->_m0[4]);
-        if ((flags & 4u) != 0u) value.y = spvFMul(value.y, d.m_28->_m0[5]);
-        return value * float2(0.5);
+        return decode_affine(float2(as_type<half2>(d.m_27->_m0[index])), codec);
     }
-    if (params._m10 != 0u) {
-        const uint packed = d.m_27->_m0[index];
-        const float scale = precise::max(2.0 * as_type<float>(d.m_10->_m0[0]), 64.0) * 3.0518509447574615478515625e-05;
-        return float2(float(int(packed << uint(16)) >> 16), float(int(packed) >> 16)) * scale;
-    }
+    if (params._m10 != 0u) return float2(as_type<short2>(d.m_27->_m0[index])) * codec.scale;
     return d.m_26->_m0[index];
 }
 
-inline ReverseSampleValue reverse_sample(constant spvDescriptorSetBuffer0 &d, uint index) {
-    const float2 motion = reverse_motion(d, index);
+inline ReverseSampleValue reverse_sample(constant spvDescriptorSetBuffer0 &d, uint index, MotionCodec codec) {
+    const float2 motion = reverse_motion(d, index, codec);
     const float confidence = d.m_24->_m0[index];
     const float bias = d.m_25->_m0[2];
     const float logit = (log(precise::max(confidence, 9.9999999747524270787835121154785e-07)) - bias) * -0.3333333432674407958984375;
@@ -704,13 +804,14 @@ inline void reverse_fast_batch(constant spvDescriptorSetBuffer0 &d,
                                uint tid,
                                uint tileIndex,
                                uint count,
+                               MotionCodec codec,
                                threadgroup GatherTile &storage,
                                thread float4 (&accum)[2]) {
     constant auto &params = *d.m_29;
     threadgroup auto &bins = storage.bins;
     for (uint first = 0; first < count; first += 8u) {
         for (uint bin = tid; bin < 1089u; bin += 512u) {
-            atomic_store_explicit(&bins.heads[bin], 512u, memory_order_relaxed);
+            bins.heads[bin] = 512u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -721,13 +822,13 @@ inline void reverse_fast_batch(constant spvDescriptorSetBuffer0 &d,
             const uint sy = (block / params._m25) * 8u + ((tid >> 3) & 7u);
             if (sx < params._m24 && sy < params._m23) {
                 const uint index = sy * params._m1 + sx;
-                const ReverseSampleValue sample = reverse_sample(d, index);
+                const ReverseSampleValue sample = reverse_sample(d, index, codec);
                 const float2 pos = float2(sx, sy) + sample.motion;
                 const float2 base = floor(pos);
                 const int2 local = int2(clamp(base - float2(gl_WorkGroupID.xy * 32u), -2.0f, 33.0f));
                 if (all(local >= -1) && all(local < 32)) {
                     const uint bin = uint(local.y + 1) * 33u + uint(local.x + 1);
-                    bins.links[tid] = ushort(atomic_exchange_explicit(&bins.heads[bin], tid, memory_order_relaxed));
+                    bins.links[tid] = ushort(atomic_exchange_explicit((threadgroup atomic_uint *)&bins.heads[bin], tid, memory_order_relaxed));
                     bins.fractions[tid] = pos - base;
                     bins.samples[tid] = packed_float3(float3((-sample.motion) * sample.weight, sample.weight));
                 }
@@ -735,55 +836,15 @@ inline void reverse_fast_batch(constant spvDescriptorSetBuffer0 &d,
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint x = tid & 31u;
-        const uint rowGroup = tid >> 5;
-        const uint y0 = 2u * rowGroup;
-        const uint row0Offset = y0 * 33u + x;
+        BinSums sum = {};
         #pragma clang loop unroll(full)
-        for (uint dx = 0; dx < 2u; ++dx) {
-            const uint bx = row0Offset + (1u - dx);
-            {
-                uint node = atomic_load_explicit(&bins.heads[bx], memory_order_relaxed);
-                while (node != 512u) {
-                    const float2 frac = bins.fractions[node];
-                    const float fx = dx ? frac.x : (1.0f - frac.x);
-                    const float weight = fx * frac.y;
-                    if (weight != 0.0f) {
-                        const float3 sample = float3(bins.samples[node]);
-                        accum[0] += float4(sample, 1.0f) * weight;
-                    }
-                    node = bins.links[node];
-                }
-            }
-            {
-                uint node = atomic_load_explicit(&bins.heads[bx + 33u], memory_order_relaxed);
-                while (node != 512u) {
-                    const float2 frac = bins.fractions[node];
-                    const float fx = dx ? frac.x : (1.0f - frac.x);
-                    if (fx != 0.0f) {
-                        const float3 sample = float3(bins.samples[node]);
-                        const float4 s4 = float4(sample, 1.0f) * fx;
-                        const float w0 = 1.0f - frac.y;
-                        const float w1 = frac.y;
-                        if (w0 != 0.0f) accum[0] += s4 * w0;
-                        if (w1 != 0.0f) accum[1] += s4 * w1;
-                    }
-                    node = bins.links[node];
-                }
-            }
-            {
-                uint node = atomic_load_explicit(&bins.heads[bx + 66u], memory_order_relaxed);
-                while (node != 512u) {
-                    const float2 frac = bins.fractions[node];
-                    const float fx = dx ? frac.x : (1.0f - frac.x);
-                    const float weight = fx * (1.0f - frac.y);
-                    if (weight != 0.0f) {
-                        const float3 sample = float3(bins.samples[node]);
-                        accum[1] += float4(sample, 1.0f) * weight;
-                    }
-                    node = bins.links[node];
-                }
-            }
+        for (uint row = 0; row < 2; ++row) {
+            sum.value[row] = accum[row];
+        }
+        gather_columns<false>(bins, tid, sum);
+        #pragma clang loop unroll(full)
+        for (uint row = 0; row < 2; ++row) {
+            accum[row] = sum.value[row];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -849,6 +910,7 @@ inline void reverse_scan_overflow(constant spvDescriptorSetBuffer0 &d,
                                   uint3 gl_WorkGroupID,
                                   uint tid,
                                   bool shortList,
+                                  MotionCodec codec,
                                   threadgroup GatherTile &storage,
                                   threadgroup uint &scanCount,
                                   thread float4 (&accum)[2]) {
@@ -860,7 +922,6 @@ inline void reverse_scan_overflow(constant spvDescriptorSetBuffer0 &d,
     threadgroup float *sums = &storage.overflow.sums[0];
 
     for (uint chunk = 0; chunk < scanTotal; chunk += 512u) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
             scanCount = 0u;
         }
@@ -889,7 +950,7 @@ inline void reverse_scan_overflow(constant spvDescriptorSetBuffer0 &d,
                 const uint sy = (block / params._m25) * 8u + ((tid >> 3) & 7u);
                 if (sx < params._m24 && sy < params._m23) {
                     const uint index = sy * params._m1 + sx;
-                    const ReverseSampleValue sample = reverse_sample(d, index);
+                    const ReverseSampleValue sample = reverse_sample(d, index, codec);
                     const float2 pos = float2(sx, sy) + sample.motion;
                     reverse_scatter_sample(sums, halfPass, int2(gl_WorkGroupID.xy * 32u),
                                            uint2(params._m24, params._m23), pos, sample);
@@ -916,15 +977,10 @@ inline void reverse_scan_overflow(constant spvDescriptorSetBuffer0 &d,
 inline void reverse_write_fullres(constant spvDescriptorSetBuffer0 &d,
                                   uint index,
                                   float2 flow,
-                                  float weight) {
-    constant auto &params = *d.m_29;
-    float scale = 0.0f;
-    if (params._m12 != 0u) {
-        scale = precise::max(2.0 * as_type<float>(d.m_10->_m0[0]), 64.0) * 3.0518509447574615478515625e-05;
-    }
-    if (scale != 0.0f) {
+                                  float weight, float invScale) {
+    if (d.m_29->_m12) {
         const uint byteIndex = index * 8u;
-        const int2 packedFlow = int2(fast::clamp(round(flow / float2(scale)), float2(-32767.0), float2(32767.0)));
+        const int2 packedFlow = int2(fast::clamp(round(flow * invScale), float2(-32767.0), float2(32767.0)));
         d.m_11->_m0[byteIndex / 4u] = (uint(packedFlow.x) & 65535u) | (uint(packedFlow.y) << uint(16));
         d.m_11->_m0[(byteIndex + 4u) / 4u] = uint(as_type<ushort>(half(weight)));
     } else {
@@ -965,6 +1021,24 @@ inline void reverse_write_level(constant spvDescriptorSetBuffer0 &d,
     }
 }
 
+inline float3 mip_reduce(float3 a, float3 b, float3 c, float3 d) {
+    float2 sum = a.xy * a.z;
+    sum += b.xy * b.z;
+    sum += c.xy * c.z;
+    sum += d.xy * d.z;
+    const float weight = ((a.z + b.z) + c.z) + d.z;
+    return float3(sum / precise::max(weight, 1e-8f), precise::min(weight, 1.0f));
+}
+
+template<uint Level>
+inline void mip_store(constant spvDescriptorSetBuffer0 &d, uint2 group, uint2 local, float3 v) {
+    const uint scale = 1u << Level;
+    const uint2 size = (uint2(d.m_29->_m1, d.m_29->_m0) + scale - 1u) / scale;
+    const uint2 pos = group * (32u / scale) + local;
+    if (Level <= d.m_29->_m13 && all(pos < size))
+        reverse_write_level(d, Level, pos.y * size.x + pos.x, v.xy, v.z);
+}
+
 kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]],
                            uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]],
                            uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
@@ -976,27 +1050,24 @@ kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [
     const uint totalTiles = params._m27 * params._m28;
     const uint tileIndex = totalTiles + gl_WorkGroupID.y * params._m27 + gl_WorkGroupID.x;
 
-    if (tid == 0u) {
-        scanCount = spvDescriptorSet0.m_5->_m0[tileIndex];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint count = scanCount;
+    const uint count = spvDescriptorSet0.m_5->_m0[tileIndex];
     const bool shortList = count <= 128u;
 
+    const bool needsScale = params._m12 || (params._m10 && params._m10 != 2u);
+    const MotionCodec codec = load_codec(params._m10, needsScale, spvDescriptorSet0.m_10->_m0, spvDescriptorSet0.m_28->_m0);
+    const float invScale = params._m12 ? 1.0f / codec.scale : 0.0f;
     float4 accum[2] = {};
     if (shortList) {
-        reverse_fast_batch(spvDescriptorSet0, gl_WorkGroupID, tid, tileIndex, count, storage, accum);
+        reverse_fast_batch(spvDescriptorSet0, gl_WorkGroupID, tid, tileIndex, count, codec, storage, accum);
     }
-    reverse_scan_overflow(spvDescriptorSet0, gl_WorkGroupID, tid, shortList, storage, scanCount, accum);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    reverse_scan_overflow(spvDescriptorSet0, gl_WorkGroupID, tid, shortList, codec, storage, scanCount, accum);
 
-    threadgroup float *level0 = &storage.mip.level0[0];
+    float3 base[2];
     const uint x = tid & 31u;
     const uint yTop = tid >> 5;
     #pragma clang loop unroll(full)
     for (uint row = 0; row < 2; ++row) {
         const uint y = 2u * yTop + row;
-        const uint tileIndex2 = y * 32u + x;
         const uint2 pixel = gl_WorkGroupID.xy * 32u + uint2(x, y);
         if (any(pixel >= uint2(params._m24, params._m23))) {
             accum[row] = 0.0f;
@@ -1006,70 +1077,46 @@ kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [
             flow = accum[row].xy / float2(accum[row].z);
         }
         const float weight = precise::min(accum[row].w, 1.0);
-        level0[tileIndex2 * 3u] = flow.x;
-        level0[tileIndex2 * 3u + 1u] = flow.y;
-        level0[tileIndex2 * 3u + 2u] = weight;
+        base[row] = all(pixel < uint2(params._m1, params._m0)) ? float3(flow, weight) : float3(0.0f);
 
         if (pixel.x < params._m1 && pixel.y < params._m0) {
             const uint index = pixel.y * params._m1 + pixel.x;
-            reverse_write_fullres(spvDescriptorSet0, index, flow, weight);
+            reverse_write_fullres(spvDescriptorSet0, index, flow, weight, invScale);
         }
     }
 
-    threadgroup float *source = level0;
-    threadgroup float *destination = &storage.mip.levelA[0];
-    uint sourceWidth = 32u;
-    for (uint level = 1; level <= 5u; ++level) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint destinationWidth = sourceWidth / 2u;
-        const uint previousScale = 1u << (level - 1u);
-        const uint currentScale = 1u << level;
-        const uint sourceHeight = (params._m0 + previousScale - 1u) >> (level - 1u);
-        const uint sourceWidthLimit = (params._m1 + previousScale - 1u) >> (level - 1u);
-        const uint destinationHeightLimit = (params._m0 + currentScale - 1u) >> level;
-        const uint destinationWidthLimit = (params._m1 + currentScale - 1u) >> level;
-
-        for (uint index = tid; index < destinationWidth * destinationWidth; index += 512u) {
-            const uint2 local = uint2(index % destinationWidth, index / destinationWidth);
-            const uint2 global = gl_WorkGroupID.xy * uint2(destinationWidth) + local;
-            float2 flowSum = 0.0f;
-            float weightSum = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint tap = 0; tap < 4; ++tap) {
-                const uint2 offset = uint2(tap & 1u, tap >> 1u);
-                const uint2 sourceLocal = 2u * local + offset;
-                const uint2 sourceGlobal = 2u * global + offset;
-                if (sourceGlobal.x >= sourceWidthLimit || sourceGlobal.y >= sourceHeight) {
-                    continue;
-                }
-                const uint sourceIndex = (sourceLocal.y * sourceWidth + sourceLocal.x) * 3u;
-                const float sampleWeight = source[sourceIndex + 2u];
-                flowSum += float2(source[sourceIndex], source[sourceIndex + 1u]) * sampleWeight;
-                weightSum += sampleWeight;
-            }
-            const float2 flow = flowSum / float2(precise::max(weightSum, 9.9999999392252902907785028219223e-09));
-            const float weight = precise::min(weightSum, 1.0);
-            const uint destinationIndex = (local.y * destinationWidth + local.x) * 3u;
-            destination[destinationIndex] = flow.x;
-            destination[destinationIndex + 1u] = flow.y;
-            destination[destinationIndex + 2u] = weight;
-
-            if (level <= params._m13 && global.x < destinationWidthLimit && global.y < destinationHeightLimit) {
-                const uint outputIndex = global.y * destinationWidthLimit + global.x;
-                reverse_write_level(spvDescriptorSet0, level, outputIndex, flow, weight);
+    float3 top = base[0];
+    float3 bottom = base[1];
+    float3 first = mip_reduce(top, simd_shuffle_xor(top, 1u), bottom, simd_shuffle_xor(bottom, 1u));
+    if ((x & 1u) == 0u) {
+        storage.mip.first[yTop * 16u + x / 2u] = packed_float3(first);
+        mip_store<1>(spvDescriptorSet0, gl_WorkGroupID.xy, uint2(x / 2u, yTop), first);
+    }
+    if (params._m13 <= 1u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        const uint2 local(tid & 7u, tid >> 3u);
+        const uint i = local.y * 32u + local.x * 2u;
+        float3 v = mip_reduce(storage.mip.first[i], storage.mip.first[i+1],
+                              storage.mip.first[i+16], storage.mip.first[i+17]);
+        mip_store<2>(spvDescriptorSet0, gl_WorkGroupID.xy, local, v);
+        if (params._m13 >= 3u) {
+            v = mip_reduce(v, simd_shuffle_xor(v, 1u), simd_shuffle_xor(v, 8u), simd_shuffle_xor(v, 9u));
+            if (!(tid & 9u)) mip_store<3>(spvDescriptorSet0, gl_WorkGroupID.xy, local / 2u, v);
+        }
+        if (params._m13 >= 4u) {
+            v = mip_reduce(v, simd_shuffle_xor(v, 2u), simd_shuffle_xor(v, 16u), simd_shuffle_xor(v, 18u));
+            if (!(tid & 27u)) {
+                storage.mip.fourth[(local.y / 4u) * 2u + local.x / 4u] = packed_float3(v);
+                mip_store<4>(spvDescriptorSet0, gl_WorkGroupID.xy, local / 4u, v);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (level == 1u) {
-            source = &storage.mip.levelA[0];
-            destination = &storage.mip.levelB[0];
-        } else {
-            threadgroup float *previous = source;
-            source = destination;
-            destination = previous;
-        }
-        sourceWidth = destinationWidth;
+    }
+    if (params._m13 < 5u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        threadgroup const packed_float3 *last = storage.mip.fourth;
+        mip_store<5>(spvDescriptorSet0, gl_WorkGroupID.xy, uint2(0u), mip_reduce(last[0], last[1], last[2], last[3]));
     }
 }
 """
@@ -1091,4 +1138,4 @@ def optimize_gather_msl(kernel_key, msl_code):
         header = _readonly(header, (*range(3, 13), 15, 17, 18, 19, 21, 22))
         return header + _PHASE.replace("__ENTRY_NAME__", entry_name)
     header = _readonly(header, (5, 7, 27, 28, 10, 26, 24, 25, 8, 9))
-    return header + _REVERSE.replace("__ENTRY_NAME__", entry_name)
+    return header + _CODEC + _BIN_WALK + _REVERSE.replace("__ENTRY_NAME__", entry_name)

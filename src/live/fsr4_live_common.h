@@ -102,9 +102,9 @@ inline bool env_options(const Fsr4LiveFrameV2 &f,fsr411::Frame &frame,fsr411::Op
         else if(!std::strcmp(cs,"pq") || !std::strcmp(cs,"3")) o.colorspace=3;
         else {error="invalid FSR4_COLORSPACE";return false;}
     }
-    int lowRes=frame.input.outputResMV!=1;
+    int lowRes=-1;
     if(!parse_flag("FSR4_LOW_RES_MV",lowRes,error))return false;
-    if(env("FSR4_LOW_RES_MV"))frame.input.outputResMV=!lowRes;
+    if(lowRes>=0)frame.input.outputResMV=!lowRes;
     return parse_flag("FSR4_JITTERED_MV",frame.input.jitteredMV,error)
         && parse_flag("FSR4_AUTOEXPOSURE",frame.input.autoExposure,error)
         && parse_flag("FSR4_OPTIMIZE",o.optimize,error);

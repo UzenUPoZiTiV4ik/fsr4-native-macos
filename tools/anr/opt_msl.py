@@ -103,6 +103,8 @@ def _test_descriptor_analysis():
 TRUST_TEX = "46ea968ea5ee00cd6770764d85c1d42a43da50a20d9a6dc7a6d3c24c1be52c30"
 TRUST_LINEAR = "81bf9aa7484373059c143818684490d31bc83948942b4b1f2e42cf1b31b5da32"
 PAIR_INPUTS = "cd555ad06f34c8a0d7b5e54bbd8b4667073303c2dad9e0d96f3b0e9ff1681fc7"
+PUSH0 = "0649904f58f75888e191d5f2c3c25cf1bf58dc0b460e70826b58ee9b7eba5c27"
+OCCL_FLAGS = "d9afe73bbe27364e848f2c9399206151f6b429b28d0c9fd05061b9963314b63b"
 
 SIMD_HELPERS = """
 // In a 16x16 Apple compute group, each SIMD32 spans two adjacent rows.
@@ -340,27 +342,96 @@ def pair_inputs(body):
             """
         body = replace_region(body, first, end, sample)
     body = body.replace("threadgroup spvUnsafeArray<float, 5376> _24;",
-                        "threadgroup float rows[32][21];\n    threadgroup float4 boundsRows[16];")
+                        "threadgroup float rows[32][19];\n    threadgroup float4 boundsRows[16];")
+    body = body.replace("    threadgroup spvUnsafeArray<float, 336> _25;\n", "")
     body = replace_region(body, "        uint _890;", "        if (_204 < 4u)", """        const uint x = gl_LocalInvocationID.x;
         const uint strip = gl_LocalInvocationID.y / 2;
         const float4 bounds = bounds8x2(_887);
         if ((_204 & 23u) == 0u) boundsRows[strip * 2 + x / 8] = bounds;
         #pragma clang loop unroll(full)
-        for (uint c = 0; c < 21; ++c) {
-            const float partial = sum4x2(_193[c]);
+        for (uint c = 0; c < 19; ++c) {
+            const uint src = c < 4u ? c : c < 11u ? c + 1u : c + 2u;
+            const float partial = sum4x2(_193[src]);
             if ((_204 & 19u) == 0u) rows[strip * 4 + x / 4][c] = partial;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = _204; i < 336; i += 256) {
-            const uint tile = i / 21;
-            const uint row = (tile / 4) * 8 + tile % 4;
-            const uint c = i % 21;
-            _25[i] = rows[row][c] + rows[row+4][c];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 """)
-    return replace_region(body, "            float4 _959;", "            bool _1004;",
+    body = replace_region(body, "            float4 _959;", "            bool _1004;",
                           "            const float4 _959 = bounds8x8(boundsRows, _204);\n")
+    body = replace_region(body, "        uint _1039 =", "        uint _1046 =", """        const uint row = (_204 / 4u) * 8u + _204 % 4u;
+        const float count = rows[row][18] + rows[row+4][18];
+        if (!count) break;
+        const float invCount = 1.0f / count;
+        float means[21];
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 20; ++c) {
+            if (c == 4u || c == 12u) means[c] = 1.0f;
+            else {
+                const uint src = c < 4u ? c : c < 12u ? c - 1u : c - 2u;
+                means[c] = (rows[row][src] + rows[row+4][src]) * invCount;
+            }
+        }
+""")
+    body = replace_region(body, "            uint _1223;", "            _1174 =", """            const uint base = 8u * _1173;
+            device half4 *out = (device half4 *)(spvDescriptorSet0.m_30->_m0 + _1201 * 16u);
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 8; c += 4u) {
+                out[c / 4u] = half4(means[base+c], means[base+c+1], means[base+c+2], means[base+c+3]);
+                out[2u+c/4u] = half4(_195[c], _195[c+1], _195[c+2], _195[c+3]);
+            }
+            for (uint c = 0; c < 3; ++c) spvDescriptorSet0.m_31->_m0[_1201*3u+c] = means[base+c];
+""")
+    body = replace_region(body, "        float2 _1188 =", "        break;", """        spvDescriptorSet0.m_32->_m0[_1051] = float2(means[16], means[17]);
+        spvDescriptorSet0.m_33->_m0[_1051] = float2(means[18], means[19]);
+""")
+    flags = "((*spvDescriptorSet0.m_15)._m0[_231] & 16u) != 0u"
+    body = body.replace(flags, "flag16").replace("float _698 =", f"const bool flag16 = {flags};\n            float _698 =")
+    body = body.replace("float _704 = (*spvDescriptorSet0.m_13)._m0[2];", "float _704 = _698;")
+    return body.replace(" - (*spvDescriptorSet0.m_13)._m0[2];", " - _698;").replace("precise::tanh", "fast::tanh")
+
+
+def push0(body):
+    body = body.replace("        uint _240;\n", "")
+    body = replace_region(body, "    threadgroup", "    bool _", "    threadgroup float4 boundsRows[16];\n")
+    body = replace_region(body, "        float2 _271;", "        _296 = _271;", """        float2 _271 = _236;
+        if ((*spvDescriptorSet0.m_14)._m11) {
+            const float scale = precise::max(2.0f * as_type<float>((*spvDescriptorSet0.m_3)._m0[0]), 64.0f) * (1.0f / 32767.0f);
+            const short2 packed = short2(clamp(round(_236 / scale), -32767.0f, 32767.0f));
+            spvDescriptorSet0.m_6->_m0[_127] = as_type<uint>(packed);
+            _271 = float2(packed) * scale;
+        } else spvDescriptorSet0.m_7->_m0[_127] = _271;
+""")
+    return body[:body.index("    uint _308 =")] + """    uint2 xy = gl_LocalInvocationID.xy;
+    uint tid = xy.y * 16u + xy.x;
+    const float4 bounds = bounds8x2(_102 ? float4(_296, _296) : float4(1e30f, 1e30f, -1e30f, -1e30f));
+    if ((tid & 23u) == 0u) boundsRows[(tid >> 5u) * 2u + xy.x / 8u] = bounds;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4u) {
+        const uint2 pos = gl_WorkGroupID.xy * 2u + uint2(tid & 1u, tid >> 1u);
+        if (pos.x < spvDescriptorSet0.m_14->_m25 && pos.y < spvDescriptorSet0.m_14->_m26)
+            spvDescriptorSet0.m_10->_m0[pos.y * spvDescriptorSet0.m_14->_m25 + pos.x] = bounds8x8(boundsRows, tid);
+    }
+}
+"""
+
+
+def occl_flags(body):
+    body = body.replace("((((*spvDescriptorSet0.m_10)._m0[_169] & 4u) != 0u) ? _175 : false)",
+                        "(_175 ? (((*spvDescriptorSet0.m_10)._m0[_169] & 4u) != 0u) : false)")
+    body = body.replace("log(_1095)", "_175 ? log(_1095) : float2(0.0f)")
+    return body[:body.index("    uint _1112 =")] + """    threadgroup float minima[8];
+    if (simd_is_first()) minima[subgroup] = _1110;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (subgroup == 0u) {
+        float smallest = simd_min(lane < 8u ? minima[lane] : 3e38f);
+        if (lane == 0u && smallest < 1e38f) {
+            device atomic_uint *peak = (device atomic_uint *)spvDescriptorSet0.m_16->_m0;
+            const uint bits = ~as_type<uint>(smallest);
+            if (bits > atomic_load_explicit(peak, memory_order_relaxed)) atomic_fetch_max_explicit(peak, bits, memory_order_relaxed);
+        }
+    }
+}
+"""
 
 
 def optimize(msl, reflection):
@@ -368,7 +439,17 @@ def optimize(msl, reflection):
     signature, body = kernel.split("{", 1)
     if reflection["entryPoints"][0]["threadGroupSize"] == [16, 16, 1]:
         key = hashlib.sha256(body.encode()).hexdigest()
+        if key == PUSH0:
+            head += SIMD_HELPERS
+            body = push0(body)
+        if key == OCCL_FLAGS:
+            signature = signature.rstrip()[:-1] + ", uint subgroup [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])\n"
+            body = occl_flags(body)
         if key in (TRUST_TEX, TRUST_LINEAR, PAIR_INPUTS):
+            if key == TRUST_TEX:
+                # The new const pointer alias reads the frame metadata; the
+                # general-purpose alias analysis cannot infer that guarantee.
+                head = re.sub(r"    device (\w+\* m_3 \[\[id\(1\)\]\];)", r"    const device \1", head)
             head += SIMD_HELPERS
             if key == PAIR_INPUTS:
                 body = pair_inputs(body)

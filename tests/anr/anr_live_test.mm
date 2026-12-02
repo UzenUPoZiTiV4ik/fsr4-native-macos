@@ -34,7 +34,10 @@ int main(int argc,char **argv){@autoreleasepool{try{
     unsigned w=isV2?(getenv("ANR_TEST_WIDTH")?(unsigned)atoi(getenv("ANR_TEST_WIDTH")):1920u):[manifest[@"width"] unsignedIntValue];
     unsigned h=isV2?(getenv("ANR_TEST_HEIGHT")?(unsigned)atoi(getenv("ANR_TEST_HEIGHT")):1080u):[manifest[@"height"] unsignedIntValue];
     need(w&&h,"runtime geometry unavailable");
-    MTLFXFrameInterpolatorDescriptor *d=[MTLFXFrameInterpolatorDescriptor new];d.inputWidth=w;d.inputHeight=h;d.outputWidth=w;d.outputHeight=h;
+    const bool lowDm = isV2 && getenv("ANR_TEST_LOW_DM");
+    const unsigned rw = lowDm ? w / 2 : w;
+    const unsigned rh = lowDm ? h / 2 : h;
+    MTLFXFrameInterpolatorDescriptor *d=[MTLFXFrameInterpolatorDescriptor new];d.inputWidth=rw;d.inputHeight=rh;d.outputWidth=w;d.outputHeight=h;
     const bool testHdr=getenv("ANR_TEST_HDR")!=nullptr;
     const bool testSdr=!testHdr&&getenv("ANR_TEST_SDR")!=nullptr;
     MTLPixelFormat colorFormat=testHdr?MTLPixelFormatRGBA16Float:testSdr?MTLPixelFormatRGBA8Unorm:MTLPixelFormatRGB10A2Unorm;
@@ -50,9 +53,9 @@ int main(int argc,char **argv){@autoreleasepool{try{
     setenv("FSR4_FG","anr",1);fsr4_anr_refresh_settings();
     id<MTLFXFrameInterpolatorBase> base=fg;
     auto c=texture(device,w,h,colorFormat),prev=texture(device,w,h,colorFormat);
-    auto z=texture(device,w,h,MTLPixelFormatR32Float),mv=texture(device,w,h,MTLPixelFormatRG16Float),out=texture(device,w,h,colorFormat,true);
+    auto z=texture(device,rw,rh,MTLPixelFormatR32Float),mv=texture(device,rw,rh,MTLPixelFormatRG16Float),out=texture(device,w,h,colorFormat,true);
     need(c&&prev&&z&&mv&&out,"textures unavailable");
-    std::vector<uint32_t> color(size_t(w)*h);std::vector<float> depth(size_t(w)*h,.5f);std::vector<uint16_t> motion(size_t(w)*h*2,0);
+    std::vector<uint32_t> color(size_t(w)*h);std::vector<float> depth(size_t(rw)*rh,.5f);std::vector<uint16_t> motion(size_t(rw)*rh*2,0);
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
         if(testSdr)color[size_t(y)*w+x]=0xff000000u|((x%256)<<8)|(y%256)|(((x/2)%256)<<16);
         else color[size_t(y)*w+x]=0xc0000000u|((x%1024)<<10)|(y%1024)|((x/2%1024)<<20);
@@ -65,8 +68,8 @@ int main(int argc,char **argv){@autoreleasepool{try{
             memcpy(hdr.data()+i*4,values,8);}inputBytes=hdr.data();}
     [c replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:inputBytes bytesPerRow:w*bpp];
     [prev replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:inputBytes bytesPerRow:w*bpp];
-    [z replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:depth.data() bytesPerRow:w*4];
-    [mv replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:motion.data() bytesPerRow:w*4];
+    [z replaceRegion:MTLRegionMake2D(0,0,rw,rh) mipmapLevel:0 withBytes:depth.data() bytesPerRow:rw*4];
+    [mv replaceRegion:MTLRegionMake2D(0,0,rw,rh) mipmapLevel:0 withBytes:motion.data() bytesPerRow:rw*4];
     base.colorTexture=c;base.prevColorTexture=prev;base.depthTexture=z;base.motionTexture=mv;base.outputTexture=out;
     base.motionVectorScaleX=base.motionVectorScaleY=1;base.nearPlane=.1f;base.farPlane=1000;base.fieldOfView=60;base.aspectRatio=float(w)/h;
     base.deltaTime=1.f/60;base.depthReversed=NO;base.shouldResetHistory=YES;
@@ -289,7 +292,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     auto validationCommand=[q commandBuffer];check.commandBuffer=(__bridge void*)validationCommand;
     check.device=(__bridge void*)device;check.owner=(__bridge void*)fg;check.color=(__bridge void*)c;
     check.depth=(__bridge void*)z;check.motion=(__bridge void*)mv;check.output=(__bridge void*)out;
-    check.rw=check.uw=w;check.rh=check.uh=h;check.nearPlane=.1f;check.farPlane=1000;
+    check.rw=rw;check.uw=w;check.rh=rh;check.uh=h;check.nearPlane=.1f;check.farPlane=1000;
     check.motionScaleX=check.motionScaleY=1;check.colorEncoding=testHdr?0:testSdr?1:2;check.uiComposited=1;
     auto shortUI=texture(device,w/2,h,colorFormat);check.ui=(__bridge void*)shortUI;
     need(fsr4_anr_encode_frame(&check)==0,"UI extent mismatch was accepted");
