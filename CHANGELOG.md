@@ -1,5 +1,33 @@
 # Releases
 
+## v4.4 (2026-12-03)
+
+Introduces **Reduced-Grid Lossy** as the default path for **FSR 4.1.2 Lite Lossy**
+and **FSR 4.1.1 Lossy** (`lossy2`), plus **ANR FG-V.B20** Metal 4 NAX kernel
+optimizations and **FSR 4.1.x** runtime/POST speedups. No external GPL weights
+are required for default Lossy modes (set `FSR4_LOSSY_GRID=0` to restore legacy
+full-grid Lossy).
+[Release notes](docs/releases/v4.4.md).
+
+- **Reduced-Grid Lossy (clean MIT Metal)**: runs stock base AMD Lite/Full networks
+  every frame on a smaller virtual grid (auto div 2.75 for Lite <=1080p, 3.0
+  otherwise) with a full-res Metal final pass (`H5` 5-tap Catmull-Rom cross, `D5`
+  5-tap depth, 1-tap zero-MV fast path, anti-ghosting clamp, optional `1/4..1/2`
+  frame skip, automatic full-grid fallback on Native AA / Lite UP / >4K /
+  non-linear / output-res MV). Measured on Apple M5 (interleaved A/B, Quality 1.5x):
+  **1080p** Lite **1.75 ms** (Skip 1/4 **1.61 ms**) / Full **2.19 ms** (Skip 1/4 **1.97 ms**),
+  **1440p** Lite **2.75 ms** (Skip 1/4 **2.57 ms**, scratch **95.3 -> 23.9 MiB / -71.4 MiB**)
+  / Full **3.78 ms** (Skip 1/4 **3.33 ms**, scratch **79.4 -> 19.9 MiB / -59.5 MiB**),
+  **4K** Lite **6.01 ms** (Skip 1/4 **5.65 ms**) / Full **8.23 ms** (Skip 1/4 **7.40 ms**).
+  Pre-M5 SIMD proxy: up to **1.61x-1.83x** faster than base and **-19%..-27%**
+  faster than legacy Lossy with Skip 1/4. Analytic 9-scene RGB PSNR improves by
+  **+1.03 dB** (Lite) and **+1.78 dB** (Full) over legacy Lossy.
+- **ANR FG-V.B20 & FSR 4.1.x runtime/POST**: Metal 4 MPP NAX `conv_fuse_packed_m1`
+  (-62%..-70%), `occl_flags` (-15%..-16%), `conv_packed_m1` (-10%), `reverse_gather`
+  (-8%), reaching **2.82 ms** in 2x (**-31%** vs V.B14) and **4.22 ms** in 3x on M5;
+  lazy depth/motion import and render-sized `anr_import_dm`; dead `pad*` elision,
+  coalesced barriers, neutral exposure skip, and POST exposure load deduplication.
+
 ## v4.3 (2026-12-01)
 
 Further kernel and runtime optimizations across **ANR FG-V.B20** and **FSR 4.1.2**

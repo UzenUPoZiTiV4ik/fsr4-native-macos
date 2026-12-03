@@ -1,15 +1,15 @@
 # fsr4-mac
 
-`FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.3`
+`FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.4`
 
 AMD **FSR 4.1.2 INT8 Lite** upscaling and **ANR frame generation**, running natively on Apple Silicon.
 Works as a standalone tool and inside games via CrossOver (**DLSS → FSR 4**).
 
 ![FSR 4 and ANR FG optimization timeline on Apple M5](docs/images/optimization-timeline.jpg)
 
-`12.7 → 1.84 ms  ·  6.9× faster upscaling  ·  −22% frame generation  ·  GPU time on a fanless M5, not game FPS`
+`12.7 → 1.75 ms  ·  7.3× faster upscaling  ·  −31% frame generation  ·  GPU time on a fanless M5, not game FPS`
 
-Full numbers: [v4.3](docs/releases/v4.3.md) · [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · [v3.0 model timings](docs/FSR_V3_BENCHMARKS.md) · [method](BENCHMARK.md)
+Full numbers: [v4.4](docs/releases/v4.4.md) · [v4.3](docs/releases/v4.3.md) · [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · [v3.0 model timings](docs/FSR_V3_BENCHMARKS.md) · [method](BENCHMARK.md)
 
 ---
 
@@ -26,7 +26,7 @@ Full numbers: [v4.3](docs/releases/v4.3.md) · [v4.2](docs/releases/v4.2.md) · 
 
 ## 02 / Install with the app
 
-1. Download **FSR4-Installer-v4.3.dmg** from the
+1. Download **FSR4-Installer-v4.4.dmg** from the
    [latest release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest)
    and drag **FSR4 Installer** to Applications.
 2. First launch: the app is not notarized. Open **System Settings → Privacy & Security → Open Anyway**
@@ -77,7 +77,7 @@ More: [CrossOver details](docs/CROSSOVER.md)
 
 | Control | What it does |
 | --- | --- |
-| **Quality → Performance** | Picks a processing mode: Exact, Lossy, **Lite (default)**, Lite Lossy. Applies on release |
+| **Quality → Performance** | Picks a processing mode: Exact, Lossy, **Lite (default)**, Lite Lossy. Lossy modes default to Reduced-Grid (works on stock AMD weights; `FSR4_LOSSY_GRID=0` restores legacy Lossy). Applies on release |
 | **Pixelization fix** | Separate checkbox and strength slider for Lite |
 | **Experimental new-look** | Default-off rules for particles, thin lines and depth edges in Lite Lossy ([limits](docs/FSR412_NEW_LOOK.md)) |
 | **MetalFX · ANR 2x · ANR 3x** | Frame generation engine, switchable live |
@@ -124,9 +124,9 @@ Output: PNG previews, RGBA16F `.bin` files and `run.json`.
 | Profile | Version | Notes |
 | --- | --- | --- |
 | `int8-lite` | 4.1.2 | Default |
-| `int8-lite-lossy` | 4.1.2 | Needs `make lite-lossy-weights` ([details](docs/FSR412_LOSSY.md)) |
+| `int8-lite-lossy` | 4.1.2 | Live defaults to Reduced-Grid on base weights; CLI `--reduced-grid` (legacy needs `make lite-lossy-weights`, [details](docs/FSR412_LOSSY.md)) |
 | `int8-lite-lossy-tiled` | 4.1.2 | Experimental, CLI-only |
-| `lossy2` | 4.1.1 | FSR 4.1.2 Lossy, needs `make lossy2-weights` ([details](docs/FSR411_LOSSY2.md)) |
+| `lossy2` | 4.1.1 | Live defaults to Reduced-Grid on base weights; CLI `--reduced-grid` (legacy needs `make lossy2-weights`, [details](docs/FSR411_LOSSY2.md)) |
 | `exact-fast` / `exact` | 4.1.1 | `exact` is the bit-exact reference |
 
 - Optional weights are fetched from pinned upstream releases into `build/`; GPL-trained data is not part of this MIT repository.
@@ -143,11 +143,12 @@ make build-fsr411-tests
 make test-fsr411-gpu
 make test-fsr412-optimization
 make test-fsr412-lossy      # normal/partial, native/scalar/SIMD, Metal 3/4
+make test-fsr41x-rg-gpu     # reduced-grid MPP/SIMD/Scalar parity, skip, fallback, Metal 3/4
 make test-fsr411-mpp-fast   # GPU-probed M5 kernels and forced fallback
 make test-fsr-pre-m5        # forced SIMD and exact Winograd
 ```
 
-Installer app and DMG: `make installer INSTALLER_VERSION=v4.3`
+Installer app and DMG: `make installer INSTALLER_VERSION=v4.4`
 
 ---
 
@@ -172,6 +173,7 @@ Installer app and DMG: `make installer INSTALLER_VERSION=v4.3`
 
 | Release notes | |
 | --- | --- |
+| **v4.4** Reduced-Grid Lossy (default for Lossy modes), ANR NAX & FSR 4.1.x speedups | [docs/releases/v4.4.md](docs/releases/v4.4.md) |
 | **v4.3** ANR FG-V.B20 1440p atomic-max & shader speedups, FSR 4.1.2 optimizations | [docs/releases/v4.3.md](docs/releases/v4.3.md) |
 | **v4.2** ANR kernel/runtime and FSR 4.1.2 PRE/POST speedups | [docs/releases/v4.2.md](docs/releases/v4.2.md) |
 | **v4.1** ANR FG-V.B20, 3x frame generation, M5 MPP | [docs/releases/v4.1.md](docs/releases/v4.1.md) |
