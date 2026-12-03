@@ -84,6 +84,12 @@ FRAMEWORK_PATH_ENV = b"D3DMETAL_FRAMEWORK_PATH"
 LITE_LOSSY_SOURCE_DLL_SHA256 = "5f17b595b5abd9fbe19178f21912a4046bbe560929383ef889a43f7109110a43"
 LITE_LOSSY_INITIALIZER_SHA256 = "899dc09a238930f67742165d0c8f741150cc3ec83780198588256aaec655d981"
 LITE_LOSSY_PROFILES = ("int8-lite-lossy", "int8-lite-lossy-tiled")
+REDUCED_GRID_PROFILES = ("int8-lite-lossy", "lossy2")
+
+
+def uses_reduced_grid(profile: str, env=None) -> bool:
+    source = os.environ if env is None else env
+    return profile in REDUCED_GRID_PROFILES and source.get("FSR4_LOSSY_GRID", "1") != "0"
 LITE_PROFILES = ("int8-lite", "int8-lite-pixfix", "int8-lite-hair", *LITE_LOSSY_PROFILES)
 LEGACY_PROFILES = ("exact", "exact-fast", "lossy", "lossy2", "fsr4")
 PROFILES = (*LITE_PROFILES, *LEGACY_PROFILES, "netal")
@@ -896,13 +902,18 @@ def build_reference(env):
             if profile not in LITE_PROFILES:
                 raise SystemExit("FSR4_PROFILE must be int8-lite, int8-lite-pixfix, int8-lite-lossy "
                                  "or int8-lite-lossy-tiled for FSR 4.1.2")
+            use_rg = uses_reduced_grid(profile, env)
             if profile in LITE_LOSSY_PROFILES:
                 reject_lite_lossy_reference(model)
-                require_lite_lossy_weights()
+                if not use_rg:
+                    require_lite_lossy_weights()
             expected_profile = profile if profile in LITE_LOSSY_PROFILES else "int8-lite"
             backends = ("int8-mpp", "int8-scalar", "int8-simd")
             if profile not in LITE_LOSSY_PROFILES:
                 backends += ("int8-reference",)
+    use_rg = version in ("4.1.1", "4.1.2") and uses_reduced_grid(profile, env)
+    if version == "4.1.1" and use_rg:
+        reject_lite_lossy_reference(model)
     run(["make", "-B", "tools/bin/fsr4mac"], cwd=ROOT)
     backend_profile = ["--profile", profile] if version == "4.1.2" and profile in LITE_LOSSY_PROFILES else []
     info = json.loads(subprocess.check_output(
@@ -919,14 +930,15 @@ def build_reference(env):
         run([str(ROOT / "tools/bin/fsr4mac"), str(testcase), str(refdir),
              *version_options, "--fp16" if backend == "f16" else "--i8mpp"], cwd=ROOT, env=env)
         return refdir / "f00_out.bin"
-    refdir = DIST / f"reference-{version}-{profile}-{model}"
+    rg_flags = ["--reduced-grid"] if use_rg else []
+    refdir = DIST / f"reference-{version}-{profile}{'-rg' if use_rg else ''}-{model}"
     run([str(ROOT / "tools/bin/fsr4mac"), str(testcase), str(refdir),
-         *version_options, "--profile", profile, "--" + model], cwd=ROOT, env=env)
+         *version_options, "--profile", profile, *rg_flags, "--" + model], cwd=ROOT, env=env)
     report = json.loads((refdir / "run.json").read_text())
     if (report.get("fsr_version") != version or report.get("profile") != expected_profile
-            or report.get("backend") not in backends):
+            or report.get("backend") not in backends or (use_rg and not report.get("rg_active"))):
         raise SystemExit(f"reference did not run the requested FSR {version} model/profile: {profile}")
-    print(f"reference verified: FSR {version} {profile} {report['backend']}")
+    print(f"reference verified: FSR {version} {profile}{' reduced-grid' if use_rg else ''} {report['backend']}")
     return refdir / "f00_out.bin"
 
 
@@ -949,17 +961,19 @@ def cmd_install(args):
         if not netal_source or not netal_runtime:
             raise SystemExit("Netal requires --netal-source and --netal-runtime (complete Preset K SR bundle); models are not downloaded")
         netal_runtime = prepare_netal(netal_source, netal_runtime)
+    use_rg = uses_reduced_grid(args.profile)
     if args.profile in LITE_LOSSY_PROFILES:
         if args.fsr_version != "4.1.2":
             raise SystemExit("Lite Lossy profiles require --fsr-version 4.1.2")
         reject_lite_lossy_reference(os.environ.get("FSR4_MODEL", "auto"))
-        require_lite_lossy_weights()
+        if not use_rg:
+            require_lite_lossy_weights()
     if (args.profile == "fsr4" or args.fsr_version == "4.0.2") and not FSR402_WEIGHTS.is_file():
         raise SystemExit("this copy has no FSR 4.0.2 weights (FSR 4.1-only release); "
                          "use --profile exact-fast, lossy or lossy2")
-    # FSR 4.1.2 Lossy: fetch on request, and refresh weights left by an older
-    # release (the fetcher returns at once when the pinned file is present).
-    if args.profile == "lossy2" or (ROOT / "build/fsr411_lossy2/weights_lossy2.npz").is_file():
+    # Legacy full-grid lossy2 weights are only needed when reduced-grid is off,
+    # or refreshed when already present locally.
+    if (args.profile == "lossy2" and not use_rg) or (ROOT / "build/fsr411_lossy2/weights_lossy2.npz").is_file():
         run([sys.executable, str(ROOT / "tools/fsr411/fetch_lossy2_weights.py")], cwd=ROOT)
     if args.no_bottle:
         bottle = None

@@ -253,7 +253,7 @@ static void settings_read_file_locked() {
     if (!f) return;
     char *line = nullptr;
     size_t capacity = 0;
-    fsr4_settings::LossyGrid lossyGrid;
+    fsr4_settings::LossyGrid lossyGrid = fsr4_settings::LossyGrid::from_environment();
     bool newLook = false; // Old writers/files without this opt-in key turn it off.
     while (getline(&line, &capacity, f) >= 0) {
         float v;

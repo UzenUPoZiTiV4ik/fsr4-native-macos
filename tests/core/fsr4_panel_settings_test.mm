@@ -46,10 +46,17 @@ int main() { @autoreleasepool { try {
     require(mkdir((g_root + "/build").c_str(), 0700) == 0, "cannot create build fixture");
     const std::string base = g_root + "/build/fsr412_lossy";
     require(mkdir(base.c_str(), 0700) == 0, "cannot create weights fixture");
+    // Legacy full-grid lossy requires external weights when FSR4_LOSSY_GRID=0.
+    setenv("FSR4_LOSSY_GRID", "0", 1);
     g_has402 = g_has_lossy2 = false;
     g_has_lite_lossy = has_lite_lossy();
-    require(!g_has_lite_lossy, "missing weights offered Lite Lossy");
-    require(stop_for_profile(7) == -1 && stop_for_profile(8) == -1, "missing modes are shown");
+    require(!g_has_lite_lossy, "missing weights offered legacy Lite Lossy");
+    require(stop_for_profile(7) == -1 && stop_for_profile(8) == -1, "missing legacy modes are shown");
+    // With default reduced-grid enabled, Lossy and Lite Lossy need only base AMD weights.
+    unsetenv("FSR4_LOSSY_GRID");
+    require(stop_for_profile(4) >= 0 && stop_for_profile(7) >= 0 && stop_for_profile(8) == -1,
+            "default reduced-grid did not unlock Lossy and Lite Lossy");
+    setenv("FSR4_LOSSY_GRID", "0", 1);
     require(mode_profile(-1) == 5, "documented unselected fallback changed");
     fixture(base + "/initializers-lite-lossy.bin", "weights");
     require(!has_lite_lossy(), "initializer without receipt offered Lite Lossy");
@@ -108,33 +115,36 @@ int main() { @autoreleasepool { try {
     unsetenv("FSR4_PROFILE");
     for (const char *key : {"FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"})
         unsetenv(key);
-    check_grid(false, 0, 0, 0);
-    setenv("FSR4_LOSSY_GRID", "1", 1);
+    check_grid(true, 0, 0, 0);
+    setenv("FSR4_LOSSY_GRID", "0", 1);
     setenv("FSR4_LOSSY_GRID_DIV", "3.25", 1);
     setenv("FSR4_LOSSY_FILTER_WIDTH", "1.35", 1);
     setenv("FSR4_LOSSY_FRAME_SKIP", "4", 1);
-    check_grid(true, 3.25f, 1.35f, 4);
+    check_grid(false, 3.25f, 1.35f, 4);
+    // Regular panel saves do not materialize implicit lossy_grid keys that would shadow bottle env.
     require(write_settings(.5f, true, 7, false, .5f), "first panel save failed");
     auto keys = read_kv(dist_path("panel.conf"));
-    require(keys["lossy_grid"] == "1" && keys["lossy_grid_div"] == "3.250"
-            && keys["lossy_filter_width"] == "1.350" && keys["lossy_frame_skip"] == "4", "bad saved grid keys/format");
+    require(!keys.count("lossy_grid"), "implicit panel save shadowed bottle environment");
+    for (const char *key : {"FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"})
+        unsetenv(key);
     fixture(dist_path("panel.conf"), "profile=lossy2\n");
-    check_grid(false, 0, 0, 0);
+    check_grid(true, 0, 0, 0);
     fixture(dist_path("panel.conf"), "lossy_grid=1oops\nlossy_grid_div=3.0junk\nlossy_filter_width=1.2x\nlossy_frame_skip=4!\n");
-    check_grid(false, 0, 0, 0);
-    fixture(dist_path("panel.conf"), "lossy_grid=1\nlossy_grid_div=2.875\nlossy_filter_width=1.138\nlossy_frame_skip=3\n");
+    check_grid(true, 0, 0, 0);
+    fixture(dist_path("panel.conf"), "lossy_grid=0\nlossy_grid_div=2.875\nlossy_filter_width=1.138\nlossy_frame_skip=3\n");
     for (int id : {7, 8}) {
         require(write_settings(.6f, false, id, false, .5f), "cannot save Lossy settings");
-        check_grid(true, 2.875f, 1.138f, 3);
+        check_grid(false, 2.875f, 1.138f, 3);
         unlink((base + "/initializers-lite-lossy.bin").c_str());
         g_has_lite_lossy = has_lite_lossy();
         float sharp, strength; bool rcas, fix; int profile;
         read_settings(sharp, rcas, profile, fix, strength);
         require(profile == id && fabs(sharp - .6f) < 1e-4 && !rcas && !fix, "unavailable saved mode was discarded");
-        require(stop_for_profile(profile) == -1, "unavailable saved mode remains selectable");
+        require(stop_for_profile(profile) == -1, "unavailable legacy mode remains selectable");
         fixture(base + "/initializers-lite-lossy.bin", "weights");
         g_has_lite_lossy = has_lite_lossy(fixturePin.c_str());
     }
+    require(write_settings(.6f, false, 8, false, .5f, -1, 1, 2.875f, 1.138f, 3), "cannot restore grid fixture");
     unsetenv("FSR4_FG");unsetenv("FSR4_FG_SETTINGS");
     require([frame_generation_warning() containsString:@"!"]&&[frame_generation_warning() containsString:@"Experimental feature"],"FG warning missing");
     for(auto mode:{fsr4_fg::Mode::MetalFX,fsr4_fg::Mode::ANR,fsr4_fg::Mode::ANR3x}){

@@ -16,7 +16,7 @@ bool options_for(const Fsr4LiveFrameV2 &f,fsr411::Frame &frame,fsr411::Options &
         }
         o.temporalQuality=quality[0]-'0';
     }
-    if (!apply_live_lossy_grid(o, profile == 4 || profile == 1, error)) return false;
+    if (!apply_live_lossy_grid(o, profile == 4, error)) return false;
     if(o.temporalQuality && !fsr411::profile_is_lossy(o.profile)) {
         error="FSR4_TEMPORAL_QUALITY is only available for Lossy/lossy2";return false;
     }

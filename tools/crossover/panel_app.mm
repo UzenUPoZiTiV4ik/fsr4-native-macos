@@ -118,13 +118,16 @@ static bool has_lossy2() {
 }
 // A suggested quality/performance progression, not a measured quality score.
 // IDs stay stable; positions may change when optional models are unavailable.
+static bool lossy_grid_enabled();
+
 static int panel_modes(int *modes) {
+    const bool rg = lossy_grid_enabled();
     int count = 0;
     modes[count++] = 2;
     if (g_has402) modes[count++] = 3;
-    if (g_has_lossy2) modes[count++] = 4;
+    if (rg || g_has_lossy2) modes[count++] = 4;
     modes[count++] = 5;
-    if (g_has_lite_lossy) modes[count++] = 7;
+    if (rg || g_has_lite_lossy) modes[count++] = 7;
     return count;
 }
 static int mode_profile(NSInteger stop) {
@@ -204,25 +207,32 @@ static bool read_new_look() {
 }
 
 static void read_lossy_grid_settings(bool &enabled, float &gridDiv, float &filterWidth, int &frameSkip) {
-    bool opened;
-    const auto kv = read_kv(dist_path("panel.conf"), &opened);
-    fsr4_settings::LossyGrid grid;
-    if (opened) {
-        for (const auto &entry : kv) grid.read(entry.first.c_str(), entry.second.c_str());
-    } else {
-        grid = fsr4_settings::LossyGrid::from_environment();
-    }
+    const auto kv = read_kv(dist_path("panel.conf"));
+    fsr4_settings::LossyGrid grid = fsr4_settings::LossyGrid::from_environment();
+    for (const auto &entry : kv) grid.read(entry.first.c_str(), entry.second.c_str());
     enabled = grid.enabled;
     gridDiv = grid.gridDiv;
     filterWidth = grid.filterWidth;
     frameSkip = grid.frameSkip;
 }
 
-// Omitted fields keep their saved values, including custom grid divisors and
-// filter widths which the panel does not offer as presets.
+static bool lossy_grid_enabled() {
+    bool enabled = true;
+    float div = 0.f, width = 0.f;
+    int skip = 0;
+    read_lossy_grid_settings(enabled, div, width, skip);
+    return enabled;
+}
+
+// Keep manual lossy_grid* overrides when already present in panel.conf,
+// without writing implicit keys that would shadow bottle environment flags.
 static bool write_settings(float sharp, bool rcas, int profile, bool pixelFix, float strength, int newLook = -1,
                            int lossyGrid = -1, float gridDiv = -1.f, float filterWidth = -1.f, int frameSkip = -1) {
     if (newLook < 0) newLook = read_new_look() ? 1 : 0;
+    const auto existing = read_kv(dist_path("panel.conf"));
+    const bool hasGridKeys = existing.count("lossy_grid") || existing.count("lossy_grid_div")
+        || existing.count("lossy_filter_width") || existing.count("lossy_frame_skip");
+    const bool explicitGrid = lossyGrid != -1 || gridDiv != -1.f || filterWidth != -1.f || frameSkip != -1;
     fsr4_settings::LossyGrid grid;
     read_lossy_grid_settings(grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip);
     if (lossyGrid != -1) grid.enabled = lossyGrid == 1;
@@ -232,10 +242,12 @@ static bool write_settings(float sharp, bool rcas, int profile, bool pixelFix, f
     const std::string p = dist_path("panel.conf"), tmp = p + ".tmp." + std::to_string(getpid());
     FILE *f = fopen(tmp.c_str(), "w");
     if (!f) return false;
-    bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n"
-                      "lossy_grid=%d\nlossy_grid_div=%.3f\nlossy_filter_width=%.3f\nlossy_frame_skip=%d\n",
-                      sharp, rcas ? 1 : 0, profile_label(profile), pixelFix ? 1 : 0, strength, newLook == 1 ? 1 : 0,
-                      grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip) > 0;
+    bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n",
+                      sharp, rcas ? 1 : 0, profile_label(profile), pixelFix ? 1 : 0, strength, newLook == 1 ? 1 : 0) > 0;
+    if (ok && (hasGridKeys || explicitGrid)) {
+        ok = fprintf(f, "lossy_grid=%d\nlossy_grid_div=%.3f\nlossy_filter_width=%.3f\nlossy_frame_skip=%d\n",
+                     grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip) > 0;
+    }
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), p.c_str()) != 0) { unlink(tmp.c_str()); return false; }
     return true;
@@ -287,8 +299,6 @@ static bool write_capture_request(NSString **reason) {
 @property(nonatomic, strong) NSSlider *slider, *fixStrength;
 @property(nonatomic, strong) NSButton *rcas, *pixelFix;
 @property(nonatomic, strong, getter=experimentalLook) NSButton *newLook;
-@property(nonatomic, strong) NSButton *lossyGrid;
-@property(nonatomic, strong) NSPopUpButton *lossyGridDiv, *lossyFrameSkip;
 @property(nonatomic, strong) NSSlider *modeSlider;
 @property(nonatomic, strong) NSTextField *modeValue, *modeExplanation, *profileHint;
 @property(nonatomic) int savedProfile;
@@ -318,21 +328,8 @@ static void title_color(NSButton *button, NSColor *color) {
                      NSFontAttributeName: [NSFont systemFontOfSize:12]}];
 }
 
-static NSPopUpButton *lossy_popup(NSRect frame, NSString *name, NSArray<NSString *> *titles,
-                                  NSArray<NSNumber *> *values, PanelApp *target) {
-    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO];
-    popup.controlSize = NSControlSizeSmall;
-    popup.accessibilityLabel = name;
-    popup.target = target;
-    popup.action = @selector(changed:);
-    [popup addItemsWithTitles:titles];
-    for (NSUInteger i = 0; i < values.count; ++i)
-        [popup itemAtIndex:i].representedObject = values[i];
-    return popup;
-}
-
 - (void)build {
-    const CGFloat W = 660, H = 634;
+    const CGFloat W = 660, H = 578;
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
                      | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskHUDWindow;
     NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(40, 80, W, H)
@@ -458,19 +455,6 @@ static NSPopUpButton *lossy_popup(NSRect frame, NSString *name, NSArray<NSString
                            @"May change softness, flicker and GPU cost. Switching resets history and may compile shaders. "
                            @"Other FSR modes and ANR are unchanged.";
     [v addSubview:self.newLook]; y -= 26;
-    self.lossyGrid = [NSButton checkboxWithTitle:@"Reduced-grid lossy" target:self action:@selector(changed:)];
-    self.lossyGrid.frame = NSMakeRect(12, y, W - 24, 20);
-    title_color(self.lossyGrid, NSColor.systemOrangeColor);
-    self.lossyGrid.accessibilityLabel = @"Reduced-grid lossy";
-    self.lossyGrid.toolTip = @"FSR 4.1.2 Lossy and Lite Lossy: with Skip off, AMD's base network runs on a smaller grid "
-                             @"every frame. A full-size Metal final pass aims for smoother frame pacing and fewer specks.";
-    [v addSubview:self.lossyGrid]; y -= 28;
-    self.lossyGridDiv = lossy_popup(NSMakeRect(28, y, 148, 24), @"Reduced-grid divisor",
-        @[@"Grid: Auto", @"Quality (/2.5)", @"Balanced (/3.0)", @"Speed (/3.25)"], @[@0, @2.5, @3, @3.25], self);
-    self.lossyFrameSkip = lossy_popup(NSMakeRect(182, y, 128, 24), @"Reduced-grid frame skip",
-        @[@"Skip: Off", @"Skip: 1 in 4", @"Skip: 1 in 3", @"Skip: 1 in 2"], @[@0, @4, @3, @2], self);
-    [v addSubview:self.lossyGridDiv];
-    [v addSubview:self.lossyFrameSkip]; y -= 28;
     self.profileHint = label(@"", 12, y, W - 24, NO);
     self.profileHint.font = [NSFont systemFontOfSize:11];
     self.profileHint.textColor = NSColor.lightGrayColor;
@@ -502,12 +486,8 @@ static NSPopUpButton *lossy_popup(NSRect frame, NSString *name, NSArray<NSString
     const int profile = profile_after_change(self.savedProfile, (NSInteger)llround(self.modeSlider.doubleValue),
                                               sender == self.modeSlider, fix);
     const int newLook = sender == self.newLook ? (self.newLook.state == NSControlStateValueOn) : -1;
-    const int lossyGrid = sender == self.lossyGrid ? (self.lossyGrid.state == NSControlStateValueOn) : -1;
-    const float gridDiv = sender == self.lossyGridDiv ? [self.lossyGridDiv.selectedItem.representedObject floatValue] : -1.f;
-    const int frameSkip = sender == self.lossyFrameSkip ? [self.lossyFrameSkip.selectedItem.representedObject intValue] : -1;
     const bool saved = write_settings((float)self.slider.doubleValue, self.rcas.state == NSControlStateValueOn,
-                                     profile, fix, (float)self.fixStrength.doubleValue,
-                                     newLook, lossyGrid, gridDiv, -1.f, frameSkip);
+                                     profile, fix, (float)self.fixStrength.doubleValue, newLook);
     self.settingsError = saved ? nil : @"Could not save panel settings.";
     [self refresh];
 }
@@ -634,9 +614,9 @@ static NSPopUpButton *lossy_popup(NSRect frame, NSString *name, NSArray<NSString
     read_lossy_grid_settings(grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip);
     const bool lossyProfile = profile == 4 || profile == 7;
     const bool reducedGrid = lossyProfile && grid.enabled;
-    NSString *suffix = profile == 7 && newLook ? @" + new-look" : @"";
-    if (reducedGrid) suffix = grid.frameSkip
-        ? [NSString stringWithFormat:@" (reduced-grid, skip 1/%d)", grid.frameSkip] : @" (reduced-grid)";
+    NSString *suffix = profile == 7 && !reducedGrid && newLook ? @" + new-look" : @"";
+    if (reducedGrid && grid.frameSkip)
+        suffix = [NSString stringWithFormat:@" (skip 1/%d)", grid.frameSkip];
     self.modeValue.stringValue = [NSString stringWithFormat:@"%s%@%@", mode_title(profile),
                                   suffix,
                                   stop < 0 ? @" - not selectable" : @""];
@@ -647,18 +627,6 @@ static NSPopUpButton *lossy_popup(NSRect frame, NSString *name, NSArray<NSString
     self.modeSlider.enabled = !pinned;
     self.newLook.state = newLook ? NSControlStateValueOn : NSControlStateValueOff;
     self.newLook.enabled = profile == 7 && g_has_lite_lossy && !pinned && !reducedGrid;
-    self.lossyGrid.state = grid.enabled ? NSControlStateValueOn : NSControlStateValueOff;
-    self.lossyGrid.enabled = lossyProfile && stop >= 0 && !pinned;
-    self.lossyGridDiv.enabled = self.lossyFrameSkip.enabled = self.lossyGrid.enabled && grid.enabled;
-    // Show a hand-edited divisor truthfully, without adding a permanent preset.
-    if (self.lossyGridDiv.numberOfItems > 4 && ![self.lossyGridDiv.lastItem.representedObject isEqual:@(grid.gridDiv)])
-        [self.lossyGridDiv removeItemAtIndex:4];
-    if ([self.lossyGridDiv indexOfItemWithRepresentedObject:@(grid.gridDiv)] < 0) {
-        [self.lossyGridDiv addItemWithTitle:[NSString stringWithFormat:@"Custom (/%.3f)", grid.gridDiv]];
-        self.lossyGridDiv.lastItem.representedObject = @(grid.gridDiv);
-    }
-    [self.lossyGridDiv selectItemAtIndex:[self.lossyGridDiv indexOfItemWithRepresentedObject:@(grid.gridDiv)]];
-    [self.lossyFrameSkip selectItemAtIndex:[self.lossyFrameSkip indexOfItemWithRepresentedObject:@(grid.frameSkip)]];
     const bool lite = profile == 5 || profile == 6;
     self.pixelFix.hidden = !lite || pinned;
     NSControlStateValue wantFix = profile == 6 || (!lite && fix) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -671,9 +639,9 @@ static NSPopUpButton *lossy_popup(NSRect frame, NSString *name, NSArray<NSString
         self.fixStrength.doubleValue = strength;
     self.profileHint.stringValue = self.settingsError ?: (pinned
         ? @"The bottle pins FSR 4.0.2 (FSR4_VERSION)."
+        : reducedGrid ? @"Reduced-grid lossy: smaller network grid, full-size Metal final pass."
         : (profile == 7 || profile == 8) && !g_has_lite_lossy
             ? @"Lite Lossy weights/import.json missing or invalid. Run make lite-lossy-weights; saved mode is unchanged."
-        : reducedGrid ? @"Reduced-grid lossy: smaller network grid, full-size Metal final pass."
         : profile == 7 && newLook ? @"new-look: experimental visual rules; linear input up to 4K. Turn off to restore the previous look."
         : profile == 7 ? @"FSR 4.1.2 Lite Lossy: trained INT8 weights, no fallback to ordinary Lite."
         : profile == 8 ? @"Tiled is no longer offered in the panel. Choose another mode; your saved setting is kept until then."

@@ -54,7 +54,7 @@ int main(int argc,char **argv) {try {
     if(!std::strcmp(argv[1],"default")) {
         check(profile()==5,"FSR 4.1.2 default is not INT8 Lite");
         check(new_look()==0,"new-look became a default");
-        check_grid(0, 0, 0, 0);
+        check_grid(1, 0, 0, 0);
         fsr4_live_get_lossy_grid(nullptr);
         fsr4_live_get_lossy_grid_params(nullptr, nullptr, nullptr);
         fsr4_live_set_profile(0);check(profile()==0,"in-memory Exact switch failed");
@@ -65,7 +65,7 @@ int main(int argc,char **argv) {try {
         clear_grid_env();
         check_grid(1, 3.25f, 1.35f, 4);
     } else if(!std::strcmp(argv[1],"environment-fast")) {
-        setenv("FSR4_LOSSY_GRID", "1junk", 1);
+        setenv("FSR4_LOSSY_GRID", "0", 1);
         setenv("FSR4_LOSSY_GRID_DIV", "3.25!", 1);
         setenv("FSR4_LOSSY_FILTER_WIDTH", "inf", 1);
         setenv("FSR4_LOSSY_FRAME_SKIP", "1", 1);
@@ -129,7 +129,8 @@ int main(int argc,char **argv) {try {
         set_grid_env();
         setenv("FSR4_SETTINGS",path.c_str(),1);setenv("FSR4_PROFILE","lossy",1);
         check(profile()==0,"saved profile did not override environment default");sharpness(.2f,1);
-        check_grid(0, 0, 0, 0);
+        check_grid(1, 3.25f, 1.35f, 4);
+        clear_grid_env();
         fsr4_live_set_profile(1);check(profile()==1,"Lossy switch failed");sharpness(.2f,1);
         fsr4_live_set_sharpness(.6f,0);check(profile()==1,"sharpness setter discarded Lossy preference");sharpness(.6f,0);
         fsr4_live_set_profile(77);check(profile()==1,"invalid profile was accepted");
@@ -203,9 +204,9 @@ int main(int argc,char **argv) {try {
             "lossy_grid_div=nan\nlossy_filter_width=inf\n", "profile=exact-fast\n"}) {
             write(path, fixture);
             poll();
-            check_grid(0, 0, 0, 0);
+            check_grid(1, 0, 0, 0);
         }
-        write(path, "lossy_grid_div=3.5\nlossy_filter_width=1.0\nlossy_frame_skip=2\n");
+        write(path, "lossy_grid=0\nlossy_grid_div=3.5\nlossy_filter_width=1.0\nlossy_frame_skip=2\n");
         poll();
         check_grid(0, 3.5f, 1.f, 2);
         unlink(path.c_str());rmdir(temporary);

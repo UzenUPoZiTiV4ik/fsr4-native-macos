@@ -149,8 +149,9 @@ void fsr4_live_get_pixelization_strength(float *strength);
 // Experimental new-look preference; only the whole-frame Lite Lossy bridge uses it.
 // Saved as new_look=0|1 in panel.conf; default off. Other engines ignore it.
 void fsr4_live_get_new_look(int *enabled);
-// Reduced-grid preference for profiles 4 and 7. Zero means Auto for the
-// divisor/filter and Off for frame skipping. Other profiles ignore it.
+// Reduced-grid settings for profiles 4 and 7 (enabled by default; set
+// FSR4_LOSSY_GRID=0 or lossy_grid=0 in panel.conf to restore legacy lossy).
+// Zero means Auto for divisor/filter and Off for frame skipping.
 void fsr4_live_get_lossy_grid(int *enabled);
 void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_width, int *frame_skip);
 void fsr4_live_set_profile(int profile);
@@ -171,10 +172,11 @@ void fsr4_panel_publish(void);
 #include <cstdlib>
 
 // Shared by the live reader and the standalone panel (which does not link
-// the encoder). A legacy panel.conf without these keys is always opt-out.
+// the encoder). Reduced-grid lossy is enabled by default unless opted out
+// with FSR4_LOSSY_GRID=0 or lossy_grid=0.
 namespace fsr4_settings {
 struct LossyGrid {
-    bool enabled = false;
+    bool enabled = true;
     float gridDiv = 0;
     float filterWidth = 0;
     int frameSkip = 0;
@@ -190,19 +192,19 @@ struct LossyGrid {
         return in_range_or_auto(value, minimum, maximum);
     }
 
-    static int read_digit(const char *text, const char *allowed) {
+    static int read_digit(const char *text, const char *allowed, int fallback = 0) {
         char digit, trailing;
         if (std::sscanf(text, " %c %c", &digit, &trailing) == 1 && strchr(allowed, digit))
             return digit - '0';
-        return 0;
+        return fallback;
     }
 
     void read(const char *key, const char *value) {
         if (!value) return;
-        if (!strcmp(key, "lossy_grid")) enabled = read_digit(value, "01") == 1;
+        if (!strcmp(key, "lossy_grid")) enabled = read_digit(value, "01", 1) == 1;
         else if (!strcmp(key, "lossy_grid_div")) gridDiv = read_float(value, 2.25f, 3.5f);
         else if (!strcmp(key, "lossy_filter_width")) filterWidth = read_float(value, 1.f, 1.6f);
-        else if (!strcmp(key, "lossy_frame_skip")) frameSkip = read_digit(value, "0234");
+        else if (!strcmp(key, "lossy_frame_skip")) frameSkip = read_digit(value, "0234", 0);
     }
 
     static LossyGrid from_environment() {
