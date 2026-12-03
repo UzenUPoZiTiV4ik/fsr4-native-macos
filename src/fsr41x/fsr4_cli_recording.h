@@ -354,9 +354,12 @@ inline void write_frame_outputs(id<MTLDevice> device, id<MTLCommandQueue> queue,
     }
     if(dumpState) {
         dump_buffer(dst+"scratch.bin",device,queue,view.scratch);
+        // encode() has already flipped parity to the just-written RG history and features.
         const struct {const char *name; id<MTLTexture> texture; size_t bytes;} states[]={
-            {"history",view.history,8},{"reprojected",view.reprojected,8},
-            {"recurrent",view.recurrent,4},{"auto_exposure",view.autoExposure,4}};
+            {"history", view.rgActive && view.rgParity ? view.reprojected : view.history, 8},
+            {"reprojected", view.rgActive ? view.rgPreReproj : view.reprojected, 8},
+            {"recurrent", view.rgActive ? view.rgRecurrent[view.rgParity] : view.recurrent, 4},
+            {"auto_exposure", view.autoExposure, 4}};
         NSMutableDictionary *layout=[NSMutableDictionary dictionary];
         for(const auto &state:states) {
             auto data=read_texture(device,queue,state.texture,state.bytes);
@@ -390,6 +393,39 @@ inline bool capture_stage(const std::string &name, int passes, bool pad1b) {
         if (name == "pad"+std::to_string(pass)
             || (pass && name == "pass"+std::to_string(pass))) return true;
     return false;
+}
+
+inline void set_grid_div(const char *value, fsr41x_rg::Config &grid) {
+    if (!fsr41x_rg::parse_grid_div(value, grid.gridDiv))
+        fail("--grid-div / FSR4_LOSSY_GRID_DIV must be 0 (auto) or 2.25..3.5");
+}
+
+inline void set_filter_width(const char *value, fsr41x_rg::Config &grid) {
+    if (!fsr41x_rg::parse_filter_width(value, grid.filterWidth))
+        fail("--filter-width / FSR4_LOSSY_FILTER_WIDTH must be 0 (auto) or 1.0..1.6");
+}
+
+inline void set_frame_skip(const char *value, fsr41x_rg::Config &grid) {
+    if (!fsr41x_rg::parse_frame_skip(value, grid.frameSkip))
+        fail("--frame-skip / FSR4_LOSSY_FRAME_SKIP must be 0, 2, 3, or 4");
+}
+
+inline void read_grid_env(fsr41x_rg::Config &grid) {
+    auto flag = [](const char *key, bool &out) {
+        const char *value = std::getenv(key);
+        if (!value || !*value) return;
+        if (std::strcmp(value, "0") && std::strcmp(value, "1"))
+            fail(std::string(key) + " must be 0 or 1");
+        out = value[0] == '1';
+    };
+    flag("FSR4_LOSSY_GRID", grid.enabled);
+    flag("FSR4_RG_H5", grid.history5Tap);
+    flag("FSR4_RG_D5", grid.depth5Tap);
+    flag("FSR4_RG_COLOR_TILE", grid.useColorTile);
+
+    if (const char *div = std::getenv("FSR4_LOSSY_GRID_DIV"); div && *div) set_grid_div(div, grid);
+    if (const char *width = std::getenv("FSR4_LOSSY_FILTER_WIDTH"); width && *width) set_filter_width(width, grid);
+    if (const char *skip = std::getenv("FSR4_LOSSY_FRAME_SKIP"); skip && *skip) set_frame_skip(skip, grid);
 }
 
 inline void print_backend_info(id<MTLDevice> device, fsr411::Backend requested,
@@ -450,6 +486,7 @@ int run(int argc, char **argv) {
             if(std::strcmp(opt,"0") && std::strcmp(opt,"1")) fail("FSR4_OPTIMIZE must be 0 or 1");
             options.optimize=opt[0]=='1';
         }
+        read_grid_env(options.reducedGrid);
         cli.env(options);
         std::string root = default_root(), buildDir = "build";
         std::vector<std::string> positional;
@@ -470,6 +507,14 @@ int run(int argc, char **argv) {
             else if(arg=="--builddir") buildDir=value();
             else if(arg=="--root") root=value();
             else if(arg=="--profile") profile=value();
+            else if (arg == "--reduced-grid" || arg == "--lossy-grid") options.reducedGrid.enabled = true;
+            else if (arg == "--no-reduced-grid") options.reducedGrid.enabled = false;
+            else if (arg == "--grid-div") set_grid_div(value(), options.reducedGrid);
+            else if (arg == "--filter-width") set_filter_width(value(), options.reducedGrid);
+            else if (arg == "--frame-skip") set_frame_skip(value(), options.reducedGrid);
+            else if (arg == "--rg-h5" || arg == "--rg-h9") options.reducedGrid.history5Tap = arg == "--rg-h5";
+            else if (arg == "--rg-d5" || arg == "--rg-d9") options.reducedGrid.depth5Tap = arg == "--rg-d5";
+            else if (arg == "--rg-tile" || arg == "--rg-no-tile") options.reducedGrid.useColorTile = arg == "--rg-tile";
             else if(arg=="--no-compile") options.allowCompile=false;
             else if(arg=="--profile-stages") profileStages=true;
             else if(arg=="--optimize") {
@@ -551,6 +596,9 @@ int run(int argc, char **argv) {
         std::map<std::string,std::pair<double,size_t>> stageTotals;
         std::string stageMethod;
         uint64_t neuralRuns=0,reusedFrames=0;
+        uint64_t rgFullFrames = 0;
+        uint64_t rgSkippedFrames = 0;
+        uint64_t rgFallbackFrames = 0;
         std::string actualBackend, variant;
         const int runs=bench?bench+1:1;
         for(int run=0;run<runs;++run) {
@@ -584,6 +632,8 @@ int run(int argc, char **argv) {
                         @"gpu_ms":@(milliseconds),@"backend":ns(actualBackend),@"variant":ns(variant),
                         @"scratch_layout":scratchMetadata,
                         @"skipped_inference":@(view.skippedInference),
+                        @"rg_active": @(view.rgActive),
+                        @"rg_grid": @[@(view.rgIW), @(view.rgIH)],
                         @"sequence_neural_runs":@(view.neuralRuns),@"sequence_reused_frames":@(view.reusedFrames),
                         @"captured_stages":scratchMetadata[@"captured_stages"],
                         @"render_width":@(in.rw),@"render_height":@(in.rh),
@@ -606,12 +656,26 @@ int run(int argc, char **argv) {
                     bench && run==0?"warmup ":"",index,view.skippedInference?"reuse":"neural",milliseconds,
                     view.captures.empty()?"":" (with snapshots)",profileStages?" (with stage counters)":"");
             }}
+            if (!bench || run > 0) {
+                rgFullFrames += view.rgFullFrames;
+                rgSkippedFrames += view.rgSkippedFrames;
+                rgFallbackFrames += view.rgFallbackFrames;
+            }
         }
         const double mean=std::accumulate(times.begin(),times.end(),0.)/times.size();
         const double minimum=*std::min_element(times.begin(),times.end());
         NSMutableArray *stages=[NSMutableArray array]; for(const auto &s:options.captureStages) [stages addObject:ns(s)];
         NSMutableDictionary *report=[@{@"schema_version":@1,@"fsr_version":ns(Cli::version),@"device":device.name,
             @"profile":ns(profile),
+            @"reduced_grid": @(options.reducedGrid.enabled),
+            @"rg_active": measurements.lastObject[@"rg_active"],
+            @"rg_grid": measurements.lastObject[@"rg_grid"],
+            @"rg_full_frames": @(rgFullFrames),
+            @"rg_skipped_frames": @(rgSkippedFrames),
+            @"rg_fallback_frames": @(rgFallbackFrames),
+            @"rg_h5": @(options.reducedGrid.history5Tap),
+            @"rg_d5": @(options.reducedGrid.depth5Tap),
+            @"rg_color_tile": @(options.reducedGrid.useColorTile),
             @"backend":ns(actualBackend),@"variant":ns(variant),@"testcase":ns(inputDir),
             @"preset":ns(preset),@"colorspace":ns(colorspace),@"benchmark_iterations":@(bench),
             @"optimize":@(options.optimize),@"requested_tier":@(options.tier),

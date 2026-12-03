@@ -15,6 +15,15 @@ static void fixture(const std::string &path, const char *text) {
     require(ok, "cannot save fixture");
 }
 
+static void check_grid(bool enabled, float div, float width, int skip) {
+    bool actualEnabled;
+    float actualDiv, actualWidth;
+    int actualSkip;
+    read_lossy_grid_settings(actualEnabled, actualDiv, actualWidth, actualSkip);
+    require(actualEnabled == enabled && actualDiv == div && actualWidth == width && actualSkip == skip,
+            "panel read the wrong reduced-grid settings");
+}
+
 static std::string receipt_fixture(const std::string &base, const char *schema = "fsr412_lite_lossy_import_v1",
                             const char *source = "5f17b595b5abd9fbe19178f21912a4046bbe560929383ef889a43f7109110a43") {
     const char *weights = "weights";
@@ -97,8 +106,26 @@ int main() { @autoreleasepool { try {
     require(mkdir((g_root + "/dist").c_str(), 0700) == 0, "cannot create dist fixture");
     require(mkdir((g_root + "/dist/crossover").c_str(), 0700) == 0, "cannot create panel fixture");
     unsetenv("FSR4_PROFILE");
+    for (const char *key : {"FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"})
+        unsetenv(key);
+    check_grid(false, 0, 0, 0);
+    setenv("FSR4_LOSSY_GRID", "1", 1);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.25", 1);
+    setenv("FSR4_LOSSY_FILTER_WIDTH", "1.35", 1);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "4", 1);
+    check_grid(true, 3.25f, 1.35f, 4);
+    require(write_settings(.5f, true, 7, false, .5f), "first panel save failed");
+    auto keys = read_kv(dist_path("panel.conf"));
+    require(keys["lossy_grid"] == "1" && keys["lossy_grid_div"] == "3.250"
+            && keys["lossy_filter_width"] == "1.350" && keys["lossy_frame_skip"] == "4", "bad saved grid keys/format");
+    fixture(dist_path("panel.conf"), "profile=lossy2\n");
+    check_grid(false, 0, 0, 0);
+    fixture(dist_path("panel.conf"), "lossy_grid=1oops\nlossy_grid_div=3.0junk\nlossy_filter_width=1.2x\nlossy_frame_skip=4!\n");
+    check_grid(false, 0, 0, 0);
+    fixture(dist_path("panel.conf"), "lossy_grid=1\nlossy_grid_div=2.875\nlossy_filter_width=1.138\nlossy_frame_skip=3\n");
     for (int id : {7, 8}) {
         require(write_settings(.6f, false, id, false, .5f), "cannot save Lossy settings");
+        check_grid(true, 2.875f, 1.138f, 3);
         unlink((base + "/initializers-lite-lossy.bin").c_str());
         g_has_lite_lossy = has_lite_lossy();
         float sharp, strength; bool rcas, fix; int profile;
@@ -128,6 +155,14 @@ int main() { @autoreleasepool { try {
     require(write_settings(.4f,false,5,true,.7f) && read_new_look(),"SR settings discarded new-look preference");
     require(write_frame_generation(fsr4_fg::Mode::MetalFX) && read_new_look(),"FG switch discarded new-look preference");
     require(write_settings(.4f,false,7,true,.7f,0) && !read_new_look(),"new-look opt-out not saved");
+    check_grid(true, 2.875f, 1.138f, 3);
+    require(write_settings(.4f, false, 5, true, .7f, 1, 0), "cannot disable reduced-grid");
+    check_grid(false, 2.875f, 1.138f, 3);
+    require(write_settings(.4f, false, 7, true, .7f, -1, 1, 3.f, 1.6f, 2), "cannot save grid overrides");
+    check_grid(true, 3.f, 1.6f, 2);
+    require(read_new_look(), "grid edit discarded saved new-look");
+    require(write_settings(.4f, false, 7, true, .7f, -1, 0, 0, 0, 0), "cannot restore Auto/Off");
+    check_grid(false, 0, 0, 0);
     unlink(dist_path("fg-settings.conf").c_str());
     unlink(dist_path("panel.conf").c_str());
     rmdir((g_root + "/dist/crossover").c_str()); rmdir((g_root + "/dist").c_str());

@@ -59,13 +59,43 @@ std::mutex &context_mutex() {
 }
 
 inline const char *env(const char *key) { const char *value=std::getenv(key); return value&&*value?value:nullptr; }
-inline bool parse_flag(const char *key,int &value,std::string &error) {
+template<typename Flag>
+inline bool parse_flag(const char *key,Flag &value,std::string &error) {
     if(const char *v=env(key)) {
         if(std::strcmp(v,"0") && std::strcmp(v,"1")) {error=std::string(key)+" must be 0 or 1";return false;}
         value=v[0]=='1';
     }
     return true;
 }
+
+inline bool apply_live_lossy_grid(fsr411::Options &o, bool eligibleProfile, std::string &error) {
+    auto &grid = o.reducedGrid;
+    grid = {};
+    if (!eligibleProfile) return true;
+
+    int enabled = 0;
+    fsr4_live_get_lossy_grid(&enabled);
+    if (!enabled) return true;
+
+    float div = 0.0f;
+    float width = 0.0f;
+    int skip = 0;
+    fsr4_live_get_lossy_grid_params(&div, &width, &skip);
+    grid.enabled = true;
+    grid.gridDiv = fsr41x_rg::clamp_grid_div(div);
+    grid.filterWidth = fsr41x_rg::clamp_filter_width(width);
+    grid.frameSkip = fsr41x_rg::sanitize_frame_skip(skip);
+
+    // These controls belong to the full-resolution Lossy path.
+    o.newLook = false;
+    o.neuralTileSize = 0;
+    o.temporalQuality = 0;
+    o.pixelFix = false;
+    return parse_flag("FSR4_RG_H5", grid.history5Tap, error)
+        && parse_flag("FSR4_RG_D5", grid.depth5Tap, error)
+        && parse_flag("FSR4_RG_COLOR_TILE", grid.useColorTile, error);
+}
+
 inline double now_ms() {
     using namespace std::chrono;
     return duration<double,std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -135,7 +165,7 @@ void trace_input(const Fsr4LiveFrameV2 &v2, const typename T::Options &options,
               "color=%p:%ux%u+%u,%u depth=%p:%ux%u+%u,%u "
               "motion=%p:%ux%u+%u,%u output=%p:%ux%u+%u,%u "
               "jitter=%.9g,%.9g mvScale=%.9g,%.9g preExposure=%.9g "
-              "reset=%d depthReversed=%d jitteredMV=%d outputResMV=%d autoExposure=%d drs=%d",
+              "reset=%d depthReversed=%d jitteredMV=%d outputResMV=%d autoExposure=%d drs=%d rg=%d",
               T::version,(unsigned long long)call,f.owner,f.commandBuffer,
               T::profile_name(options),stub?" STUB":"",
               f.rw,f.rh,f.uw,f.uh,g.maxInputWidth,g.maxInputHeight,
@@ -144,7 +174,8 @@ void trace_input(const Fsr4LiveFrameV2 &v2, const typename T::Options &options,
               f.motion,g.motion.width,g.motion.height,g.motion.offsetX,g.motion.offsetY,
               f.output,g.output.width,g.output.height,g.output.offsetX,g.output.offsetY,
               f.jitterX,f.jitterY,f.mvScaleX,f.mvScaleY,f.preExposure,
-              f.reset,f.depthReversed,f.jitteredMV,f.outputResMV,f.autoExposure,v2.inputContentProperties);
+              f.reset,f.depthReversed,f.jitteredMV,f.outputResMV,f.autoExposure,v2.inputContentProperties,
+              int(options.reducedGrid.enabled));
 }
 
 template<typename T>

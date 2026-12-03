@@ -193,6 +193,7 @@ struct Settings {
     bool pixelFix = false;
     float pixelStrength = 0.5f;
     bool newLook = false;
+    fsr4_settings::LossyGrid lossyGrid;
     std::string path;
     time_t mtime = 0;
     long mtimeNs = 0;
@@ -234,6 +235,7 @@ static void settings_load_locked() {
         if (profile >= 0) g_set.profile = profile;
         else if (*e) flog("FSR4_PROFILE must be int8-lite, int8-lite-pixfix, int8-lite-lossy, int8-lite-lossy-tiled, netal/dlss, exact, exact-fast, lossy, lossy2 or fsr4; using the version default");
     }
+    g_set.lossyGrid = fsr4_settings::LossyGrid::from_environment();
     const char *sp = getenv("FSR4_SETTINGS");
     if (sp && !strcmp(sp, "none")) return;
     if (sp && sp[0]) g_set.path = sp;
@@ -249,9 +251,11 @@ static void settings_read_file_locked() {
     if (st.st_mtime == g_set.mtime && st.st_mtimespec.tv_nsec == g_set.mtimeNs) return;
     FILE *f = fopen(g_set.path.c_str(), "r");
     if (!f) return;
-    char line[128];
+    char *line = nullptr;
+    size_t capacity = 0;
+    fsr4_settings::LossyGrid lossyGrid;
     bool newLook = false; // Old writers/files without this opt-in key turn it off.
-    while (fgets(line, sizeof line, f)) {
+    while (getline(&line, &capacity, f) >= 0) {
         float v;
         char trailing;
         int iv;
@@ -265,11 +269,20 @@ static void settings_read_file_locked() {
         else if (sscanf(line, "profile=%23s", profile) == 1) {
             const int value = profile_from_name(profile);
             if (value >= 0) g_set.profile = value;
+        } else if (char *equals = strchr(line, '=')) {
+            *equals = '\0';
+            lossyGrid.read(line, equals + 1);
         }
     }
     const bool ok = !ferror(f);
+    free(line);
     fclose(f);
-    if (ok) { g_set.newLook = newLook; g_set.mtime = st.st_mtime; g_set.mtimeNs = st.st_mtimespec.tv_nsec; }
+    if (ok) {
+        g_set.newLook = newLook;
+        g_set.lossyGrid = lossyGrid;
+        g_set.mtime = st.st_mtime;
+        g_set.mtimeNs = st.st_mtimespec.tv_nsec;
+    }
 }
 
 static void settings_refresh_locked() {
@@ -283,9 +296,11 @@ static void settings_write_file_locked() {
     const std::string temporary = g_set.path + ".tmp." + std::to_string(getpid());
     FILE *f = fopen(temporary.c_str(), "w");
     if (!f) { flog("cannot write panel settings"); return; }
-    bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n",
+    bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n"
+                      "lossy_grid=%d\nlossy_grid_div=%.3f\nlossy_filter_width=%.3f\nlossy_frame_skip=%d\n",
                       g_set.sharpness, g_set.rcas ? 1 : 0, fsr4_live_profile_name(g_set.profile),
-                      g_set.pixelFix || g_set.profile == 6 ? 1 : 0, g_set.pixelStrength, g_set.newLook ? 1 : 0) > 0;
+                      g_set.pixelFix || g_set.profile == 6 ? 1 : 0, g_set.pixelStrength, g_set.newLook ? 1 : 0,
+                      g_set.lossyGrid.enabled, g_set.lossyGrid.gridDiv, g_set.lossyGrid.filterWidth, g_set.lossyGrid.frameSkip) > 0;
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(temporary.c_str(), g_set.path.c_str()) != 0) {
         unlink(temporary.c_str()); flog("cannot save panel settings"); return;
@@ -329,6 +344,20 @@ extern "C" void fsr4_live_get_new_look(int *enabled) {
     std::lock_guard<std::mutex> lk(g_set_mu);
     settings_refresh_locked();
     if (enabled) *enabled = g_set.newLook ? 1 : 0;
+}
+
+extern "C" void fsr4_live_get_lossy_grid(int *enabled) {
+    std::lock_guard<std::mutex> lk(g_set_mu);
+    settings_refresh_locked();
+    if (enabled) *enabled = g_set.lossyGrid.enabled ? 1 : 0;
+}
+
+extern "C" void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_width, int *frame_skip) {
+    std::lock_guard<std::mutex> lk(g_set_mu);
+    settings_refresh_locked();
+    if (grid_div) *grid_div = g_set.lossyGrid.gridDiv;
+    if (filter_width) *filter_width = g_set.lossyGrid.filterWidth;
+    if (frame_skip) *frame_skip = g_set.lossyGrid.frameSkip;
 }
 
 extern "C" void fsr4_live_get_profile(int *profile) {

@@ -57,6 +57,36 @@ inline bool parse_neural_tile_size(const std::string &text,unsigned &size) {
     return false;
 }
 inline bool validate_options(const Options &o,std::string &error) {
+    if (o.reducedGrid.enabled) {
+        if (!fsr41x_rg::valid_grid_div(o.reducedGrid.gridDiv)) {
+            error = "reduced-grid divisor must be 0 (auto) or 2.25..3.5";
+            return false;
+        }
+        if (!fsr41x_rg::valid_filter_width(o.reducedGrid.filterWidth)) {
+            error = "reduced-grid filter width must be 0 (auto) or 1.0..1.6";
+            return false;
+        }
+        if (!fsr41x_rg::valid_frame_skip(o.reducedGrid.frameSkip)) {
+            error = "reduced-grid frame skip must be 0, 2, 3, or 4";
+            return false;
+        }
+        if (o.backend == Backend::Reference) {
+            error = "reduced-grid does not support the AMD reference backend; use auto, native/i8mpp, scalar, or simd";
+            return false;
+        }
+        if (o.newLook) {
+            error = "reduced-grid cannot be combined with experimental new-look";
+            return false;
+        }
+        if (o.neuralTileSize != 0) {
+            error = "reduced-grid cannot be combined with neural tiling";
+            return false;
+        }
+        if (o.pixelFix) {
+            error = "reduced-grid uses its own filter width instead of pixelization fix";
+            return false;
+        }
+    }
     if(o.newLook && (o.profile!=Profile::Int8LiteLossy || o.neuralTileSize || o.colorspace!=0 || o.tier==4320)) {
         error="Experimental new-look requires whole-frame Lite Lossy with linear input up to 4K (not tiled)";return false;
     }

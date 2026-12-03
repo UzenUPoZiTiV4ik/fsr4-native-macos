@@ -28,6 +28,7 @@ bool options_for(const Fsr4LiveFrameV2 &f,fsr412::Frame &frame,fsr412::Options &
     if (panelProfile==6) fsr4_live_get_pixelization_strength(&strength);
     fsr412::apply_pixel_fix(o,panelProfile==6,strength);
     if(!env_options(f,frame,o,"FSR 4.1.2",error))return false;
+    if (!apply_live_lossy_grid(o, panelProfile == 7, error)) return false;
     {
         std::string optionError;
         if(!fsr412::validate_options(o,optionError)) {error=optionError;return false;}

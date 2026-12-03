@@ -13,6 +13,7 @@ void usage() {
         "       [--capture-stages pre,pass1,pass2,pass3,post] [--bench N] [--profile-stages]\n"
         "       [--builddir dir] [--root dir] [--tier 1080|2160|4320] [--optimize 0|1] [--no-compile] [--pixelization-fix]\n"
         "       [--pixelization-strength 0..1] [--neural-tile-size 0|128|256|512|1024|2048]\n"
+        "       [--reduced-grid] [--grid-div 0|2.25..3.5] [--filter-width 0|1.0..1.6] [--frame-skip 0|2|3|4]\n"
         "       fsr4mac --fsr-version 4.1.2 --backend-info [auto|reference|scalar|simd|i8mpp]\n"
         "--simd (alias --fp16): M1-M4 simdgroup half matrices with float accumulation for the INT8 model.\n"
         "--bench runs one warmup sequence and N measured sequences; only run.json is written.\n"

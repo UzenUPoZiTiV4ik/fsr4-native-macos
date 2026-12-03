@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-#include "fsr4_input.h"
+#include "../common/fsr4_input.h"
 
 // One FSR frame encoded into the caller's command buffer. The encoder
 // does not commit. Textures are retained by the caller for the life of the
@@ -149,6 +149,10 @@ void fsr4_live_get_pixelization_strength(float *strength);
 // Experimental new-look preference; only the whole-frame Lite Lossy bridge uses it.
 // Saved as new_look=0|1 in panel.conf; default off. Other engines ignore it.
 void fsr4_live_get_new_look(int *enabled);
+// Reduced-grid preference for profiles 4 and 7. Zero means Auto for the
+// divisor/filter and Off for frame skipping. Other profiles ignore it.
+void fsr4_live_get_lossy_grid(int *enabled);
+void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_width, int *frame_skip);
 void fsr4_live_set_profile(int profile);
 // Model the live bridge encodes: "4.0.2" when FSR4_VERSION=4.0.2 or the
 // profile is 3, "netal" for mode 9, "4.1.2" for INT8 Lite modes 5-8,
@@ -161,5 +165,54 @@ void fsr4_panel_request(void);
 void fsr4_panel_publish(void);
 
 #ifdef __cplusplus
+}
+
+#include <cstdio>
+#include <cstdlib>
+
+// Shared by the live reader and the standalone panel (which does not link
+// the encoder). A legacy panel.conf without these keys is always opt-out.
+namespace fsr4_settings {
+struct LossyGrid {
+    bool enabled = false;
+    float gridDiv = 0;
+    float filterWidth = 0;
+    int frameSkip = 0;
+
+    static float in_range_or_auto(float value, float minimum, float maximum) {
+        return value >= minimum && value <= maximum ? value : 0.f;
+    }
+
+    static float read_float(const char *text, float minimum, float maximum) {
+        char *end = nullptr;
+        const float value = std::strtof(text, &end);
+        if (end == text || end[strspn(end, " \t\r\n")] != '\0') return 0.f;
+        return in_range_or_auto(value, minimum, maximum);
+    }
+
+    static int read_digit(const char *text, const char *allowed) {
+        char digit, trailing;
+        if (std::sscanf(text, " %c %c", &digit, &trailing) == 1 && strchr(allowed, digit))
+            return digit - '0';
+        return 0;
+    }
+
+    void read(const char *key, const char *value) {
+        if (!value) return;
+        if (!strcmp(key, "lossy_grid")) enabled = read_digit(value, "01") == 1;
+        else if (!strcmp(key, "lossy_grid_div")) gridDiv = read_float(value, 2.25f, 3.5f);
+        else if (!strcmp(key, "lossy_filter_width")) filterWidth = read_float(value, 1.f, 1.6f);
+        else if (!strcmp(key, "lossy_frame_skip")) frameSkip = read_digit(value, "0234");
+    }
+
+    static LossyGrid from_environment() {
+        LossyGrid settings;
+        settings.read("lossy_grid", std::getenv("FSR4_LOSSY_GRID"));
+        settings.read("lossy_grid_div", std::getenv("FSR4_LOSSY_GRID_DIV"));
+        settings.read("lossy_filter_width", std::getenv("FSR4_LOSSY_FILTER_WIDTH"));
+        settings.read("lossy_frame_skip", std::getenv("FSR4_LOSSY_FRAME_SKIP"));
+        return settings;
+    }
+};
 }
 #endif

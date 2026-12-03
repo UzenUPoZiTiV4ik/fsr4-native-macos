@@ -6,6 +6,26 @@
 #include <stdexcept>
 
 static void require(bool ok, const char *message) { if (!ok) throw std::runtime_error(message); }
+
+static void choose_stop(PanelApp *panel, int profile) {
+    panel.modeSlider.doubleValue = stop_for_profile(profile);
+    [panel changed:panel.modeSlider];
+}
+
+static void choose_item(NSPopUpButton *popup, NSInteger index) {
+    [popup selectItemAtIndex:index];
+    require([popup sendAction:popup.action to:popup.target], "popup action not delivered");
+}
+
+static void check_layout(NSView *content) {
+    NSArray<NSView *> *views = content.subviews;
+    for (NSUInteger i = 0; i < views.count; ++i) {
+        require(NSContainsRect(content.bounds, views[i].frame), "control outside the panel");
+        for (NSUInteger j = 0; j < i; ++j)
+            require(!NSIntersectsRect(views[i].frame, views[j].frame), "panel controls overlap");
+    }
+}
+
 int main() { @autoreleasepool { try {
     char temporary[] = "/tmp/fsr4-panel-ui-XXXXXX";
     require(mkdtemp(temporary), "cannot create temporary root"); g_root=temporary;
@@ -13,6 +33,8 @@ int main() { @autoreleasepool { try {
     require([NSFileManager.defaultManager createDirectoryAtPath:[NSString stringWithUTF8String:dist_path("").c_str()]
         withIntermediateDirectories:YES attributes:nil error:&error], "cannot create fixture directory");
     [NSApplication sharedApplication];
+    for (const char *key : {"FSR4_PROFILE", "FSR4_LOSSY2_WEIGHTS", "FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV",
+                            "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"}) unsetenv(key);
     PanelApp *panel=[PanelApp new]; [panel build]; [panel.timer invalidate]; [panel.panel orderOut:nil];
     require(panel.modeSlider.numberOfTickMarks==2 && panel.modeSlider.allowsTickMarkValuesOnly && !panel.modeSlider.continuous,
             "mode slider is not discrete or applies while dragging");
@@ -21,6 +43,13 @@ int main() { @autoreleasepool { try {
     require(!NSIntersectsRect(panel.modeExplanation.frame,panel.slider.frame), "explanation overlaps sharpness");
     require(!NSIntersectsRect(panel.captureButton.frame,panel.captureMessage.frame), "capture controls overlap");
     require(panel.panel.contentView.bounds.size.height>=578, "new panel content is clipped");
+    check_layout(panel.panel.contentView);
+    require([panel.lossyGrid.title isEqual:@"Reduced-grid lossy"] && panel.lossyGrid.accessibilityLabel.length
+            && panel.lossyGrid.toolTip.length && !panel.lossyGrid.enabled && panel.lossyGrid.state == NSControlStateValueOff,
+            "Lite reduced-grid button/default wrong");
+    require(!panel.lossyGridDiv.enabled && [panel.lossyGridDiv.titleOfSelectedItem isEqual:@"Grid: Auto"]
+            && !panel.lossyFrameSkip.enabled && [panel.lossyFrameSkip.titleOfSelectedItem isEqual:@"Skip: Off"],
+            "grid popups not disabled at defaults");
     require([panel.newLook.title isEqual:@"Experimental new-look"] && !panel.newLook.enabled
             && panel.newLook.state==NSControlStateValueOff, "new-look button/default wrong");
     require(!NSIntersectsRect(panel.newLook.frame,panel.profileHint.frame)
@@ -30,6 +59,7 @@ int main() { @autoreleasepool { try {
     read_settings(sharp,rcas,profile,fix,strength); require(profile==2, "Quality endpoint did not select Exact");
     panel.modeSlider.doubleValue=1; panel.pixelFix.state=NSControlStateValueOn; [panel changed:panel.modeSlider];
     read_settings(sharp,rcas,profile,fix,strength); require(profile==6 && fix, "Lite stop lost the remembered fix");
+    require(!panel.lossyGrid.enabled, "Lite with fix offered reduced-grid");
     panel.modeSlider.doubleValue=0; [panel changed:panel.modeSlider];
     read_settings(sharp,rcas,profile,fix,strength); require(profile==2 && fix && panel.pixelFix.hidden, "Exact switch lost/used Lite fix");
     require(write_settings(.235f,false,8,false,.7f), "cannot save retired fixture"); [panel refresh];
@@ -69,6 +99,55 @@ int main() { @autoreleasepool { try {
     }
     [panel.newLook performClick:nil];
     require(!read_new_look() && ![panel.modeValue.stringValue containsString:@"new-look"], "new-look opt-out did not restore old mode");
+    g_has402 = g_has_lossy2 = g_has_lite_lossy = true;
+    panel.modeSlider.maxValue = 4;
+    panel.modeSlider.numberOfTickMarks = 5;
+    require(write_settings(.4f, false, 7, false, .7f, 1, 0, 0, 1.35f, 0), "cannot create reduced-grid fixture");
+    [panel refresh];
+    require(panel.lossyGrid.enabled && !panel.lossyGridDiv.enabled && !panel.lossyFrameSkip.enabled,
+            "Lite Lossy did not offer the opt-in toggle");
+    [panel.lossyGrid performClick:nil];
+    require(read_kv(dist_path("panel.conf"))["lossy_grid"] == "1" && !panel.newLook.enabled && read_new_look(),
+            "grid click failed to override, but preserve, new-look");
+    require([panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (reduced-grid)"], "wrong grid mode label");
+    require(panel.lossyGridDiv.enabled && panel.lossyFrameSkip.enabled, "active grid popups disabled");
+    require([panel.lossyGridDiv.itemTitles isEqual:@[@"Grid: Auto", @"Quality (/2.5)", @"Balanced (/3.0)", @"Speed (/3.25)"]]
+            && [panel.lossyFrameSkip.itemTitles isEqual:@[@"Skip: Off", @"Skip: 1 in 4", @"Skip: 1 in 3", @"Skip: 1 in 2"]],
+            "wrong grid presets");
+    const char *divisors[] = {"0.000", "2.500", "3.000", "3.250"};
+    const char *skips[] = {"0", "4", "3", "2"};
+    for (NSInteger index : {1, 2, 3, 0, 1}) {
+        choose_item(panel.lossyGridDiv, index);
+        choose_item(panel.lossyFrameSkip, index);
+        auto keys = read_kv(dist_path("panel.conf"));
+        require(keys["lossy_grid_div"] == divisors[index] && keys["lossy_frame_skip"] == skips[index]
+                && keys["lossy_filter_width"] == "1.350" && keys["new_look"] == "1", "popup edit lost settings");
+    }
+    require([panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (reduced-grid, skip 1/4)"], "skip label missing");
+    for (int mode : {2, 3, 5}) {
+        choose_stop(panel, mode);
+        require(!panel.lossyGrid.enabled && panel.lossyGrid.state == NSControlStateValueOn && !panel.lossyGridDiv.enabled
+                && !panel.lossyFrameSkip.enabled && ![panel.modeValue.stringValue containsString:@"reduced-grid"],
+                "non-lossy stop used or discarded grid preference");
+    }
+    choose_stop(panel, 4);
+    require(panel.lossyGrid.enabled && panel.lossyGridDiv.enabled && panel.lossyFrameSkip.enabled && !panel.newLook.enabled
+            && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lossy (reduced-grid, skip 1/4)"], "Lossy stop ignored grid");
+    [panel.lossyGrid performClick:nil];
+    require([panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lossy"] && read_kv(dist_path("panel.conf"))["lossy_grid"] == "0",
+            "Lossy opt-out failed");
+    choose_stop(panel, 7);
+    require(panel.newLook.enabled && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy + new-look"],
+            "grid opt-out did not restore new-look");
+    require(write_settings(.4f, false, 7, false, .7f, -1, 1, 2.875f), "cannot save custom divisor");
+    [panel refresh];
+    require([panel.lossyGridDiv.titleOfSelectedItem containsString:@"2.875"], "manual divisor shown as preset");
+    panel.slider.doubleValue = .8;
+    [panel changed:panel.slider];
+    require(read_kv(dist_path("panel.conf"))["lossy_grid_div"] == "2.875", "sharpness discarded manual divisor");
+    [panel.lossyGrid performClick:nil];
+    require(panel.newLook.enabled && read_new_look(), "Lite Lossy opt-out lost new-look");
+    check_layout(panel.panel.contentView);
     for (NSView *view in panel.panel.contentView.subviews)
         require(NSContainsRect(panel.panel.contentView.bounds,view.frame), "panel control clipped");
     [panel.panel close];

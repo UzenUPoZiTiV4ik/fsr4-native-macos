@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -16,6 +17,26 @@
 static void check(bool condition,const char *message) {if(!condition) throw std::runtime_error(message);}
 static int profile() {int value=-1;fsr4_live_get_profile(&value);return value;}
 static int new_look() {int value=-1;fsr4_live_get_new_look(&value);return value;}
+static void check_grid(int enabled, float div, float width, int skip) {
+    int actualEnabled = -1, actualSkip = -1;
+    float actualDiv = -1, actualWidth = -1;
+    fsr4_live_get_lossy_grid(&actualEnabled);
+    fsr4_live_get_lossy_grid_params(&actualDiv, &actualWidth, &actualSkip);
+    check(actualEnabled == enabled, "wrong reduced-grid preference");
+    check(actualDiv == div, "wrong reduced-grid divisor");
+    check(actualWidth == width, "wrong reduced-grid filter width");
+    check(actualSkip == skip, "wrong reduced-grid frame skip");
+}
+static void set_grid_env() {
+    setenv("FSR4_LOSSY_GRID", "1", 1);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.25", 1);
+    setenv("FSR4_LOSSY_FILTER_WIDTH", "1.35", 1);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "4", 1);
+}
+static void clear_grid_env() {
+    for (const char *key : {"FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"})
+        unsetenv(key);
+}
 static void sharpness(float expected,int enabled) {
     float value=-1;int rcas=-1;fsr4_live_get_sharpness(&value,&rcas);
     check(std::fabs(value-expected)<.0001f && rcas==enabled,"sharpness/RCAS preference changed unexpectedly");
@@ -28,15 +49,28 @@ static void poll() {std::this_thread::sleep_for(std::chrono::milliseconds(550));
 
 int main(int argc,char **argv) {try {
     if(argc!=2) return 2;
+    clear_grid_env();
     setenv("FSR4_SETTINGS","none",1);unsetenv("FSR4_PROFILE");unsetenv("FSR4_VERSION");
     if(!std::strcmp(argv[1],"default")) {
         check(profile()==5,"FSR 4.1.2 default is not INT8 Lite");
         check(new_look()==0,"new-look became a default");
+        check_grid(0, 0, 0, 0);
+        fsr4_live_get_lossy_grid(nullptr);
+        fsr4_live_get_lossy_grid_params(nullptr, nullptr, nullptr);
         fsr4_live_set_profile(0);check(profile()==0,"in-memory Exact switch failed");
     } else if(!std::strcmp(argv[1],"environment")) {
+        set_grid_env();
         setenv("FSR4_PROFILE","exact",1);check(profile()==0,"environment Exact preference was ignored");
+        check_grid(1, 3.25f, 1.35f, 4);
+        clear_grid_env();
+        check_grid(1, 3.25f, 1.35f, 4);
     } else if(!std::strcmp(argv[1],"environment-fast")) {
+        setenv("FSR4_LOSSY_GRID", "1junk", 1);
+        setenv("FSR4_LOSSY_GRID_DIV", "3.25!", 1);
+        setenv("FSR4_LOSSY_FILTER_WIDTH", "inf", 1);
+        setenv("FSR4_LOSSY_FRAME_SKIP", "1", 1);
         setenv("FSR4_PROFILE","exact-fast",1);check(profile()==2,"environment Exact Fast preference was ignored");
+        check_grid(0, 0, 0, 0);
     } else if(!std::strcmp(argv[1],"model")) {
         // The FSR 4.0 mode routes to the old model unless the bottle pins a version.
         check(!std::strcmp(fsr4_live_model_version(),"4.1.2"),"default model is not 4.1.2");
@@ -92,8 +126,10 @@ int main(int argc,char **argv) {try {
         check(mkdtemp(temporary),"cannot create fixture directory");
         const std::string path=std::string(temporary)+"/panel.conf";
         write(path,"sharpness=0.200\nrcas=1\nprofile=exact\n");
+        set_grid_env();
         setenv("FSR4_SETTINGS",path.c_str(),1);setenv("FSR4_PROFILE","lossy",1);
         check(profile()==0,"saved profile did not override environment default");sharpness(.2f,1);
+        check_grid(0, 0, 0, 0);
         fsr4_live_set_profile(1);check(profile()==1,"Lossy switch failed");sharpness(.2f,1);
         fsr4_live_set_sharpness(.6f,0);check(profile()==1,"sharpness setter discarded Lossy preference");sharpness(.6f,0);
         fsr4_live_set_profile(77);check(profile()==1,"invalid profile was accepted");
@@ -149,6 +185,29 @@ int main(int argc,char **argv) {try {
         for(const char *bad:{"new_look=2\n","new_look=1junk\n","new_look=-1\n"}) {
             write(path,bad);poll();check(new_look()==0,"malformed new-look preference accepted");
         }
+        const char *gridKeys = "lossy_grid=1\nlossy_grid_div=2.250\nlossy_filter_width=1.600\nlossy_frame_skip=3\n";
+        write(path, (std::string("profile=lossy2\nnew_look=1\n") + gridKeys).c_str());
+        poll();
+        check_grid(1, 2.25f, 1.6f, 3);
+        fsr4_live_set_sharpness(.8f, 0);
+        fsr4_live_set_profile(5);
+        std::ifstream savedGrid(path);
+        const std::string contents(std::istreambuf_iterator<char>(savedGrid), {});
+        check(contents.find(gridKeys) != std::string::npos, "live setters dropped reduced-grid fields on disk");
+        check(contents.find("new_look=1\n") != std::string::npos, "live setters dropped saved new-look");
+        check_grid(1, 2.25f, 1.6f, 3);
+        for (const char *fixture : {
+            "lossy_grid=1junk\nlossy_grid_div=3.0junk\nlossy_filter_width=1.25junk\nlossy_frame_skip=4.0\n",
+            "lossy_grid=2\nlossy_grid_div=3.51\nlossy_filter_width=.99\nlossy_frame_skip=-1\n",
+            "lossy_grid=-1\nlossy_grid_div=2.24\nlossy_filter_width=1.61\nlossy_frame_skip=5\n",
+            "lossy_grid_div=nan\nlossy_filter_width=inf\n", "profile=exact-fast\n"}) {
+            write(path, fixture);
+            poll();
+            check_grid(0, 0, 0, 0);
+        }
+        write(path, "lossy_grid_div=3.5\nlossy_filter_width=1.0\nlossy_frame_skip=2\n");
+        poll();
+        check_grid(0, 3.5f, 1.f, 2);
         unlink(path.c_str());rmdir(temporary);
     } else return 2;
     std::printf("settings %s passed\n",argv[1]);return 0;

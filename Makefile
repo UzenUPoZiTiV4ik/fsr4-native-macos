@@ -11,7 +11,7 @@ BINDIR   := tools/bin
 # fsr411_runtime.h hosts both 4.1.x sessions and includes their layout policies.
 FSR41_RUNTIME_HEADERS := src/fsr41x/fsr411_runtime.h src/fsr41x/fsr411_model.h src/fsr41x/fsr411_scratch_layout.h \
     src/common/fsr4_input.h src/common/fsr4_log.h src/fsr41x/fsr411_simd_weights.h src/fsr41x/fsr411_mpp_policy.h \
-    src/fsr41x/fsr412_neural_tile.h src/fsr41x/fsr412_session.inc
+    src/fsr41x/fsr412_neural_tile.h src/fsr41x/fsr41x_reduced_grid.h src/fsr41x/fsr412_session.inc
 
 # Single-source test binary: $(1)=output, $(2)=source, $(3)=extra prerequisites,
 # $(4)=extra compile flags, $(5)=extra link inputs after $(FRAMEWORKS).
@@ -29,7 +29,7 @@ endef
 
 all: $(BINDIR)/fsr4mac $(BINDIR)/gen_testcase $(BINDIR)/compare $(BINDIR)/bilin $(BINDIR)/bin2png
 
-test: test-input test-settings test-fsr411-math test-installer test-fsr411-layout test-fsr411-cache test-fsr411-mpp-policy test-fsr412-options test-fsr412-neural-tiles test-fsr4-panel-settings test-netal-input test-anr-input build/tests/backend_policy_test
+test: test-input test-settings test-fsr411-math test-installer test-fsr411-layout test-fsr411-cache test-fsr411-mpp-policy test-fsr412-options test-fsr412-neural-tiles test-fsr41x-rg test-fsr4-panel-settings test-netal-input test-anr-input build/tests/backend_policy_test
 	build/tests/backend_policy_test
 	python3 -m unittest discover -s tests -t . -p 'test_*.py'
 
@@ -38,6 +38,7 @@ $(eval $(call compile_cpp,build/tests/input_contract_test,tests/core/input_contr
 $(eval $(call compile_cpp,build/tests/fsr411_math_test,tests/fsr411/fsr411_math_test.cpp))
 $(eval $(call compile_cpp,build/tests/fsr411_scratch_layout_test,tests/fsr411/fsr411_scratch_layout_test.cpp,src/fsr41x/fsr411_scratch_layout.h,-Wextra -Werror))
 $(eval $(call compile_cpp,build/tests/fsr412_neural_tile_test,tests/fsr412/fsr412_neural_tile_test.cpp,src/fsr41x/fsr412_neural_tile.h src/fsr41x/fsr411_model.h,-Wextra -Werror))
+$(eval $(call compile_cpp,build/tests/fsr41x_reduced_grid_test,tests/fsr412/fsr41x_reduced_grid_test.cpp,src/fsr41x/fsr41x_reduced_grid.h,-Wextra -Werror))
 $(eval $(call compile_cpp,build/tests/fsr411_mpp_policy_test,tests/fsr411/fsr411_mpp_policy_test.cpp,src/fsr41x/fsr411_mpp_policy.h src/fsr41x/fsr411_model.h,-Wextra -Werror))
 $(eval $(call compile_cpp,build/tests/netal_input_test,tests/netal/netal_input_test.cpp,src/netal/netal_live.h src/live/fsr4_live.h src/common/fsr4_input.h,-Wextra -Werror))
 $(eval $(call compile_cpp,build/tests/anr_input_test,tests/anr/anr_input_test.cpp,src/anr/anr_live.h,-Wextra -Werror))
@@ -55,6 +56,10 @@ test-fsr411-mpp-policy: build/tests/fsr411_mpp_policy_test
 	$<
 
 test-fsr412-neural-tiles: build/tests/fsr412_neural_tile_test
+	$<
+
+.PHONY: test-fsr41x-rg
+test-fsr41x-rg: build/tests/fsr41x_reduced_grid_test
 	$<
 
 test-netal-input: build/tests/netal_input_test
@@ -264,6 +269,12 @@ test-fsr412-lossy: build/tests/fsr412_modes_ab
 	$< "$(CURDIR)"
 	$< "$(CURDIR)" --mtl4
 
+$(eval $(call compile_mm,build/tests/fsr41x_reduced_grid_gpu_test,tests/fsr412/fsr41x_reduced_grid_gpu_test.mm,tools/bench/bench_gpu.h src/fsr41x/fsr412_runtime.h $(FSR41_RUNTIME_HEADERS),-Wextra -Werror))
+
+test-fsr41x-rg-gpu: build/tests/fsr41x_reduced_grid_gpu_test
+	$< "$(CURDIR)"
+	$< "$(CURDIR)" mtl4
+
 $(eval $(call compile_mm,build/tests/fsr412_new_look_gpu,tests/fsr412/fsr412_new_look_gpu.mm,tools/fsr412/new_look.py,-Wextra -Werror))
 
 # Experimental new-look: scalar formulas, complete model/backend parity, switches.
@@ -418,4 +429,4 @@ test-fsr411-gpu: test-fsr411-chroma
 test-fsr411-chroma:
 	python3 tests/fsr411/runners/run_fsr411_chroma.py
 
-.PHONY: all clean test test-gpu test-input test-settings test-fsr411-math test-fsr411-layout test-installer build-fsr411-tests test-fsr411-gpu test-fsr411-native test-fsr411-runtime test-fsr411-scalar test-fsr411-simd test-fsr411-lossy test-fsr411-autoexposure test-fsr411-cadence test-fsr411-live test-fsr411-cli test-fsr411-snapshot test-fsr411-reset test-fsr411-cache test-fsr411-cache-gpu test-fsr411-quantize test-fsr411-chroma test-fsr411-simd-quantize test-fsr411-mpp-policy test-fsr411-mpp-fast bench-fsr-m5 test-fsr411-simd-winograd bench-fsr-pre-m5 test-fsr411-simd-lossy412 test-fsr-pre-m5 test-fsr411-live-simd test-fsr412-optimization test-fsr412-simd test-fsr412-options test-fsr412-neural-tiles test-fsr412-lossy test-fsr412-new-look bench-fsr412-modes test-fsr4-panel-settings test-fsr4-panel-ui test-netal-input netal-source-check test-anr-input test-anr-live test-anr-ui test-anr-motion test-anr-startup lite-lossy-weights lossy2-weights installer test-installer
+.PHONY: all clean test test-gpu test-input test-settings test-fsr411-math test-fsr411-layout test-installer build-fsr411-tests test-fsr411-gpu test-fsr411-native test-fsr411-runtime test-fsr411-scalar test-fsr411-simd test-fsr411-lossy test-fsr411-autoexposure test-fsr411-cadence test-fsr411-live test-fsr411-cli test-fsr411-snapshot test-fsr411-reset test-fsr411-cache test-fsr411-cache-gpu test-fsr411-quantize test-fsr411-chroma test-fsr411-simd-quantize test-fsr411-mpp-policy test-fsr411-mpp-fast bench-fsr-m5 test-fsr411-simd-winograd bench-fsr-pre-m5 test-fsr411-simd-lossy412 test-fsr-pre-m5 test-fsr411-live-simd test-fsr412-optimization test-fsr412-simd test-fsr412-options test-fsr412-neural-tiles test-fsr412-lossy test-fsr41x-rg-gpu test-fsr412-new-look bench-fsr412-modes test-fsr4-panel-settings test-fsr4-panel-ui test-netal-input netal-source-check test-anr-input test-anr-live test-anr-ui test-anr-motion test-anr-startup lite-lossy-weights lossy2-weights installer test-installer
