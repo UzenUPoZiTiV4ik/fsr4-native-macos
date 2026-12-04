@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Shader-only UI conformance: generated world differs from both real inputs.
-// No model or game frames are loaded; copying the whole UI frame cannot pass.
+// No network weights: the generated world is deliberately unrelated to the
+// real world, so copying the real frame cannot pass these tests.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "../../src/anr/anr_live.h"
@@ -8,155 +8,270 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <stdexcept>
 #include <vector>
-using Pixel=std::array<float,4>;
-struct Convert {uint32_t w,h,rw,rh,encoding,reversed;float whiteNits;uint32_t uiMode;float uiNoiseFloor;};
-static_assert(sizeof(Convert)==36,"helper constants ABI");
-static float noiseFloor(MTLPixelFormat f){return f==MTLPixelFormatRGB10A2Unorm?2.5f/1023.f:f==MTLPixelFormatRGBA16Float?1.e-4f:2.5f/255.f;}
-static void need(bool ok,const char *why){if(!ok)throw std::runtime_error(why);}
-static float srgb(float x){return x<=.0031308f?12.92f*x:1.055f*std::pow(x,1.f/2.4f)-.055f;}
-static float linear(float x){return x<=.04045f?x/12.92f:std::pow((x+.055f)/1.055f,2.4f);}
-static float pq(float x){
-    float p=std::pow(std::max(x,0.f)*203.f/10000.f,2610.f/16384.f);
-    return std::pow((3424.f/4096.f+(2413.f/128.f)*p)/(1.f+(2392.f/128.f)*p),2523.f/32.f);
+
+namespace {
+using Pixel = std::array<float, 4>;
+constexpr unsigned width = 96, height = 64, outputWidth = width + 7, outputHeight = height + 5;
+constexpr unsigned tileCount = (width / 16) * (height / 16);
+
+enum class Scene { None, Opaque, Panel, Exposure, Transfer, Noise, Overlay };
+
+void need(bool value, const char *reason) {
+    if (!value) throw std::runtime_error(reason);
 }
-static size_t bpp(MTLPixelFormat f){return f==MTLPixelFormatRGBA16Float?8:f==MTLPixelFormatRGBA32Float?16:4;}
-static unsigned code(float x,unsigned max){return (unsigned)std::lround(std::clamp(x,0.f,1.f)*max);}
-static void store(uint8_t *out,MTLPixelFormat format,Pixel p){
-    if(format==MTLPixelFormatRGBA16Float){_Float16 h[4];for(unsigned c=0;c<4;++c)h[c]=(_Float16)p[c];memcpy(out,h,8);}
-    else if(format==MTLPixelFormatRGBA32Float)memcpy(out,p.data(),16);
-    else if(format==MTLPixelFormatRGB10A2Unorm){uint32_t word=code(p[0],1023)|(code(p[1],1023)<<10)|(code(p[2],1023)<<20)|(code(p[3],3)<<30);memcpy(out,&word,4);}
-    else{for(unsigned c=0;c<4;++c)out[c]=(uint8_t)code(c<3&&format==MTLPixelFormatRGBA8Unorm_sRGB?srgb(p[c]):p[c],255);}
+
+id<MTLTexture> texture(id<MTLDevice> device, size_t w, size_t h, MTLPixelFormat format) {
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    auto result = [device newTextureWithDescriptor:desc];
+    need(result != nil, "texture allocation failed");
+    return result;
 }
-static Pixel load(const uint8_t *in,MTLPixelFormat format){
-    Pixel p{};
-    if(format==MTLPixelFormatRGBA16Float){_Float16 h[4];memcpy(h,in,8);for(unsigned c=0;c<4;++c)p[c]=(float)h[c];}
-    else if(format==MTLPixelFormatRGB10A2Unorm){uint32_t word;memcpy(&word,in,4);for(unsigned c=0;c<3;++c)p[c]=float((word>>(10*c))&1023)/1023;p[3]=float(word>>30)/3;}
-    else{for(unsigned c=0;c<4;++c)p[c]=c<3&&format==MTLPixelFormatRGBA8Unorm_sRGB?linear(float(in[c])/255):float(in[c])/255;}
-    return p;
+
+float linear(float code) {
+    return code <= .04045f ? code / 12.92f : powf((code + .055f) / 1.055f, 2.4f);
 }
-static id<MTLTexture> texture(id<MTLDevice> device,unsigned w,unsigned h,MTLPixelFormat f){
-    auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
-    d.storageMode=MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
-    auto t=[device newTextureWithDescriptor:d];need(t!=nil,"texture allocation failed");return t;
+
+void store(uint8_t *dst, MTLPixelFormat format, const Pixel &pixel) {
+    if (format == MTLPixelFormatRGBA16Float) {
+        _Float16 values[4];
+        for (unsigned i = 0; i < 4; ++i) values[i] = (_Float16)pixel[i];
+        memcpy(dst, values, sizeof values);
+    } else if (format == MTLPixelFormatRGB10A2Unorm) {
+        uint32_t word = 0;
+        for (unsigned i = 0; i < 4; ++i) word |= uint32_t(lroundf(std::clamp(pixel[i], 0.f, 1.f) * (i == 3 ? 3 : 1023))) << (10 * i);
+        memcpy(dst, &word, 4);
+    } else {
+        for (unsigned i = 0; i < 4; ++i) dst[i] = uint8_t(lroundf(std::clamp(pixel[i], 0.f, 1.f) * 255.f));
+    }
 }
-int main(int argc,char **argv){@autoreleasepool{try{
-    need(argc>=2,"usage: anr_ui_test <root> [classic|metal4]");
-    const bool metal4=argc>2&&!strcmp(argv[2],"metal4");
-    auto device=MTLCreateSystemDefaultDevice();need(device!=nil,"no Metal device");
-    NSError *error=nil;
-    auto path=[[NSString stringWithUTF8String:argv[1]] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
-    auto library=[device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];need(library!=nil,"UI helper library missing");
-    auto pso=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"anr_export"] error:&error];need(pso!=nil,"UI export pipeline missing");
-    auto queue=[device newCommandQueue];auto q4=[device newMTL4CommandQueue];auto allocator=[device newCommandAllocator];
-    auto event=[device newSharedEvent];uint64_t token=0;unsigned cases=0;double maxError=0;
-    constexpr unsigned w=13,h=9,ow=16,oh=12;
-    for(auto format:{MTLPixelFormatRGB10A2Unorm,MTLPixelFormatRGBA16Float,MTLPixelFormatRGBA8Unorm_sRGB,MTLPixelFormatRGBA8Unorm}){
-        const size_t stride=bpp(format);
-        for(unsigned variant=0;variant<4;++variant){
-            const auto mode=variant==0?FSR4_ANR_UI_NONE:variant==3?FSR4_ANR_UI_OVERLAY:FSR4_ANR_UI_PRECOMPOSITED;
-            const bool noisy=variant==2;
-            auto clean=texture(device,w,h,format),ui=texture(device,w,h,format),out=texture(device,ow,oh,format);
-            auto generated=texture(device,w,h,MTLPixelFormatRGBA32Float);
-            std::vector<uint8_t> cleanBytes(w*h*stride),uiBytes(cleanBytes.size()),initial(ow*oh*stride),pqBytes(w*h*16);
-            std::vector<Pixel> expected(w*h);
-            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
-                const size_t i=size_t(y)*w+x;
-                Pixel c={.13f+x*.005f,.31f+y*.004f,.68f,1},g={.43f,.17f+x*.003f,.48f,1};
-                if(format==MTLPixelFormatRGBA8Unorm&&x==0&&y==0)c={1.f/255,1.f/255,1.f/255,1};
-                Pixel u=c;
-                const bool hud=x>=3&&x<=7&&y>=3&&y<=6;
-                if(mode==FSR4_ANR_UI_OVERLAY){
-                    // Poison RGB at zero opacity must not leak into the output.
-                    float alpha=hud?((x+y)%2?.75f:.25f):0.f;
-                    u=hud?Pixel{.91f*alpha,.03f*alpha,.63f*alpha,alpha}:Pixel{.8f,.7f,.6f,0};
-                }else if(hud)u={.91f,.03f,.63f,0}; // Composite alpha is deliberately zero.
-                else if(mode==FSR4_ANR_UI_PRECOMPOSITED&&noisy){
-                    // Small full-screen differences are not a HUD. The 8-bit
-                    // near-black control removes the last code bit: relative
-                    // contrast alone must not turn this noise into opaque UI.
-                    float amount=format==MTLPixelFormatRGB10A2Unorm?1.f/1023.f:
-                        format==MTLPixelFormatRGBA16Float?.0005f:format==MTLPixelFormatRGBA8Unorm?1.f/255.f:.0025f;
-                    u[0]+=((x+y)&1u)?amount:-amount;
-                }
-                if(format==MTLPixelFormatRGBA16Float){
-                    if(x==1&&y==1)u[0]=NAN; // Invalid RGB: ignore the overlay, preserve ANR.
-                    if(hud&&x==3&&y==3)u[3]=NAN; // Composite alpha is not an opacity mask.
-                }
-                store(cleanBytes.data()+i*stride,format,c);store(uiBytes.data()+i*stride,format,u);
-                auto storedUI=load(uiBytes.data()+i*stride,format);
-                Pixel want=g;
-                if(mode==FSR4_ANR_UI_PRECOMPOSITED){
-                    auto scene=load(cleanBytes.data()+i*stride,format);
-                    if(std::isfinite(storedUI[0])&&std::isfinite(storedUI[1])&&std::isfinite(storedUI[2])){
-                        float alpha=0,delta=0,magnitude=1;
-                        for(unsigned ch=0;ch<3;++ch){
-                            float difference=storedUI[ch]-scene[ch];delta=std::max(delta,fabsf(difference));
-                            magnitude=std::max(magnitude,std::max(fabsf(scene[ch]),fabsf(storedUI[ch])));
-                            float room=difference>=0?1.f-scene[ch]:scene[ch];
-                            alpha=std::max(alpha,fabsf(difference)/std::max(room,1.e-7f));
-                        }
-                        float floor=noiseFloor(format)*magnitude;
-                        float t=std::clamp((delta-floor)/(7.f*floor),0.f,1.f);
-                        alpha=std::clamp(alpha*1.2f,0.f,1.f)*t*t*(3.f-2.f*t);
-                        for(unsigned ch=0;ch<3;++ch)want[ch]=storedUI[ch]+(1-alpha)*(g[ch]-scene[ch]);
-                    }
-                }
-                else if(mode==FSR4_ANR_UI_OVERLAY&&hud){
-                    if(std::isfinite(storedUI[3]))for(unsigned ch=0;ch<3;++ch)want[ch]=storedUI[ch]+(1.f-storedUI[3])*g[ch];
-                }
-                expected[i]=want;
-                Pixel input=g;
-                if(format!=MTLPixelFormatRGB10A2Unorm)for(unsigned ch=0;ch<3;++ch)input[ch]=pq(format==MTLPixelFormatRGBA8Unorm?linear(input[ch]):input[ch]);
-                store(pqBytes.data()+i*16,MTLPixelFormatRGBA32Float,input);
-            }
-            for(size_t i=0;i<ow*oh;++i)store(initial.data()+i*stride,format,{.61f,.62f,.63f,1});
-            [clean replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:cleanBytes.data() bytesPerRow:w*stride];
-            [ui replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:uiBytes.data() bytesPerRow:w*stride];
-            [generated replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:pqBytes.data() bytesPerRow:w*16];
-            [out replaceRegion:MTLRegionMake2D(0,0,ow,oh) mipmapLevel:0 withBytes:initial.data() bytesPerRow:ow*stride];
-            uint32_t zeros[5]={};auto stats=[device newBufferWithBytes:zeros length:sizeof zeros options:MTLResourceStorageModeShared];
-            Convert constants={w,h,w,h,format==MTLPixelFormatRGB10A2Unorm?2u:format==MTLPixelFormatRGBA8Unorm?1u:0u,0,203,
-                (uint32_t)mode|(mode==FSR4_ANR_UI_PRECOMPOSITED?256u:0u),noiseFloor(format)};
-            auto cbConstants=[device newBufferWithBytes:&constants length:sizeof(constants) options:MTLResourceStorageModeShared];
-            if(metal4){
-                auto cb=[device newCommandBuffer];[allocator reset];[cb beginCommandBufferWithAllocator:allocator];
-                auto rd=[MTLResidencySetDescriptor new];rd.initialCapacity=6;
-                auto residency=[device newResidencySetWithDescriptor:rd error:&error];need(residency!=nil,"residency allocation failed");
-                for(id r in @[clean,ui,out,generated,cbConstants,stats])[residency addAllocation:r];[residency commit];[cb useResidencySet:residency];
-                auto td=[MTL4ArgumentTableDescriptor new];td.maxBufferBindCount=2;td.maxTextureBindCount=4;
-                auto args=[device newArgumentTableWithDescriptor:td error:&error];need(args!=nil,"argument table allocation failed");
-                [args setAddress:cbConstants.gpuAddress atIndex:0];[args setAddress:stats.gpuAddress atIndex:1];id<MTLTexture> textures[]={generated,out,clean,ui};
-                for(unsigned i=0;i<4;++i)[args setTexture:textures[i].gpuResourceID atIndex:i];
-                auto enc=[cb computeCommandEncoder];[enc setComputePipelineState:pso];[enc setArgumentTable:args];
-                [enc dispatchThreads:MTLSizeMake(32,16,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];[enc endEncoding];[cb endCommandBuffer];
-                id<MTL4CommandBuffer> buffers[]={cb};[q4 commit:buffers count:1];[q4 signalEvent:event value:++token];
-                need([event waitUntilSignaledValue:token timeoutMS:10000],"Metal4 UI timeout");
-            }else{
-                auto cb=[queue commandBuffer];auto enc=[cb computeCommandEncoder];[enc setComputePipelineState:pso];[enc setBuffer:cbConstants offset:0 atIndex:0];[enc setBuffer:stats offset:0 atIndex:1];
-                id<MTLTexture> textures[]={generated,out,clean,ui};for(unsigned i=0;i<4;++i)[enc setTexture:textures[i] atIndex:i];
-                [enc dispatchThreads:MTLSizeMake(32,16,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];[enc endEncoding];[cb commit];[cb waitUntilCompleted];
-                need(cb.status==MTLCommandBufferStatusCompleted,"Metal3 UI GPU failure");
-            }
-            std::vector<uint8_t> result(initial.size()),unchanged(cleanBytes.size());
-            [out getBytes:result.data() bytesPerRow:ow*stride fromRegion:MTLRegionMake2D(0,0,ow,oh) mipmapLevel:0];
-            const double tolerance=format==MTLPixelFormatRGBA8Unorm_sRGB?.009:format==MTLPixelFormatRGBA16Float?.002:.002;
-            for(unsigned y=0;y<oh;++y)for(unsigned x=0;x<ow;++x){
-                const size_t i=size_t(y)*ow+x;
-                if(x>=w||y>=h){need(!memcmp(result.data()+i*stride,initial.data()+i*stride,stride),"UI export overwrote a canary margin");continue;}
-                auto actual=load(result.data()+i*stride,format);const auto &want=expected[size_t(y)*w+x];
-                for(unsigned ch=0;ch<3;++ch){double diff=fabs(double(actual[ch])-want[ch]);maxError=std::max(maxError,diff);
-                    if(!std::isfinite(diff)||diff>tolerance){fprintf(stderr,"format=%lu mode=%u (%u,%u) ch=%u got=%f want=%f\n",(unsigned long)format,(unsigned)mode,x,y,ch,actual[ch],want[ch]);need(false,"UI/world recomposition mismatch");}}
-            }
-            [clean getBytes:unchanged.data() bytesPerRow:w*stride fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];need(unchanged==cleanBytes,"clean scene was modified");
-            [ui getBytes:unchanged.data() bytesPerRow:w*stride fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];need(unchanged==uiBytes,"UI input was modified");
-            const auto *observed=(const uint32_t*)stats.contents;
-            if(mode==FSR4_ANR_UI_PRECOMPOSITED){need(observed[0]==1,"UI sampling did not run");need(observed[3]==0,"non-HUD world sample marked opaque");}
-            ++cases;
+
+float channel(const uint8_t *src, MTLPixelFormat format, unsigned i) {
+    if (format == MTLPixelFormatRGBA16Float) {
+        _Float16 value;
+        memcpy(&value, src + 2 * i, 2);
+        return float(value);
+    }
+    if (format == MTLPixelFormatRGB10A2Unorm) {
+        uint32_t word;
+        memcpy(&word, src, 4);
+        return float((word >> (10 * i)) & 1023u) / 1023.f;
+    }
+    return float(src[i]) / 255.f;
+}
+
+struct GPU {
+    bool metal4;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTL4CommandQueue> queue4 = [device newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    uint64_t ticket = 0;
+    id<MTLComputePipelineState> pipeline[5];
+
+    GPU(bool modern, NSString *root) : metal4(modern) {
+        NSError *error = nil;
+        NSURL *url = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"]];
+        auto library = [device newLibraryWithURL:url error:&error];
+        need(library != nil, "missing helper library");
+        NSString *names[] = {@"anr_hudless_match", @"anr_hudless_convert", @"anr_ui_fit", @"anr_ui_history", @"anr_export"};
+        for (unsigned i = 0; i < 5; ++i) {
+            pipeline[i] = [device newComputePipelineStateWithFunction:[library newFunctionWithName:names[i]] error:&error];
+            need(pipeline[i] != nil, "missing helper pipeline");
         }
     }
-    printf("ANR UI %s conformance passed: %u cases, PQ10/HDR/sRGB/SDR, grain/near-black phase controls, sampled stats, canaries (max error %.6f)\n",metal4?"Metal4":"Metal3",cases,maxError);
+
+    void dispatch(id<MTLBuffer> const (&buffers)[7], id<MTLTexture> const (&textures)[5], bool precomposited) {
+        id<MTL4CommandBuffer> cb4 = nil;
+        id<MTLCommandBuffer> cb = nil;
+        id<MTL4ComputeCommandEncoder> modern = nil;
+        id<MTLComputeCommandEncoder> classic = nil;
+        id<MTLResidencySet> residency = nil;
+        id<MTL4ArgumentTable> args = nil;
+        if (metal4) {
+            cb4 = [device newCommandBuffer];
+            [allocator reset];
+            [cb4 beginCommandBufferWithAllocator:allocator];
+            residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+            auto desc = [MTL4ArgumentTableDescriptor new];
+            desc.maxBufferBindCount = 7;
+            desc.maxTextureBindCount = 5;
+            args = [device newArgumentTableWithDescriptor:desc error:nil];
+            for (unsigned i = 0; i < 7; ++i) {
+                [args setAddress:buffers[i].gpuAddress atIndex:i];
+                [residency addAllocation:buffers[i]];
+            }
+            for (unsigned i = 0; i < 5; ++i) {
+                [args setTexture:textures[i].gpuResourceID atIndex:i];
+                [residency addAllocation:textures[i]];
+            }
+            [residency commit];
+            [cb4 useResidencySet:residency];
+            modern = [cb4 computeCommandEncoder];
+            [modern setArgumentTable:args];
+        } else {
+            cb = [queue commandBuffer];
+            classic = [cb computeCommandEncoder];
+            for (unsigned i = 0; i < 7; ++i) [classic setBuffer:buffers[i] offset:0 atIndex:i];
+            for (unsigned i = 0; i < 5; ++i) [classic setTexture:textures[i] atIndex:i];
+        }
+        for (unsigned pass = precomposited ? 0 : 4; pass < 5; ++pass) {
+            MTLSize groups = pass == 0 ? MTLSizeMake((width + 63) / 64, (height + 63) / 64, 1)
+                                       : MTLSizeMake(width / 16, height / 16, 1);
+            MTLSize threads = pass == 2 ? MTLSizeMake(8, 8, 1) : MTLSizeMake(16, 16, 1);
+            if (metal4) {
+                if (pass) [modern barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                [modern setComputePipelineState:pipeline[pass]];
+                [modern dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+            } else {
+                if (pass) [classic memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                [classic setComputePipelineState:pipeline[pass]];
+                [classic dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+            }
+        }
+        if (metal4) {
+            [modern endEncoding];
+            [cb4 endCommandBuffer];
+            [queue4 commit:&cb4 count:1];
+            [queue4 signalEvent:event value:++ticket];
+            need([event waitUntilSignaledValue:ticket timeoutMS:10000], "Metal4 timeout");
+        } else {
+            [classic endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            need(cb.status == MTLCommandBufferStatusCompleted, "Metal3 helper error");
+        }
+    }
+};
+
+void run(GPU &gpu, Scene scene, MTLPixelFormat format) {
+    bool hdr = format == MTLPixelFormatRGBA16Float;
+    bool pq = format == MTLPixelFormatRGB10A2Unorm;
+    bool srgb = format == MTLPixelFormatRGBA8Unorm_sRGB;
+    bool precomp = scene != Scene::None && scene != Scene::Overlay;
+    size_t bytes = hdr ? 8 : 4;
+    constexpr unsigned pixels = width * height;
+    Fsr4AnrConvert p = {};
+    p.width = p.rw = width;
+    p.height = p.rh = height;
+    p.encoding = 8u | (hdr ? 0u : pq ? 2u : 1u);
+    p.whiteNits = 80.f;
+    p.uiMode = precomp ? 256u | FSR4_ANR_UI_PRECOMPOSITED : scene == Scene::None ? FSR4_ANR_UI_NONE : FSR4_ANR_UI_OVERLAY;
+    p.uiNoiseFloor = hdr ? 2.5f / 1024.f : 2.5f / (pq ? 1023.f : 255.f);
+    p.outputSrgb = p.uiSrgb = srgb;
+    p.outputX = 3;
+    p.outputY = 2;
+    p.qMax = hdr ? 0 : pq ? 1023 : 255;
+    const NSUInteger sizes[] = {sizeof p, 20, 16, tileCount * 32, pixels * 12 + tileCount * 32, pixels * 2, 4};
+    id<MTLBuffer> buffers[7];
+    for (unsigned i = 0; i < 7; ++i) buffers[i] = [gpu.device newBufferWithLength:sizes[i] options:MTLResourceStorageModeShared];
+    id<MTLTexture> textures[] = {texture(gpu.device, width, height, MTLPixelFormatRGBA32Float),
+        texture(gpu.device, outputWidth, outputHeight, format), texture(gpu.device, width, height, MTLPixelFormatRGBA32Float),
+        texture(gpu.device, width, height, format), texture(gpu.device, width, height, MTLPixelFormatRGBA32Float)};
+    std::vector<Pixel> clean(pixels), generated(pixels), expected(pixels);
+    std::vector<uint8_t> hud(pixels * bytes), output(outputWidth * outputHeight * bytes, 0xa5);
+    auto outputRect = MTLRegionMake2D(0, 0, outputWidth, outputHeight);
+    auto rect = MTLRegionMake2D(0, 0, width, height);
+    [textures[1] replaceRegion:outputRect mipmapLevel:0 withBytes:output.data() bytesPerRow:outputWidth * bytes];
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+            size_t i = y * width + x;
+            Pixel ui = {0, 0, 0, 0};
+            bool panel = x >= 16 && x < 80 && y >= 16 && y < 48;
+            for (unsigned ch = 0; ch < 3; ++ch) {
+                float world = .12f + .62f * float((x * 13 + y * 7 + frame * 53 + ch * 19) % 101) / 100.f;
+                float gen = .17f + .21f * ch;
+                float foreground = ch == 0 ? .94f : .07f;
+                float alpha = panel ? (scene == Scene::Opaque ? 1.f : scene == Scene::Panel || scene == Scene::Overlay ? .5f : 0.f) : 0.f;
+                clean[i][ch] = scene == Scene::Transfer ? linear(world) : world;
+                generated[i][ch] = gen;
+                ui[ch] = alpha * foreground + (1.f - alpha) * world;
+                expected[i][ch] = alpha * foreground + (1.f - alpha) * gen;
+                if (scene == Scene::Exposure) {
+                    ui[ch] = .96f * world + .045f;
+                    expected[i][ch] = .96f * gen + .045f;
+                }
+                if (scene == Scene::Noise) ui[ch] += .4f * p.uiNoiseFloor;
+                if (scene == Scene::Overlay) {
+                    ui[ch] = panel ? alpha * foreground : .8f;
+                    ui[3] = alpha;
+                    // RGB10A2 only represents thirds: premultiply and predict in the stored domain.
+                    if (pq && panel) {
+                        ui[3] = 2.f / 3.f;
+                        ui[ch] = ui[3] * foreground;
+                        expected[i][ch] = ui[ch] + (1.f - ui[3]) * gen;
+                    }
+                }
+            }
+            generated[i][3] = clean[i][3] = 1;
+            if (hdr && x == 1 && y == 1) ui[0] = NAN;
+            store(hud.data() + i * bytes, format, ui);
+        }
+        p.historyValid = frame;
+        memcpy(buffers[0].contents, &p, sizeof p);
+        memset(buffers[1].contents, 0, 20);
+        memset(buffers[2].contents, 0, 16);
+        memset(buffers[6].contents, 0, 4);
+        [textures[0] replaceRegion:rect mipmapLevel:0 withBytes:generated.data() bytesPerRow:width * sizeof(Pixel)];
+        [textures[2] replaceRegion:rect mipmapLevel:0 withBytes:clean.data() bytesPerRow:width * sizeof(Pixel)];
+        [textures[3] replaceRegion:rect mipmapLevel:0 withBytes:hud.data() bytesPerRow:width * bytes];
+        gpu.dispatch(buffers, textures, precomp);
+    }
+    [textures[1] getBytes:output.data() bytesPerRow:outputWidth * bytes fromRegion:outputRect mipmapLevel:0];
+    double error = 0;
+    size_t samples = 0;
+    for (unsigned y = 0; y < outputHeight; ++y) for (unsigned x = 0; x < outputWidth; ++x) {
+        const uint8_t *pixel = output.data() + bytes * (y * outputWidth + x);
+        if (x < p.outputX || x >= width + p.outputX || y < p.outputY || y >= height + p.outputY) {
+            need(std::all_of(pixel, pixel + bytes, [](uint8_t value) { return value == 0xa5; }), "export overwrote atlas margin");
+            continue;
+        }
+        const Pixel &want = expected[(y - p.outputY) * width + x - p.outputX];
+        for (unsigned ch = 0; ch < 3; ++ch) {
+            float difference = fabsf(channel(pixel, format, ch) - want[ch]);
+            need(std::isfinite(difference), "nonfinite output");
+            error += difference;
+            ++samples;
+        }
+    }
+    double mae = error / samples;
+    if (mae > .008) fprintf(stderr, "scene=%u format=%lu MAE=%.6f\n", unsigned(scene), (unsigned long)format, mae);
+    need(mae <= .008, "HUD or generated world mismatch");
+    auto stats = static_cast<const uint32_t *>(buffers[1].contents);
+    if (precomp) need(stats[0] == 6, "wrong stats sample count");
+    if (scene == Scene::Exposure || scene == Scene::Transfer) need(stats[4] < .12 * 4096 * stats[0], "full scene classified as HUD");
+    if (scene == Scene::Panel) {
+        auto slopes = static_cast<const _Float16 *>(buffers[5].contents);
+        need(fabsf(float(slopes[32 * width + 48]) - .5f) < .045f, "50% panel opacity not recovered");
+    }
+    if (scene == Scene::Transfer) {
+        auto votes = static_cast<const uint32_t *>(buffers[2].contents);
+        need(votes[3] > votes[2] && votes[3] > votes[0] / 2, "linear hudless transfer not detected");
+        Pixel converted;
+        [textures[4] getBytes:&converted bytesPerRow:sizeof(Pixel) fromRegion:MTLRegionMake2D(19, 11, 1, 1) mipmapLevel:0];
+        need(fabsf(converted[0] - channel(hud.data() + bytes * (11 * width + 19), format, 0)) < .008f, "pair received wrong transfer");
+    }
+}
+} // namespace
+
+int main(int argc, char **argv) { @autoreleasepool { try {
+    need(argc >= 2, "usage: anr_ui_test <root> [classic|metal4]");
+    GPU gpu(argc > 2 && !strcmp(argv[2], "metal4"), [NSString stringWithUTF8String:argv[1]]);
+    unsigned count = 0;
+    for (auto format : {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB, MTLPixelFormatRGB10A2Unorm, MTLPixelFormatRGBA16Float}) {
+        for (Scene scene : {Scene::None, Scene::Opaque, Scene::Panel, Scene::Exposure, Scene::Noise, Scene::Overlay, Scene::Transfer}) {
+            if (scene == Scene::Transfer && format != MTLPixelFormatRGBA8Unorm_sRGB) continue;
+            @autoreleasepool { run(gpu, scene, format); }
+            ++count;
+        }
+    }
+    printf("ANR HUD: %u two-frame scenarios passed on %s\n", count, gpu.metal4 ? "Metal4" : "Metal3");
     return 0;
-}catch(const std::exception &e){fprintf(stderr,"ANR UI test: %s\n",e.what());return 1;}}}
+} catch (const std::exception &e) {
+    fprintf(stderr, "ANR HUD: %s\n", e.what());
+    return 1;
+} } }

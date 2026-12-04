@@ -23,7 +23,7 @@ struct Footprint {
 };
 
 inline Footprint footprint(float2 coord, uint2 size) {
-    float2 pos = clamp(coord, 0.0f, float2(size - 1u));
+    float2 pos = fast::clamp(coord, float2(0.0f), float2(size - 1u));
     uint2 base = uint2(pos);
     uint2 next = min(base + 1u, size - 1u);
     float2 frac = pos - float2(base);
@@ -45,17 +45,32 @@ inline float2 sample_motion(Footprint fp, const device T *values) {
     return sum;
 }
 
+inline float2 sample_packed_motion(Footprint fp, const device uint *values, float scale) {
+    float2 sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint tap = 0; tap < 4; ++tap) {
+        float2 decoded = float2(as_type<short2>(values[fp.indices[tap]])) * scale;
+        sum += decoded * fp.weights[tap];
+    }
+    return sum;
+}
+
 inline float2 landing_motion(constant spvDescriptorSetBuffer0 &d, Footprint fp, uint mode, float scale) {
     if (!mode) return sample_motion(fp, d.m_11->_m0);
-    if (mode != 2u) return sample_motion(fp, (const device short2 *)d.m_9->_m0) * scale;
-    // The affine motion decode commutes with the normalized four-tap sum.
+    if (mode != 2u) return sample_packed_motion(fp, d.m_9->_m0, scale);
     const device float *params = d.m_10->_m0;
     uint flags = as_type<uint>(params[6]);
-    float2 value = sample_motion(fp, (const device half2 *)d.m_9->_m0) * float2(params[0], params[1]);
-    if (flags & 1u) value += float2(params[2], params[3]);
-    if (flags & 2u) value.x *= params[4];
-    if (flags & 4u) value.y *= params[5];
-    return value * 0.5f;
+    float2 sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint tap = 0; tap < 4; ++tap) {
+        float2 raw = float2(as_type<half2>(d.m_9->_m0[fp.indices[tap]]));
+        float2 value = spvFMul(raw, float2(params[0], params[1]));
+        if (flags & 1u) value = spvFAdd(value, float2(params[2], params[3]));
+        if (flags & 2u) value.x = spvFMul(value.x, params[4]);
+        if (flags & 4u) value.y = spvFMul(value.y, params[5]);
+        sum += (value * 0.5f) * fp.weights[tap];
+    }
+    return sum;
 }
 
 inline float landing_log(float value) {
@@ -77,7 +92,7 @@ kernel void ENTRY(constant spvDescriptorSetBuffer0 &d [[buffer(0)]],
         uint index = pixel.y * size.x + pixel.x;
         bool packed = params._m44 != 0u;
         bool needsScale = packed || params._m29 || (params._m28 && params._m28 != 2u);
-        float scale = needsScale ? max(2.0f * as_type<float>(d.m_5->_m0[0]), 64.0f) / 32767.0f : 0.0f;
+        float scale = needsScale ? precise::max(2.0f * as_type<float>(d.m_5->_m0[0]), 64.0f) * (1.0f / 32767.0f) : 0.0f;
         float4 displacement;
         if (packed) {
             uint2 bits = d.m_6->_m0[index];
@@ -87,11 +102,11 @@ kernel void ENTRY(constant spvDescriptorSetBuffer0 &d [[buffer(0)]],
         }
         Footprint prev = footprint(float2(pixel) + displacement.xy, size);
         Footprint curr = footprint(float2(pixel) + displacement.zw, size);
-        float2 prevMotion = params._m29 ? sample_motion(prev, (const device short2 *)d.m_7->_m0) * scale
+        float2 prevMotion = params._m29 ? sample_packed_motion(prev, d.m_7->_m0, scale)
                                         : sample_motion(prev, d.m_8->_m0);
         float2 currMotion = landing_motion(d, curr, params._m28, scale);
         float2 confidence = packed ? float2(d.m_13->_m0[index]) : d.m_14->_m0[index];
-        float2 missing = 1.0f - min(confidence * 4.0f, 1.0f);
+        float2 missing = 1.0f - precise::min(confidence * 4.0f, float2(1.0f));
         stats = float4(length(displacement.xy + prevMotion * params._m24),
                        length(displacement.zw + currMotion * (1.0f - params._m24)),
                        1.0f, missing.x * missing.y);
@@ -256,6 +271,9 @@ inline void phase_fast_batch(constant spvDescriptorSetBuffer0 &d,
                              threadgroup GatherTile &storage,
                              thread float4 (&accum)[2],
                              thread float (&depth)[2]) {
+    // SPIR-V rounds the payload times tap to float before its atomic add.
+    // A fused multiply-add changes depth ties in the downstream silhouette pass.
+    #pragma clang fp contract(off)
     constant auto &params = *d.m_35;
     threadgroup auto &bins = storage.bins;
     for (uint first = 0; first < count; first += kBatchBlocks) {
@@ -291,61 +309,28 @@ inline void phase_fast_batch(constant spvDescriptorSetBuffer0 &d,
         const uint rowGroup = tid >> 5;
         const uint y0 = 2u * rowGroup;
         const uint row0Offset = y0 * 33u + x;
+        // Visit taps 00, 10, 01, 11 for each destination. The middle bin
+        // serves both rows; visit the bottom halo first to preserve tap order.
         #pragma clang loop unroll(full)
-        for (uint dx = 0; dx < 2u; ++dx) {
-            const uint bx = row0Offset + (1u - dx);
-            const float wx = dx ? 1.0f : -1.0f; // multiplier applied via frac/inv below
-            (void)wx;
-            // Top halo bin (by = y0): contributes to row 0 with wy = frac.y.
-            {
-                uint node = atomic_load_explicit(&bins.heads[bx], memory_order_relaxed);
+        for (int binRow = 2; binRow >= 0; --binRow) {
+            #pragma clang loop unroll(full)
+            for (uint dx = 0; dx < 2u; ++dx) {
+                const uint bin = row0Offset + uint(binRow) * 33u + (1u - dx);
+                uint node = atomic_load_explicit(&bins.heads[bin], memory_order_relaxed);
                 while (node != 512u) {
                     const float2 frac = bins.fractions[node];
                     const float fx = dx ? frac.x : (1.0f - frac.x);
-                    const float weight = fx * frac.y;
-                    if (weight != 0.0f) {
-                        const float4 sample = bins.samples[node];
-                        accum[0] += float4(sample.xyz, 1.0f) * weight;
-                        depth[0] += sample.w * weight;
-                    }
-                    node = bins.links[node];
-                }
-            }
-            // Shared middle bin (by = y0 + 1): loaded once for both row 0 (1 - frac.y) and row 1 (frac.y).
-            {
-                uint node = atomic_load_explicit(&bins.heads[bx + 33u], memory_order_relaxed);
-                while (node != 512u) {
-                    const float2 frac = bins.fractions[node];
-                    const float fx = dx ? frac.x : (1.0f - frac.x);
-                    if (fx != 0.0f) {
-                        const float4 sample = bins.samples[node];
-                        const float4 s4 = float4(sample.xyz, 1.0f) * fx;
-                        const float dw = sample.w * fx;
-                        const float w0 = 1.0f - frac.y;
-                        const float w1 = frac.y;
-                        if (w0 != 0.0f) {
-                            accum[0] += s4 * w0;
-                            depth[0] += dw * w0;
+                    const float4 sample = bins.samples[node];
+                    #pragma clang loop unroll(full)
+                    for (int row = 0; row < 2; ++row) {
+                        if (binRow == row || binRow == row + 1) {
+                            const float fy = binRow == row ? frac.y : (1.0f - frac.y);
+                            const float weight = fx * fy;
+                            if (weight != 0.0f) {
+                                accum[row] += float4(sample.xyz, 1.0f) * weight;
+                                depth[row] += sample.w * weight;
+                            }
                         }
-                        if (w1 != 0.0f) {
-                            accum[1] += s4 * w1;
-                            depth[1] += dw * w1;
-                        }
-                    }
-                    node = bins.links[node];
-                }
-            }
-            // Bottom halo bin (by = y0 + 2): contributes to row 1 with wy = 1 - frac.y.
-            {
-                uint node = atomic_load_explicit(&bins.heads[bx + 66u], memory_order_relaxed);
-                while (node != 512u) {
-                    const float2 frac = bins.fractions[node];
-                    const float fx = dx ? frac.x : (1.0f - frac.x);
-                    const float weight = fx * (1.0f - frac.y);
-                    if (weight != 0.0f) {
-                        const float4 sample = bins.samples[node];
-                        accum[1] += float4(sample.xyz, 1.0f) * weight;
-                        depth[1] += sample.w * weight;
                     }
                     node = bins.links[node];
                 }
@@ -577,8 +562,10 @@ kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [
             continue;
         }
         const uint index = pixel.y * params._m1 + pixel.x;
-        const float4 first = firstAccum[row];
-        const float4 second = secondAccum[row];
+        // A padded output still receives fallback motion, but no scatter taps.
+        const bool inImage = all(pixel < uint2(params._m24, params._m23));
+        const float4 first = inImage ? firstAccum[row] : float4(0.0f);
+        const float4 second = inImage ? secondAccum[row] : float4(0.0f);
         const float firstCoverage = precise::min(4.0 * first.w, 1.0);
         const float secondCoverage = precise::min(4.0 * second.w, 1.0);
         const bool firstValid = first.z > 0.0f;
@@ -678,18 +665,19 @@ inline float4 bin_sample(packed_float3 sample) { return float4(float3(sample), 0
 
 template<bool WithDepth, uint BinRow>
 inline void add_bin_sample(thread BinSums &sum, float4 sample, float fx, float fy) {
+    #pragma clang fp contract(off)
     if (fx == 0.0f) return;
     float4 value = float4(sample.xyz, 1.0f);
     if (BinRow == 1u) {
-        value *= fx;
-        const float depth = sample.w * fx;
-        if (fy != 1.0f) {
-            sum.value[0] += value * (1.0f - fy);
-            if (WithDepth) sum.depth[0] += depth * (1.0f - fy);
+        const float upperWeight = fx * (1.0f - fy);
+        const float lowerWeight = fx * fy;
+        if (upperWeight != 0.0f) {
+            sum.value[0] += value * upperWeight;
+            if (WithDepth) sum.depth[0] += sample.w * upperWeight;
         }
-        if (fy != 0.0f) {
-            sum.value[1] += value * fy;
-            if (WithDepth) sum.depth[1] += depth * fy;
+        if (lowerWeight != 0.0f) {
+            sum.value[1] += value * lowerWeight;
+            if (WithDepth) sum.depth[1] += sample.w * lowerWeight;
         }
     } else {
         const uint row = BinRow / 2u;
@@ -977,10 +965,10 @@ inline void reverse_scan_overflow(constant spvDescriptorSetBuffer0 &d,
 inline void reverse_write_fullres(constant spvDescriptorSetBuffer0 &d,
                                   uint index,
                                   float2 flow,
-                                  float weight, float invScale) {
+                                  float weight, float scale) {
     if (d.m_29->_m12) {
         const uint byteIndex = index * 8u;
-        const int2 packedFlow = int2(fast::clamp(round(flow * invScale), float2(-32767.0), float2(32767.0)));
+        const int2 packedFlow = int2(fast::clamp(round(flow / scale), float2(-32767.0), float2(32767.0)));
         d.m_11->_m0[byteIndex / 4u] = (uint(packedFlow.x) & 65535u) | (uint(packedFlow.y) << uint(16));
         d.m_11->_m0[(byteIndex + 4u) / 4u] = uint(as_type<ushort>(half(weight)));
     } else {
@@ -1055,7 +1043,6 @@ kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [
 
     const bool needsScale = params._m12 || (params._m10 && params._m10 != 2u);
     const MotionCodec codec = load_codec(params._m10, needsScale, spvDescriptorSet0.m_10->_m0, spvDescriptorSet0.m_28->_m0);
-    const float invScale = params._m12 ? 1.0f / codec.scale : 0.0f;
     float4 accum[2] = {};
     if (shortList) {
         reverse_fast_batch(spvDescriptorSet0, gl_WorkGroupID, tid, tileIndex, count, codec, storage, accum);
@@ -1081,7 +1068,7 @@ kernel void __ENTRY_NAME__(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [
 
         if (pixel.x < params._m1 && pixel.y < params._m0) {
             const uint index = pixel.y * params._m1 + pixel.x;
-            reverse_write_fullres(spvDescriptorSet0, index, flow, weight, invScale);
+            reverse_write_fullres(spvDescriptorSet0, index, flow, weight, codec.scale);
         }
     }
 

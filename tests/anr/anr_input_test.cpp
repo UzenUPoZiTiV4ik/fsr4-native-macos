@@ -47,5 +47,28 @@ int main(){
     assert(floats[4]==1280&&floats[5]==720);
     assert(dimensions[0]==1280&&dimensions[1]==720&&dimensions[2]==1280&&dimensions[3]==720);
     assert(!memcmp(original,buffer,16)&&!memcmp(original+24,buffer+24,12)&&!memcmp(original+52,buffer+52,156));
+    f.prevNearPlane = .25f;
+    f.prevFarPlane = 400.f;
+    f.farPlane = std::numeric_limits<float>::infinity();
+    f.colorEncoding = 1;
+    f.colorIsSrgbView = 1;
+    f.colorOffsetX = 3;
+    f.colorOffsetY = 5;
+    f.depthOffsetX = 7;
+    f.depthOffsetY = 9;
+    f.motionOffsetX = 11;
+    f.motionOffsetY = 13;
+    assert(!fsr4_anr_frame_reason(&f));
+    fsr4_anr_render_dm_constants(&f, buffer, 1);
+    memcpy(floats, buffer, sizeof floats);
+    assert(floats[0] == .25f && floats[1] == 400.f && floats[2] == .1f && floats[3] == 0.f);
+    memcpy(&flags, buffer + 32, 4);
+    assert(flags == (1u | 2u | 32u | 128u | 256u));
+    const uint32_t offsets[] = {3, 5, 7, 9, 11, 13};
+    assert(!memcmp(buffer + 52, offsets, sizeof offsets));
+    f.farPlane = -std::numeric_limits<float>::infinity();
+    assert(fsr4_anr_frame_reason(&f));
+    f.farPlane = std::numeric_limits<float>::quiet_NaN();
+    assert(fsr4_anr_frame_reason(&f));
     puts("ANR frame ABI/input checks passed");
 }

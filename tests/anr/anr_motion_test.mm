@@ -120,6 +120,9 @@ int main(int argc,char **argv){@autoreleasepool{try{
             printf("%s %s render=%ux%u dx=%.0f frame=%u expected=%.2f best=%.2f rmse=%.3f\n",m4?"Metal4":"Metal3",mode,rw,rh,dx,n,expected,bestPosition,best);
             if(!strcmp(mode,"anr")||is3x){
                 Fsr4AnrStatus s={};fsr4_anr_get_status(&s);need(s.active,"ANR fell back in moving-frame test");
+                // dx is in output pixels; the vector texture contains render-grid
+                // displacement. Absolute subpixel camera jitter is not MV drift.
+                need(fabsf(s.anrMotionScaleX - float(w) / rw) < 1.e-5f, "render-grid motion scale changed");
                 need(fabsf(bestPosition-expected)<.5f,"ANR temporal position mismatch");
                 need(best<2.5,"ANR synthetic moving-frame quality regressed");
             }

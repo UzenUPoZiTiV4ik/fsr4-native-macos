@@ -7,7 +7,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define FSR4_ANR_FG_ABI 1u
+#define FSR4_ANR_FG_ABI 2u
 // No changes to the existing SR frame ABI. FG has its own settings/status.
 typedef struct Fsr4AnrFrame {
     uint32_t structSize, abiVersion;
@@ -21,7 +21,23 @@ typedef struct Fsr4AnrFrame {
     int reset, depthReversed, uiComposited;
     // 0 = linear HDR, 1 = SDR code values, 2 = PQ10 code values.
     int colorEncoding;
+    int colorIsSrgbView, outputIsSrgbView, uiIsSrgbView;
+    uint32_t colorOffsetX, colorOffsetY, depthOffsetX, depthOffsetY;
+    uint32_t motionOffsetX, motionOffsetY, outputOffsetX, outputOffsetY;
+    float prevNearPlane, prevFarPlane;
 } Fsr4AnrFrame;
+
+// Host mirror of AnrConvert in the helper metallib (also used by GPU tests).
+typedef struct Fsr4AnrConvert {
+    uint32_t width, height, rw, rh, encoding, reversed;
+    float whiteNits;
+    uint32_t uiMode;
+    float uiNoiseFloor;
+    uint32_t colorSrgb, outputSrgb, uiSrgb;
+    uint32_t colorX, colorY, depthX, depthY, motionX, motionY, outputX, outputY;
+    uint32_t historyValid, lumaParity;
+    float motionScaleX, motionScaleY, qMax;
+} Fsr4AnrConvert;
 typedef enum Fsr4AnrUIMode {
     FSR4_ANR_UI_NONE=0, FSR4_ANR_UI_OVERLAY=1, FSR4_ANR_UI_PRECOMPOSITED=2
 } Fsr4AnrUIMode;
@@ -50,6 +66,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame);
 void fsr4_anr_invalidate_owner(void *device,void *owner);
 void fsr4_anr_release_owner(void *device,void *owner);
 void fsr4_anr_get_status(Fsr4AnrStatus *out);
+uint64_t fsr4_anr_scene_cuts(void);
 void fsr4_anr_set_inactive(const char *reason);
 void fsr4_anr_publish_passthrough(void);
 
@@ -68,8 +85,8 @@ static inline const char *fsr4_anr_frame_reason(const Fsr4AnrFrame *f) {
     if(!f->device || !f->commandBuffer || !f->owner || !f->color || !f->depth || !f->motion || !f->output)
         return "ANR: missing FG textures/device/owner";
     if(!f->rw || !f->rh || !f->uw || !f->uh || f->rw>f->uw || f->rh>f->uh)return "ANR: invalid FG geometry";
-    if(!isfinite(f->nearPlane)||f->nearPlane<=0 || !isfinite(f->farPlane)||f->farPlane<=f->nearPlane)
-        return "ANR: finite camera near/far planes required";
+    if (!isfinite(f->nearPlane) || f->nearPlane <= 0 || !(f->farPlane > f->nearPlane))
+        return "ANR: invalid camera near/far planes";
     if(!isfinite(f->motionScaleX)||!isfinite(f->motionScaleY)||!f->motionScaleX||!f->motionScaleY)
         return "ANR: invalid motion scale";
     if(!isfinite(f->jitterX)||!isfinite(f->jitterY)||fabsf(f->jitterX)>.5f||fabsf(f->jitterY)>.5f)
@@ -84,13 +101,21 @@ static inline const char *fsr4_anr_frame_reason(const Fsr4AnrFrame *f) {
 // motion, so flag 128 selects the model's explicit no-matrix path.
 static inline void fsr4_anr_frame_constants(const Fsr4AnrFrame *f,uint8_t out[204],int stateValid) {
     memset(out,0,204);
-    float values[]={f->nearPlane,f->farPlane,f->nearPlane,f->farPlane,
+    const int previous = stateValid && f->prevNearPlane > 0 && f->prevFarPlane > f->prevNearPlane;
+    const float previousFar = previous ? f->prevFarPlane : f->farPlane;
+    float values[]={previous ? f->prevNearPlane : f->nearPlane, isinf(previousFar) ? 0.f : previousFar,
+                    f->nearPlane, isinf(f->farPlane) ? 0.f : f->farPlane,
                     f->motionScaleX*(float)f->uw/f->rw,f->motionScaleY*(float)f->uh/f->rh,
                     f->jitterX,f->jitterY};
     memcpy(out,values,sizeof(values));
-    uint32_t flags=128u|(f->depthReversed?1u:0u)|(stateValid?256u:0u);
+    // MetalFX vectors already map the current pixel to prevColorTexture. Its
+    // absolute camera jitter is not the inter-frame MV correction (bit 16).
+    uint32_t flags = 128u | (f->depthReversed ? 1u : 0u) | (isinf(f->farPlane) ? 2u : 0u)
+        | (f->colorIsSrgbView && f->colorEncoding == 1 ? 32u : 0u) | (stateValid ? 256u : 0u);
     memcpy(out+32,&flags,4);
-    uint32_t sizes[]={f->uw,f->uh,f->uw,f->uh,0,0,0,0,0,0};memcpy(out+36,sizes,sizeof(sizes));
+    uint32_t sizes[] = {f->uw, f->uh, f->uw, f->uh, f->colorOffsetX, f->colorOffsetY,
+                        f->depthOffsetX, f->depthOffsetY, f->motionOffsetX, f->motionOffsetY};
+    memcpy(out + 36, sizes, sizeof(sizes));
     // Identity camera bases are intentionally ignored by flag 128.
     float camera[]={1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0};
     memcpy(out+76,camera,sizeof(camera));

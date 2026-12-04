@@ -759,18 +759,29 @@ static int replace(id object, id command) {
         fsr4_anr_set_inactive("ANR: distortion texture unsupported");
         return 0;
     }
-    for (const char *name : {"depthContentOffsetX", "depthContentOffsetY", "motionContentOffsetX",
-                             "motionContentOffsetY", "outputOffsetX", "outputOffsetY"}) {
-        if (optionalExtent(object, name)) {
-            fsr4_anr_set_inactive("ANR: FG subrect offsets unsupported");
-            return 0;
-        }
-    }
     if (selectedMode.load(std::memory_order_acquire) == 2 && fg.colorTexture.device) {
         ensurePresentHooks(fg.colorTexture.device, command);
         retireCompletedM4SlotsForDevice(fg.colorTexture.device);
     }
     Fsr4AnrFrame f = {};
+    auto offset = [&](const char *name) {
+        // Saturate rather than narrowing an invalid NSUInteger into a valid rect.
+        return (uint32_t)MIN(optionalExtent(object, name), (NSUInteger)UINT32_MAX);
+    };
+    f.colorOffsetX = offset("colorContentOffsetX");
+    f.colorOffsetY = offset("colorContentOffsetY");
+    f.depthOffsetX = offset("depthContentOffsetX");
+    f.depthOffsetY = offset("depthContentOffsetY");
+    f.motionOffsetX = offset("motionContentOffsetX");
+    f.motionOffsetY = offset("motionContentOffsetY");
+    f.outputOffsetX = offset("outputOffsetX");
+    f.outputOffsetY = offset("outputOffsetY");
+    auto srgbView = [](MTLPixelFormat fmt) {
+        return fmt == MTLPixelFormatBGRA8Unorm_sRGB || fmt == MTLPixelFormatRGBA8Unorm_sRGB;
+    };
+    f.colorIsSrgbView = srgbView(fg.colorTexture.pixelFormat);
+    f.outputIsSrgbView = srgbView(fg.outputTexture.pixelFormat);
+    f.uiIsSrgbView = srgbView(fg.uiTexture.pixelFormat);
     f.structSize = sizeof(f);
     f.abiVersion = FSR4_ANR_FG_ABI;
     f.owner = (__bridge void *)object;
@@ -802,16 +813,23 @@ static int replace(id object, id command) {
     f.deltaTime = fg.deltaTime;
     f.reset = fg.shouldResetHistory;
     f.depthReversed = fg.isDepthReversed;
-    if (fg.colorTexture.pixelFormat != fg.outputTexture.pixelFormat) {
+    auto byteColor = [&](MTLPixelFormat fmt) {
+        return srgbView(fmt) || fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatBGRA8Unorm;
+    };
+    MTLPixelFormat inputFormat = fg.colorTexture.pixelFormat;
+    MTLPixelFormat format = fg.outputTexture.pixelFormat;
+    // Only the precomposited adapter can determine a float hudless input's
+    // transfer function from the backbuffer. Keep ambiguous mixtures out.
+    bool matchedHudless = f.ui && f.uiComposited && inputFormat == MTLPixelFormatRGBA16Float
+        && (byteColor(format) || format == MTLPixelFormatRGB10A2Unorm);
+    if (inputFormat != format && !(byteColor(inputFormat) && byteColor(format)) && !matchedHudless) {
         fsr4_anr_set_inactive("ANR: input/output color formats differ");
         return 0;
     }
-    MTLPixelFormat format = fg.colorTexture.pixelFormat;
     if (format == MTLPixelFormatRGB10A2Unorm) f.colorEncoding = 2;
-    else if (format == MTLPixelFormatBGRA8Unorm || format == MTLPixelFormatRGBA8Unorm) f.colorEncoding = 1;
+    else if (byteColor(format)) f.colorEncoding = 1;
     else if (format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatRGB9E5Float
-             || format == MTLPixelFormatRG11B10Float || format == MTLPixelFormatBGRA8Unorm_sRGB
-             || format == MTLPixelFormatRGBA8Unorm_sRGB) f.colorEncoding = 0;
+             || format == MTLPixelFormatRG11B10Float) f.colorEncoding = 0;
     else {
         fsr4_anr_set_inactive("ANR: color format unsupported");
         return 0;

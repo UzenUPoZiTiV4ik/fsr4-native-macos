@@ -27,19 +27,21 @@ namespace {
 constexpr uint32_t kNativeEncodingBit = 8u;
 constexpr uint32_t kRenderDmBit = 16u;
 
-struct Convert {
-    uint32_t width, height, rw, rh, encoding, reversed;
-    float whiteNits;
-    uint32_t uiMode;
-    float uiNoiseFloor;
-};
-static_assert(sizeof(Convert) == 36, "ANR helper constants ABI");
+using Convert = Fsr4AnrConvert;
+static_assert(sizeof(Convert) == 100, "ANR helper constants ABI");
+
+enum class Helper : unsigned { Import, ImportDM, Match, ConvertHudless, Fit, History, Luma, Decide, Export, Extra, Retire, Count };
+constexpr size_t kHelpers = static_cast<size_t>(Helper::Count);
+constexpr size_t kStatsOffset = 16;
+constexpr size_t kVoteOffset = 48;
+constexpr size_t kCutOffset = 64;
+constexpr size_t kLumaBytes = 2 * 320 * 180 * sizeof(uint16_t);
 
 struct FrameSlot {
     id<MTLBuffer> constants = nil, completion = nil;
-    id<MTL4ArgumentTable> importArgs = nil, exportArgs = nil, exportExtraArgs = nil, retireArgs = nil;
+    id<MTL4ArgumentTable> args[kHelpers] = {};
     id<MTLResidencySet> residency = nil;
-    std::array<uintptr_t, 12> residencyKey = {};
+    std::array<uintptr_t, 17> residencyKey = {};
     id<MTLTexture> extraOutput = nil;
     NSArray *resources = nil;
     id<MTLFence> fence = nil;
@@ -47,6 +49,7 @@ struct FrameSlot {
     bool extraInUse = false;
     uint64_t extraTicket = 0;
     uint64_t uiSequence = 0;
+    bool cutPending = false;
 
     bool finished() const {
         if (!busy) return !extraInUse;
@@ -58,12 +61,17 @@ struct View {
     id<MTLDevice> device = nil;
     std::unique_ptr<anr::Runtime> runtime;
     id<MTLTexture> color = nil, depth = nil, motion = nil, generated = nil;
-    id<MTLComputePipelineState> importPSO = nil, importDmPSO = nil, exportPSO = nil, retirePSO = nil;
+    id<MTLComputePipelineState> pipelines[kHelpers] = {};
+    id<MTLBuffer> fits = nil, uiHistory = nil, slopes = nil, luma = nil, cutCells = nil;
     FrameSlot slots[4];
     unsigned activeSlot = 0, nextSlot = 0;
     uint32_t width = 0, height = 0, rw = 0, rh = 0;
     int encoding = 0;
-    float whiteNits = 203.f;
+    float whiteNits = 80.f;
+    float prevNear = 0.f, prevFar = 0.f;
+    bool prevReversed = false;
+    bool sceneCut = true, uiHistoryValid = false;
+    uint32_t lumaParity = 0;
     bool nativeRenderDm = false;
     MTLPixelFormat outputFormat = MTLPixelFormatInvalid;
     bool history = false, swapPending = false, failed = false;
@@ -136,6 +144,7 @@ struct LiveState {
     uint64_t nextExtraTicket = 1;
     int selectedMode = 0;
     Fsr4AnrStatus status = {};
+    uint64_t sceneCuts = 0;
     std::chrono::steady_clock::time_point lastPublish;
     // runtime_path cache for the current env value. Guarded by mutex.
     RuntimePathCache runtimePath;
@@ -224,7 +233,8 @@ void publish() {
             (unsigned long long)status.primed, (unsigned long long)status.fallbacks,
             uiMode, (unsigned long long)status.uiComposited, (unsigned long long)status.uiOverlay,
             status.colorFormat, status.uiFormat);
-    fprintf(f, "ui_policy=adaptive-residual-v2\nui_samples=%u\nui_raw_changed=%u\nui_soft=%u\nui_opaque=%u\nui_opacity_mean=%.6f\nmotion_scale_x=%.6f\nmotion_scale_y=%.6f\nanr_motion_scale_x=%.6f\nanr_motion_scale_y=%.6f\n",
+    fprintf(f, "scene_cuts=%llu\n", (unsigned long long)state.sceneCuts);
+    fprintf(f, "ui_policy=temporal-tile-fit-vb20\nui_samples=%u\nui_raw_changed=%u\nui_soft=%u\nui_opaque=%u\nui_opacity_mean=%.6f\nmotion_scale_x=%.6f\nmotion_scale_y=%.6f\nanr_motion_scale_x=%.6f\nanr_motion_scale_y=%.6f\n",
             status.uiSamples, status.uiChanged, status.uiSoft, status.uiOpaque,
             status.uiSamples ? double(status.uiOpacitySum) / (4096.0 * status.uiSamples) : 0.0,
             status.motionScaleX, status.motionScaleY, status.anrMotionScaleX, status.anrMotionScaleY);
@@ -320,11 +330,11 @@ std::string runtime_path(uint32_t width, uint32_t height) {
 }
 
 bool ui_format_matches(MTLPixelFormat a, MTLPixelFormat b) {
-    return a == b
-        || ((a == MTLPixelFormatBGRA8Unorm || a == MTLPixelFormatRGBA8Unorm)
-            && (b == MTLPixelFormatBGRA8Unorm || b == MTLPixelFormatRGBA8Unorm))
-        || ((a == MTLPixelFormatBGRA8Unorm_sRGB || a == MTLPixelFormatRGBA8Unorm_sRGB)
-            && (b == MTLPixelFormatBGRA8Unorm_sRGB || b == MTLPixelFormatRGBA8Unorm_sRGB));
+    auto byteColor = [](MTLPixelFormat f) {
+        return f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm
+            || f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
+    };
+    return a == b || (byteColor(a) && byteColor(b));
 }
 
 anr::Encoding pick_v2_encoding(int colorEncoding) {
@@ -346,7 +356,7 @@ MTLPixelFormat internal_color_format(bool isV2, anr::Encoding enc) {
 bool format_matches_v2_native(MTLPixelFormat fmt, anr::Encoding enc) {
     switch (enc) {
         case anr::Encoding::SRGB8:
-            return fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatBGRA8Unorm;
+            return ui_format_matches(fmt, MTLPixelFormatRGBA8Unorm);
         case anr::Encoding::SCRGB16:
             return fmt == MTLPixelFormatRGBA16Float;
         case anr::Encoding::PQ10:
@@ -421,21 +431,38 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
         error = "ANR helpers: " + std::string(metalError.localizedDescription.UTF8String);
         return {};
     }
-    v->importPSO = pipeline(@"anr_import");
-    v->importDmPSO = pipeline(@"anr_import_dm");
-    v->exportPSO = pipeline(@"anr_export");
-    v->retirePSO = pipeline(@"anr_retire", 1);
+    NSString *names[kHelpers] = {@"anr_import", @"anr_import_dm", @"anr_hudless_match", @"anr_hudless_convert",
+        @"anr_ui_fit", @"anr_ui_history", @"anr_cut_luma", @"anr_cut_decide", @"anr_export", @"anr_export", @"anr_retire"};
+    for (unsigned i = 0; i < kHelpers; ++i) {
+        Helper pass = static_cast<Helper>(i);
+        v->pipelines[i] = pass == Helper::Extra ? v->pipelines[(unsigned)Helper::Export]
+            : pipeline(names[i], pass == Helper::Retire ? 1 : pass == Helper::Fit ? 64 : 256);
+        if (!v->pipelines[i]) {
+            error = "ANR helper pipeline unavailable: " + std::string(names[i].UTF8String);
+            return {};
+        }
+    }
+    const char *cuts = getenv("FSR4_ANR_SCENE_CUT");
+    v->sceneCut = v->runtime->is_v2() && (!cuts || strcmp(cuts, "0") != 0);
+    if (v->sceneCut) {
+        v->luma = [v->device newBufferWithLength:kLumaBytes + 4 options:MTLResourceStorageModePrivate];
+        v->cutCells = [v->device newBufferWithLength:540 * 132 * 4 options:MTLResourceStorageModePrivate];
+        if (!v->luma || !v->cutCells) {
+            error = "ANR scene-cut buffer allocation failed";
+            return {};
+        }
+    }
 
     const MTLPixelFormat colorFmt = internal_color_format(v->runtime->is_v2(), v->runtime->encoding());
     v->color = tex(v->device, colorFmt, f.uw, f.uh);
     v->generated = tex(v->device, colorFmt, f.uw, f.uh);
-    if (!v->importPSO || !v->exportPSO || !v->retirePSO || !v->color || !v->generated) {
+    if (!v->color || !v->generated) {
         error = "ANR view allocation failed";
         return {};
     }
 
     for (auto &slot : v->slots) {
-        slot.constants = [v->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        slot.constants = [v->device newBufferWithLength:512 options:MTLResourceStorageModeShared];
         slot.completion = [v->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
         if (!slot.constants || !slot.completion) {
             error = "ANR frame slot allocation failed";
@@ -443,16 +470,19 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
         }
         *static_cast<uint32_t *>(slot.completion.contents) = 1;
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = 16;
+        rd.initialCapacity = slot.residencyKey.size();
         slot.residency = [v->device newResidencySetWithDescriptor:rd error:&metalError];
         MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
-        td.maxBufferBindCount = 2;
+        td.maxBufferBindCount = 7;
         td.maxTextureBindCount = 6;
-        slot.importArgs = [v->device newArgumentTableWithDescriptor:td error:&metalError];
-        slot.exportArgs = [v->device newArgumentTableWithDescriptor:td error:&metalError];
-        slot.exportExtraArgs = [v->device newArgumentTableWithDescriptor:td error:&metalError];
-        slot.retireArgs = [v->device newArgumentTableWithDescriptor:td error:&metalError];
-        if (!slot.residency || !slot.importArgs || !slot.exportArgs || !slot.exportExtraArgs || !slot.retireArgs) {
+        for (auto &args : slot.args) {
+            args = [v->device newArgumentTableWithDescriptor:td error:&metalError];
+            if (!args) {
+                error = "ANR helper argument table allocation failed";
+                return {};
+            }
+        }
+        if (!slot.residency) {
             error = "ANR argument/residency allocation failed";
             return {};
         }
@@ -460,9 +490,20 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
     return v;
 }
 
+void harvest_cuts(View &v) {
+    for (auto &slot : v.slots) {
+        if (!slot.cutPending || __atomic_load_n((uint32_t *)slot.completion.contents, __ATOMIC_ACQUIRE) != 1) continue;
+        uint32_t cut;
+        memcpy(&cut, (const uint8_t *)slot.completion.contents + kCutOffset, sizeof cut);
+        live_state().sceneCuts += cut != 0u;
+        slot.cutPending = false;
+    }
+}
+
 void collect() {
     auto &retired = live_state().retired;
     for (auto it = retired.begin(); it != retired.end();) {
+        harvest_cuts(**it);
         if ((*it)->finished()) it = retired.erase(it);
         else ++it;
     }
@@ -490,82 +531,145 @@ float ui_noise_floor(MTLPixelFormat format) {
         return 2.5f / 255.f;
     }
     if (format == MTLPixelFormatRGB10A2Unorm) return 2.5f / 1023.f;
-    return 1.e-4f;
+    // Half-float (10-bit mantissa) has 1 ULP = 1/1024 at 1.0; use 2.5 ULP so FP16 quantization
+    // between clean and composited surfaces is not misclassified as active HUD.
+    return 2.5f / 1024.f;
 }
 
-// In a 1:1 or 2:1 grid every sample is far from a texel boundary. A single
-// exact exponent shift also commutes with rounded motion multiplication (for
-// ordinary finite scales and the RG16F values produced by the old helper).
-bool exact_render_axis(uint32_t output, uint32_t render, float scale) {
-    if (output == render) return scale * float(output) / float(render) == scale;
-    if (output != 2 * render || std::abs(scale) < 1.e-8f || std::abs(scale) > 1.e8f) return false;
-    return scale * float(output) / float(render) == 2.f * scale;
+bool depth_format(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatR32Float:
+        case MTLPixelFormatR16Float:
+        case MTLPixelFormatR16Unorm:
+        case MTLPixelFormatDepth16Unorm:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        case MTLPixelFormatDepth24Unorm_Stencil8: // Still exposed on Intel Macs.
+#pragma clang diagnostic pop
+        case MTLPixelFormatDepth32Float:
+        case MTLPixelFormatDepth32Float_Stencil8: return true;
+        default: return false;
+    }
 }
 
-// which: 0 = anr_import, 1 = anr_export (primary), 2 = anr_retire, 3 = anr_import_dm, 4 = anr_export (extra 3x)
-void encode_helper(View &v, id encoder, bool metal4, int which,
-                   id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion,
-                   id<MTLTexture> output, id<MTLTexture> ui = nil) {
-    auto &slot = v.slots[v.activeSlot];
-    const bool isImport = (which == 0 || which == 3);
-    const bool isExport = (which == 1 || which == 4);
-    const bool isRetire = (which == 2);
-    id<MTLComputePipelineState> pso = which == 0 ? v.importPSO
-                                    : which == 3 ? (v.importDmPSO ?: v.importPSO)
-                                    : isExport ? v.exportPSO
-                                    : v.retirePSO;
-    const NSUInteger width = which == 3 ? v.depth.width : v.width;
-    const NSUInteger height = which == 3 ? v.depth.height : v.height;
-    const MTLSize groups = isRetire ? MTLSizeMake(1, 1, 1) : MTLSizeMake((width + 15) / 16, (height + 15) / 16, 1);
-    const MTLSize group = isRetire ? MTLSizeMake(1, 1, 1) : MTLSizeMake(16, 16, 1);
+bool contains_rect(id<MTLTexture> texture, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return uint64_t(x) + w <= texture.width && uint64_t(y) + h <= texture.height;
+}
+
+bool ensure_ui_storage(View &v) {
+    const size_t pixels = size_t(v.width) * v.height;
+    const size_t tiles = size_t((v.width + 15) / 16) * ((v.height + 15) / 16);
+    if (!v.fits) v.fits = [v.device newBufferWithLength:tiles * 32 options:MTLResourceStorageModePrivate];
+    if (!v.uiHistory) v.uiHistory = [v.device newBufferWithLength:pixels * 12 + tiles * 32 options:MTLResourceStorageModePrivate];
+    if (!v.slopes) v.slopes = [v.device newBufferWithLength:pixels * 2 options:MTLResourceStorageModePrivate];
+    return v.fits && v.uiHistory && v.slopes;
+}
+
+void helper_barrier(id encoder, bool metal4) {
     if (metal4) {
-        auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
-        id<MTL4ArgumentTable> args = isImport ? slot.importArgs
-                                   : which == 1 ? slot.exportArgs
-                                   : which == 4 ? slot.exportExtraArgs
-                                   : slot.retireArgs;
-        [args setAddress:(isRetire ? slot.completion : slot.constants).gpuAddress atIndex:0];
-        if (isExport) [args setAddress:slot.completion.gpuAddress + 16 atIndex:1];
-        if (isImport) {
-            id<MTLTexture> textures[] = {color, depth, motion, v.color, v.depth, v.motion};
-            for (unsigned i = 0; i < 6; ++i) [args setTexture:textures[i].gpuResourceID atIndex:i];
-        }
-        if (isExport) {
-            id<MTLTexture> textures[] = {v.generated, output, color, ui ?: color};
-            for (unsigned i = 0; i < 4; ++i) [args setTexture:textures[i].gpuResourceID atIndex:i];
-        }
-        [enc setComputePipelineState:pso];
-        [enc setArgumentTable:args];
-        [enc dispatchThreadgroups:groups threadsPerThreadgroup:group];
+        [(id<MTL4ComputeCommandEncoder>)encoder barrierAfterEncoderStages:MTLStageDispatch
+            beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     } else {
-        auto enc = (id<MTLComputeCommandEncoder>)encoder;
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:isRetire ? slot.completion : slot.constants offset:0 atIndex:0];
-        if (isExport) [enc setBuffer:slot.completion offset:16 atIndex:1];
-        if (isImport) {
-            id<MTLTexture> textures[] = {color, depth, motion, v.color, v.depth, v.motion};
-            for (unsigned i = 0; i < 6; ++i) [enc setTexture:textures[i] atIndex:i];
-        }
-        if (isExport) {
-            id<MTLTexture> textures[] = {v.generated, output, color, ui ?: color};
-            for (unsigned i = 0; i < 4; ++i) [enc setTexture:textures[i] atIndex:i];
-        }
-        [enc dispatchThreadgroups:groups threadsPerThreadgroup:group];
+        [(id<MTLComputeCommandEncoder>)encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+    }
+}
+
+void encode_helper(View &v, id encoder, bool metal4, Helper pass,
+                   id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion,
+                   id<MTLTexture> output, id<MTLTexture> ui = nil, id<MTLBuffer> hardFrame = nil) {
+    auto &slot = v.slots[v.activeSlot];
+    auto index = static_cast<unsigned>(pass);
+    auto args = slot.args[index];
+    auto classic = (id<MTLComputeCommandEncoder>)encoder;
+    auto modern = (id<MTL4ComputeCommandEncoder>)encoder;
+    auto buffer = [&](unsigned i, id<MTLBuffer> resource, NSUInteger offset = 0) {
+        if (metal4) [args setAddress:resource.gpuAddress + offset atIndex:i];
+        else [classic setBuffer:resource offset:offset atIndex:i];
+    };
+    auto texture = [&](unsigned i, id<MTLTexture> resource) {
+        if (metal4) [args setTexture:resource.gpuResourceID atIndex:i];
+        else [classic setTexture:resource atIndex:i];
+    };
+    NSUInteger width = v.width;
+    NSUInteger height = v.height;
+    MTLSize threads = MTLSizeMake(16, 16, 1);
+    MTLSize groups = MTLSizeMake((width + 15) / 16, (height + 15) / 16, 1);
+    buffer(0, slot.constants, pass == Helper::Extra ? 256 : 0);
+    switch (pass) {
+        case Helper::Import:
+            texture(0, color);
+            texture(3, v.color);
+            [[fallthrough]];
+        case Helper::ImportDM:
+            texture(1, depth);
+            texture(2, motion);
+            texture(4, v.depth);
+            texture(5, v.motion);
+            if (pass == Helper::ImportDM) groups = MTLSizeMake((v.depth.width + 15) / 16, (v.depth.height + 15) / 16, 1);
+            break;
+        case Helper::Luma:
+            texture(0, color);
+            texture(1, motion);
+            texture(2, ui ?: color);
+            buffer(1, v.luma);
+            buffer(2, v.cutCells);
+            buffer(3, slot.completion, kVoteOffset);
+            groups = MTLSizeMake(30, 18, 1);
+            break;
+        case Helper::Decide:
+            buffer(2, v.cutCells);
+            buffer(3, slot.completion, kCutOffset);
+            buffer(4, hardFrame);
+            buffer(5, v.luma, kLumaBytes);
+            groups = MTLSizeMake(1, 1, 1);
+            break;
+        case Helper::Retire:
+            buffer(0, slot.completion);
+            groups = threads = MTLSizeMake(1, 1, 1);
+            break;
+        default:
+            texture(2, color);
+            texture(3, ui ?: color);
+            buffer(2, slot.completion, kVoteOffset);
+            if (pass == Helper::Match) groups = MTLSizeMake((width + 63) / 64, (height + 63) / 64, 1);
+            if (pass == Helper::ConvertHudless) texture(4, v.color);
+            if (pass == Helper::Fit || pass == Helper::History) buffer(3, v.fits);
+            if (pass == Helper::Fit) threads = MTLSizeMake(8, 8, 1);
+            if (pass == Helper::History) {
+                buffer(1, slot.completion, kStatsOffset);
+                buffer(4, v.uiHistory);
+            }
+            if (pass == Helper::Export || pass == Helper::Extra) {
+                texture(0, v.generated);
+                texture(1, output);
+            }
+            if (pass == Helper::History || pass == Helper::Export || pass == Helper::Extra) {
+                buffer(5, v.slopes ?: slot.completion);
+                buffer(6, slot.completion, kCutOffset);
+            }
+            break;
+    }
+    if (metal4) {
+        [modern setComputePipelineState:v.pipelines[index]];
+        [modern setArgumentTable:args];
+        [modern dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+    } else {
+        [classic setComputePipelineState:v.pipelines[index]];
+        [classic dispatchThreadgroups:groups threadsPerThreadgroup:threads];
     }
 }
 
 void update_slot_residency(FrameSlot &slot, id<MTLTexture> c, id<MTLTexture> d, id<MTLTexture> m,
                            id<MTLTexture> o, id<MTLTexture> ui, View &v) {
-    id objs[12] = {
-        c, d, m, o, v.color, v.depth, v.motion, v.generated,
-        slot.constants, slot.completion, ui, slot.extraOutput
-    };
-    std::array<uintptr_t, 12> next = {};
-    for (size_t i = 0; i < 12; ++i) next[i] = (uintptr_t)(__bridge void *)objs[i];
+    id objs[] = {c, d, m, o, v.color, v.depth, v.motion, v.generated, slot.constants, slot.completion,
+                 ui, slot.extraOutput, v.fits, v.uiHistory, v.slopes, v.luma, v.cutCells};
+    decltype(slot.residencyKey) next = {};
+    static_assert(sizeof(objs) / sizeof(objs[0]) == std::tuple_size<decltype(next)>::value);
+    for (size_t i = 0; i < next.size(); ++i) next[i] = (uintptr_t)(__bridge void *)objs[i];
     if (slot.residencyKey == next) {
         return;
     }
-    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:12];
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:next.size()];
     [slot.residency removeAllAllocations];
     for (id obj : objs) {
         if (obj) {
@@ -639,7 +743,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             if (!(ui.usage & MTLTextureUsageShaderRead)) {
                 return reject("ANR: UI texture must be shader-readable; keeping MetalFX");
             }
-            if (!ui_format_matches(ui.pixelFormat, color.pixelFormat)) {
+            if (!ui_format_matches(ui.pixelFormat, output.pixelFormat)) {
                 return reject("ANR: UI and scene color formats differ; keeping MetalFX");
             }
             if (ui == output) return reject("ANR: UI aliases FG output; keeping MetalFX");
@@ -648,12 +752,13 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
                 return reject("ANR: separate UI overlay needs an alpha channel; keeping MetalFX");
             }
         }
-        if (color.width != f.uw || color.height != f.uh || output.width != f.uw || output.height != f.uh
-            || depth.width < f.rw || depth.height < f.rh || motion.width < f.rw || motion.height < f.rh) {
+        if (!contains_rect(color, f.colorOffsetX, f.colorOffsetY, f.uw, f.uh)
+            || !contains_rect(output, f.outputOffsetX, f.outputOffsetY, f.uw, f.uh)
+            || !contains_rect(depth, f.depthOffsetX, f.depthOffsetY, f.rw, f.rh)
+            || !contains_rect(motion, f.motionOffsetX, f.motionOffsetY, f.rw, f.rh)) {
             return reject("ANR: unsupported FG texture extent");
         }
-        if (depth.pixelFormat != MTLPixelFormatR32Float && depth.pixelFormat != MTLPixelFormatDepth32Float
-            && depth.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) {
+        if (!depth_format(depth.pixelFormat)) {
             return reject("ANR: depth format unsupported");
         }
         if (motion.pixelFormat != MTLPixelFormatRG16Float && motion.pixelFormat != MTLPixelFormatRG32Float) {
@@ -686,9 +791,10 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         auto &view = views[ownerKey];
         if (view && view->gpu_failed()) return reject("ANR: GPU failure; restart game");
         if (view && (view->directory != directory || view->width != f.uw || view->height != f.uh
-                     || view->encoding != f.colorEncoding || view->rw != f.rw || view->rh != f.rh
+                     || view->encoding != f.colorEncoding
                      || view->outputFormat != output.pixelFormat || view->failed)) {
             if (!view->finished()) retired.push_back(view);
+            else harvest_cuts(*view);
             view.reset();
         }
 
@@ -709,6 +815,8 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         }
 
         View &v = *view;
+        v.rw = f.rw;
+        v.rh = f.rh;
         read_ui_stats(v);
         const auto now = std::chrono::steady_clock::now();
         prune_stale_extras_locked(state, now);
@@ -718,6 +826,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             return reject("ANR: all four frame slots busy; keeping MetalFX");
         }
         auto &slot = v.slots[v.activeSlot];
+        harvest_cuts(v);
         v.runtime->set_frame_slot(v.activeSlot);
 
         const bool isV2 = v.runtime->is_v2();
@@ -738,7 +847,11 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         }
         const bool temporalGap = v.lastFrame.time_since_epoch().count()
             && now - v.lastFrame > std::chrono::milliseconds(500);
-        const bool priming = !v.history || f.reset || temporalGap;
+        // hardFrame has one projection-mode bit for *both* depth planes. A
+        // finite/infinite transition cannot reinterpret the previous samples.
+        const bool projectionChanged = v.history && (std::isinf(v.prevFar) != std::isinf(f.farPlane)
+            || v.prevReversed != bool(f.depthReversed));
+        const bool priming = !v.history || f.reset || temporalGap || projectionChanged;
         v.lastFrame = now;
         if (v.swapPending) {
             v.runtime->swap_history();
@@ -756,23 +869,27 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         const bool uiStats = !priming && status.uiMode == FSR4_ANR_UI_PRECOMPOSITED && now >= v.nextUIStats;
         if (uiStats) v.nextUIStats = now + std::chrono::milliseconds(500);
         slot.uiSequence = uiStats ? ++v.uiSequence : 0;
-        memset((uint8_t *)slot.completion.contents + 16, 0, 5 * sizeof(uint32_t));
+        memset((uint8_t *)slot.completion.contents + kStatsOffset, 0, kCutOffset + 4 - kStatsOffset);
 
         const bool colorNative = isV2
             ? format_matches_v2_native(color.pixelFormat, v.runtime->encoding())
             : (f.colorEncoding == 2 && color.pixelFormat == MTLPixelFormatRGB10A2Unorm);
         const bool fullDm = f.rw == f.uw && f.rh == f.uh;
-        const bool exactGrid = !fullDm && exact_render_axis(f.uw, f.rw, f.motionScaleX)
-            && exact_render_axis(f.uh, f.rh, f.motionScaleY);
-        const bool renderDm = isV2 && !fullDm && (v.nativeRenderDm || exactGrid);
-        // Direct low-res input skips component-wise NaN/Inf cleanup. Make that
-        // opt-in; strict mode keeps the cleanup, even on an exact sampling grid.
-        const bool dmNative = depth.pixelFormat == MTLPixelFormatR32Float
+        const bool renderDm = isV2 && !fullDm;
+        const bool precomposited = status.uiMode == FSR4_ANR_UI_PRECOMPOSITED;
+        if (precomposited && !ensure_ui_storage(v)) return reject("ANR: HUD history allocation failed");
+        // V.B14 cannot consume atlas offsets. Crop in its import pass instead.
+        const bool directColor = colorNative && !precomposited && (isV2 || (!f.colorOffsetX && !f.colorOffsetY));
+        const bool directDM = (isV2 || (!f.depthOffsetX && !f.depthOffsetY && !f.motionOffsetX && !f.motionOffsetY))
+            && depth.pixelFormat == MTLPixelFormatR32Float
             && motion.pixelFormat == MTLPixelFormatRG16Float && (fullDm || (renderDm && v.nativeRenderDm));
-        const bool directImport = colorNative && dmNative;
-        const bool dmOnlyImport = !directImport && isV2 && colorNative && v.importDmPSO != nil;
-        const bool directExport = !ui && colorNative;
-        if (!directImport) {
+        const bool importColor = !directColor && !precomposited;
+        const bool importDM = !directDM || importColor;
+        const bool directExport = !ui && !v.sceneCut && colorNative && !f.outputIsSrgbView
+            && !f.outputOffsetX && !f.outputOffsetY && output.width == f.uw && output.height == f.uh
+            && format_matches_v2_native(output.pixelFormat, v.runtime->encoding());
+        if (!directExport && color == output) return reject("ANR: scene aliases export target");
+        if (importDM) {
             const unsigned dw = renderDm ? f.rw : f.uw;
             const unsigned dh = renderDm ? f.rh : f.uh;
             if (!v.depth || !v.motion || v.depth.width != dw || v.depth.height != dh) {
@@ -787,9 +904,19 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             | (renderDm ? kRenderDmBit : 0u);
         Convert constants = {
             f.uw, f.uh, f.rw, f.rh, helperEncoding, (uint32_t)f.depthReversed, v.whiteNits,
-            (uint32_t)status.uiMode | (uiStats ? 256u : 0u), ui_noise_floor(color.pixelFormat)
+            (uint32_t)status.uiMode | (uiStats ? 256u : 0u), ui_noise_floor(ui ? ui.pixelFormat : color.pixelFormat),
+            (uint32_t)f.colorIsSrgbView, (uint32_t)f.outputIsSrgbView, (uint32_t)f.uiIsSrgbView,
+            f.colorOffsetX, f.colorOffsetY, f.depthOffsetX, f.depthOffsetY, f.motionOffsetX, f.motionOffsetY,
+            f.outputOffsetX, f.outputOffsetY, (priming ? 0u : (2u | (uint32_t)v.uiHistoryValid)), v.lumaParity,
+            f.motionScaleX, f.motionScaleY, ui_format_matches(output.pixelFormat, MTLPixelFormatRGBA8Unorm) ? 255.f :
+                (output.pixelFormat == MTLPixelFormatRGB10A2Unorm ? 1023.f : 0.f)
         };
         memcpy(slot.constants.contents, &constants, sizeof(constants));
+        if (want3x) {
+            constants.outputX = 0;
+            constants.outputY = 0;
+            memcpy((uint8_t *)slot.constants.contents + 256, &constants, sizeof(constants));
+        }
 
         update_slot_residency(slot, color, depth, motion, output, ui, v);
         if (metal4) [(id<MTL4CommandBuffer>)command useResidencySet:slot.residency];
@@ -801,8 +928,19 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         __atomic_store_n((uint32_t *)slot.completion.contents, 0u, __ATOMIC_RELEASE);
         slot.busy = true;
         uint8_t hardFrame[204];
-        if (renderDm) fsr4_anr_render_dm_constants(&f, hardFrame, !priming);
-        else fsr4_anr_frame_constants(&f, hardFrame, !priming);
+        Fsr4AnrFrame pair = f;
+        pair.prevNearPlane = priming ? f.nearPlane : v.prevNear;
+        pair.prevFarPlane = priming ? f.farPlane : v.prevFar;
+        if (!directColor) {
+            pair.colorOffsetX = pair.colorOffsetY = 0;
+            pair.colorIsSrgbView = 0;
+        }
+        if (importDM) {
+            pair.depthOffsetX = pair.depthOffsetY = 0;
+            pair.motionOffsetX = pair.motionOffsetY = 0;
+        }
+        if (renderDm) fsr4_anr_render_dm_constants(&pair, hardFrame, !priming);
+        else fsr4_anr_frame_constants(&pair, hardFrame, !priming);
 
         bool ok = !priming || v.runtime->reset_history(command, metal4, error);
         const unsigned phaseCount = priming ? 0 : (want3x ? 2 : 1);
@@ -811,23 +949,46 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
                                     directExport ? slot.extraOutput : v.generated};
         anr::FrameExtras extras;
         extras.fence = fence;
-        if (!directImport) {
+        if (importDM) {
             extras.import = ^(id enc) {
-                encode_helper(v, enc, metal4, dmOnlyImport ? 3 : 0, color, depth, motion, output);
+                encode_helper(v, enc, metal4, importColor ? Helper::Import : Helper::ImportDM, color, depth, motion, output);
+            };
+        }
+        if (v.sceneCut || precomposited) {
+            extras.beforePair = ^(id enc, id<MTLBuffer> gpuFrame) {
+                auto run = [&](Helper pass) {
+                    encode_helper(v, enc, metal4, pass, color, depth, motion, output, ui, gpuFrame);
+                };
+                if (precomposited) {
+                    run(Helper::Match);
+                    helper_barrier(enc, metal4);
+                }
+                if (v.sceneCut) {
+                    run(Helper::Luma);
+                    helper_barrier(enc, metal4);
+                    run(Helper::Decide);
+                }
+                if (precomposited) {
+                    run(Helper::ConvertHudless);
+                    run(Helper::Fit);
+                    helper_barrier(enc, metal4);
+                    run(Helper::History);
+                }
             };
         }
         if (!directExport) {
             extras.exportPhase = ^(id enc, unsigned phase) {
-                encode_helper(v, enc, metal4, phase ? 4 : 1, color, depth, motion, phase ? slot.extraOutput : output, ui);
+                encode_helper(v, enc, metal4, phase ? Helper::Extra : Helper::Export, color, depth, motion,
+                              phase ? slot.extraOutput : output, ui);
             };
         }
         if (metal4) {
-            extras.retire = ^(id enc) { encode_helper(v, enc, true, 2, nil, nil, nil, nil); };
+            extras.retire = ^(id enc) { encode_helper(v, enc, true, Helper::Retire, nil, nil, nil, nil); };
         }
         if (ok) {
-            id<MTLTexture> pairColor = (directImport || dmOnlyImport) ? color : v.color;
-            id<MTLTexture> pairDepth = directImport ? depth : v.depth;
-            id<MTLTexture> pairMotion = directImport ? motion : v.motion;
+            id<MTLTexture> pairColor = directColor ? color : v.color;
+            id<MTLTexture> pairDepth = importDM ? v.depth : depth;
+            id<MTLTexture> pairMotion = importDM ? v.motion : motion;
             ok = metal4
                 ? v.runtime->encode_frame(command, pairColor, pairDepth, pairMotion, hardFrame, sizeof hardFrame,
                                           phases, targets, phaseCount, error, extras)
@@ -861,6 +1022,12 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         }
 
         v.history = true;
+        v.prevNear = f.nearPlane;
+        v.prevFar = f.farPlane;
+        v.prevReversed = bool(f.depthReversed);
+        v.uiHistoryValid = precomposited;
+        v.lumaParity ^= 1u;
+        slot.cutPending = v.sceneCut;
         v.swapPending = true;
 
         if (encodedExtra) {
@@ -959,6 +1126,7 @@ void fsr4_anr_release_owner(void *device, void *owner) {
     auto it = state.views.find(key(device, owner));
     if (it != state.views.end()) {
         if (it->second && !it->second->finished()) state.retired.push_back(it->second);
+        else if (it->second) harvest_cuts(*it->second);
         state.views.erase(it);
     }
     state.failures.erase(key(device, owner));
@@ -982,6 +1150,7 @@ extern "C" void fsr4_anr_mode_changed(int mode) {
         status.active = 0;
         for (auto &entry : state.views) {
             if (entry.second && !entry.second->finished()) state.retired.push_back(entry.second);
+            else if (entry.second) harvest_cuts(*entry.second);
         }
         state.views.clear();
         state.failures.clear();
@@ -1018,5 +1187,14 @@ void fsr4_anr_get_status(Fsr4AnrStatus *out) {
     if (!out) return;
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
+    for (auto &entry : state.views) if (entry.second) read_ui_stats(*entry.second);
     *out = state.status;
+}
+
+uint64_t fsr4_anr_scene_cuts(void) {
+    auto &state = live_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    for (const auto &entry : state.views) if (entry.second) harvest_cuts(*entry.second);
+    collect();
+    return state.sceneCuts;
 }

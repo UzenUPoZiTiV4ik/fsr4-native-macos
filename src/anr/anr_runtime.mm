@@ -573,6 +573,9 @@ struct Runtime::Impl {
             if (inputColor) m3ReadResources.push_back(inputColor);
             if (inputDepth) m3ReadResources.push_back(inputDepth);
             if (inputMotion) m3ReadResources.push_back(inputMotion);
+            // The decision pass writes a buffer subsequently read through the
+            // network's indirect argument buffers on this same encoder.
+            if (extras.beforePair) m3RWResources.push_back(frameBuffers[frameSlot]);
         }
 
         for (const auto &batch : batches) {
@@ -633,6 +636,10 @@ struct Runtime::Impl {
         if (extras.import) {
             if (!beginDispatch(true, false)) return false;
             extras.import(encoder);
+        }
+        if (extras.beforePair) {
+            if (!beginDispatch(true, false)) return false;
+            extras.beforePair(encoder, frameBuffers[frameSlot]);
         }
 
         for (const Batch &batch : batches) {

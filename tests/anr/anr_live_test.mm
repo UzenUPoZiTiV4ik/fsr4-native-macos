@@ -40,8 +40,10 @@ int main(int argc,char **argv){@autoreleasepool{try{
     MTLFXFrameInterpolatorDescriptor *d=[MTLFXFrameInterpolatorDescriptor new];d.inputWidth=rw;d.inputHeight=rh;d.outputWidth=w;d.outputHeight=h;
     const bool testHdr=getenv("ANR_TEST_HDR")!=nullptr;
     const bool testSdr=!testHdr&&getenv("ANR_TEST_SDR")!=nullptr;
-    MTLPixelFormat colorFormat=testHdr?MTLPixelFormatRGBA16Float:testSdr?MTLPixelFormatRGBA8Unorm:MTLPixelFormatRGB10A2Unorm;
+    const bool testSrgbView = testSdr && !getenv("ANR_TEST_RAW_SDR");
+    MTLPixelFormat colorFormat=testHdr?MTLPixelFormatRGBA16Float:testSrgbView?MTLPixelFormatBGRA8Unorm_sRGB:testSdr?MTLPixelFormatRGBA8Unorm:MTLPixelFormatRGB10A2Unorm;
     setenv("FSR4_ANR_COLOR",testHdr?"linear":testSdr?"srgb":"pq10",1);
+    if (testSrgbView) unsetenv("FSR4_ANR_COLOR"); // Exercise format inference, not the override.
     d.colorTextureFormat=d.outputTextureFormat=d.uiTextureFormat=colorFormat;d.depthTextureFormat=MTLPixelFormatR32Float;d.motionTextureFormat=MTLPixelFormatRG16Float;
     setenv("FSR4_FG","metalfx",1);fsr4_anr_refresh_settings();
     NSError *error=nil;id fg=nil;
@@ -84,6 +86,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     };
     encode();Fsr4AnrStatus s={};fsr4_anr_get_status(&s);need(s.primed==1,"ANR did not prime actual FG hook");
     base.shouldResetHistory=NO;encode();fsr4_anr_get_status(&s);need(s.generated==1&&s.active,"ANR did not replace actual FG hook");
+    if (isV2 && testSrgbView) need(!strcmp(s.encodingName, "srgb8"), "sRGB view selected an HDR network");
     if (argc == 5 && !strcmp(argv[4], "--bench-cpu")) {
         need(!metal4, "CPU benchmark uses the classic MetalFX command encoder");
         constexpr unsigned warmups = 8;
@@ -294,6 +297,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     check.depth=(__bridge void*)z;check.motion=(__bridge void*)mv;check.output=(__bridge void*)out;
     check.rw=rw;check.uw=w;check.rh=rh;check.uh=h;check.nearPlane=.1f;check.farPlane=1000;
     check.motionScaleX=check.motionScaleY=1;check.colorEncoding=testHdr?0:testSdr?1:2;check.uiComposited=1;
+    check.colorIsSrgbView = check.outputIsSrgbView = check.uiIsSrgbView = testSrgbView;
     auto shortUI=texture(device,w/2,h,colorFormat);check.ui=(__bridge void*)shortUI;
     need(fsr4_anr_encode_frame(&check)==0,"UI extent mismatch was accepted");
     fsr4_anr_get_status(&s);need(strstr(s.reason,"UI texture extent/device mismatch"),"UI extent diagnostic missing");
@@ -302,6 +306,96 @@ int main(int argc,char **argv){@autoreleasepool{try{
     auto wrongUI=texture(device,w,h,testSdr?MTLPixelFormatRGB10A2Unorm:MTLPixelFormatBGRA8Unorm);check.ui=(__bridge void*)wrongUI;
     need(fsr4_anr_encode_frame(&check)==0,"UI color format mismatch was accepted");
     fsr4_anr_get_status(&s);need(strstr(s.reason,"UI and scene color formats differ"),"UI format diagnostic missing");
+    if (isV2) {
+        auto submit = [&]() {
+            int accepted;
+            if (metal4) {
+                auto command = [device newCommandBuffer];
+                [allocator reset];
+                [command beginCommandBufferWithAllocator:allocator];
+                check.commandBuffer = (__bridge void *)command;
+                accepted = fsr4_anr_encode_frame(&check);
+                [command endCommandBuffer];
+                [q4 commit:&command count:1];
+                [q4 signalEvent:event value:++token];
+                need([event waitUntilSignaledValue:token timeoutMS:20000], "bridge Metal4 timeout");
+            } else {
+                auto command = [q commandBuffer];
+                check.commandBuffer = (__bridge void *)command;
+                accepted = fsr4_anr_encode_frame(&check);
+                [command commit];
+                [command waitUntilCompleted];
+                need(command.status == MTLCommandBufferStatusCompleted, "bridge Metal3 GPU failure");
+            }
+            return accepted;
+        };
+        // These two images have the same global histogram, but opposite regional
+        // ranks and edge signs. Uniform swatches intentionally do not trip V.B20.
+        std::vector<uint8_t> sceneBytes(size_t(w) * h * bpp);
+        auto scene = [&](bool reverse) {
+            for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+                float level = .1f + .8f * (.6f * float(x) / w + .4f * float(y) / h);
+                if (reverse) level = 1.f - level;
+                auto *bytes = sceneBytes.data() + (size_t(y) * w + x) * bpp;
+                if (testHdr) {
+                    _Float16 v = (_Float16)level;
+                    _Float16 rgba[] = {v, v, v, (_Float16)1};
+                    memcpy(bytes, rgba, sizeof rgba);
+                } else {
+                    uint32_t code = (uint32_t)lroundf(level * (testSdr ? 255 : 1023));
+                    uint32_t rgba = testSdr ? 0xff000000u | code * 0x010101u : 0xc0000000u | code * 0x100401u;
+                    memcpy(bytes, &rgba, 4);
+                }
+            }
+            [c replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:sceneBytes.data() bytesPerRow:w * bpp];
+        };
+        check.ui = nullptr;
+        check.farPlane = INFINITY;
+        check.reset = 1;
+        scene(false);
+        need(submit() == 2, "infinite-far frame failed to prime");
+        fsr4_anr_get_status(&s);
+        uint64_t primed = s.primed;
+        uint64_t cuts = fsr4_anr_scene_cuts();
+        check.reset = 0;
+        check.rw = rw * 2 / 3;
+        check.rh = rh * 3 / 4;
+        check.depthOffsetX = 3;
+        check.motionOffsetY = 2;
+        need(submit() == 1, "DRS plus subrect lost history");
+        fsr4_anr_get_status(&s);
+        need(s.primed == primed && fsr4_anr_scene_cuts() == cuts, "DRS caused a reset/cut");
+        scene(true);
+        need(submit() == 1, "cut frame rejected");
+        need(fsr4_anr_scene_cuts() == cuts + 1, "structured scene cut missed");
+        readOutput();
+        if (!testSrgbView) need(!memcmp(readback.contents, sceneBytes.data(), sceneBytes.size()), "cut did not output the real frame");
+        else {
+            const auto *stored = (const uint8_t *)readback.contents;
+            for (size_t i = 0; i < sceneBytes.size(); ++i) need(abs(int(stored[i]) - sceneBytes[i]) <= 1, "cut sRGB write was double encoded");
+        }
+        MTLPixelFormat depthFormat = MTLPixelFormatDepth16Unorm;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (device.depth24Stencil8PixelFormatSupported) depthFormat = MTLPixelFormatDepth24Unorm_Stencil8;
+#pragma clang diagnostic pop
+        auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:depthFormat width:rw height:rh mipmapped:NO];
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        auto normalizedDepth = [device newTextureWithDescriptor:desc];
+        need(normalizedDepth != nil, "normalized depth unavailable");
+        auto clear = [q commandBuffer];
+        auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.depthAttachment.texture = normalizedDepth;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.depthAttachment.clearDepth = .5;
+        [[clear renderCommandEncoderWithDescriptor:rp] endEncoding];
+        [clear commit];
+        [clear waitUntilCompleted];
+        check.depth = (__bridge void *)normalizedDepth;
+        need(submit() == 1, "normalized depth fell back");
+    }
     fprintf(stdout,"ANR live MetalFX %s hook passed (%ux%u, generated=%llu primed=%llu extra3x=%llu, %u exact HUD pixels, 3 changing UI modes in flight, unsafe UI rejected)\n",
             metal4?"Metal4":"Metal3",w,h,(unsigned long long)s.generated,(unsigned long long)s.primed,(unsigned long long)extra3xCount,hudPixels);
     unlink(preference.c_str());rmdir(preferenceDirectory);

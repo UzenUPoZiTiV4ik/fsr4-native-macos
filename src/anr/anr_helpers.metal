@@ -5,6 +5,10 @@ struct AnrConvert {
     uint width,height,renderWidth,renderHeight;
     uint encoding,depthReversed;float whiteNits;uint uiMode;
     float uiNoiseFloor;
+    uint colorSrgb, outputSrgb, uiSrgb;
+    uint colorX, colorY, depthX, depthY, motionX, motionY, outputX, outputY;
+    uint historyValid, lumaParity;
+    float motionScaleX, motionScaleY, qMax;
 };
 inline float3 pq_encode(float3 linear,float nits) {
     float3 y=max(linear,0.f)*(nits/10000.f);
@@ -32,10 +36,10 @@ inline void import_dm(uint2 gid, constant AnrConvert &p,
     const uint2 size = renderGrid ? uint2(p.renderWidth,p.renderHeight) : uint2(p.width,p.height);
     if (any(gid >= size)) return;
     const uint2 source = renderGrid ? gid : depth_motion_coord(gid,p);
-    float z = depth.read(source).x;
+    float z = depth.read(source + uint2(p.depthX, p.depthY)).x;
     if (!isfinite(z)) z = p.depthReversed ? 0 : 1;
     depthCopy.write(float4(z,0,0,0),gid);
-    float2 mv = motion.read(source).xy;
+    float2 mv = motion.read(source + uint2(p.motionX, p.motionY)).xy;
     mv = select(mv,float2(0),!isfinite(mv));
     motionCopy.write(float4(mv,0,0),gid);
 }
@@ -50,7 +54,8 @@ kernel void anr_import(texture2d<float,access::read> color [[texture(0)]],
     if(gid.x>=p.width||gid.y>=p.height)return;
     const uint enc=p.encoding&3u;
     const bool nativePass=(p.encoding&8u)!=0u;
-    float3 rgb=color.read(gid).rgb;
+    float3 rgb=color.read(gid + uint2(p.colorX, p.colorY)).rgb;
+    if (p.colorSrgb && enc == 1u) rgb = srgb_encode(rgb);
     if(!nativePass){
         if(enc==1u)rgb=srgb_decode(rgb);
         if(enc!=2u)rgb=pq_encode(rgb,p.whiteNits);
@@ -68,66 +73,403 @@ kernel void anr_import_dm(texture2d<float,access::read> depth [[texture(1)]],
     import_dm(gid,p,depth,motion,depthCopy,motionCopy);
 }
 
-kernel void anr_export(texture2d<float,access::read> pq [[texture(0)]],
-                       texture2d<float,access::write> output [[texture(1)]],
-                       texture2d<float,access::read> cleanColor [[texture(2)]],
-                       texture2d<float,access::read> ui [[texture(3)]],
-                       device atomic_uint *uiStats [[buffer(1)]],
-                       constant AnrConvert &p [[buffer(0)]],uint2 gid [[thread_position_in_grid]]) {
-    if(gid.x>=p.width||gid.y>=p.height)return;
-    const uint enc=p.encoding&3u;
-    const bool nativePass=(p.encoding&8u)!=0u;
-    float3 rgb=pq.read(gid).rgb;
-    if(!nativePass&&enc!=2u){rgb=pq_decode(rgb,p.whiteNits);if(enc==1u)rgb=srgb_encode(rgb);}
-    const uint uiMode=p.uiMode&255u;
-    float uiOpacity=0.f,uiDifference=0.f,uiMagnitude=1.f;
-    if(uiMode){
-        float4 hud=ui.read(gid);
-        if(all(isfinite(hud.rgb))&&(uiMode==2||isfinite(hud.a))){
-            if(uiMode==2){
-                // UI contains a complete real frame. A one-bit full-screen
-                // difference (dither, grain, post effects) is NOT an opaque HUD.
-                // Binary changed-pixel copying mixes real and midpoint geometry.
-                float3 clean=cleanColor.read(gid).rgb;
-                if(all(isfinite(clean))){
-                    float3 delta=hud.rgb-clean;
-                    uiDifference=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
-                    // Minimum opacity consistent with a bounded RGB foreground.
-                    // Supports negative wide-gamut scRGB values cleanly via lowerBound <= 0.
-                    float upper=max(1.f,max(max(clean.x,max(clean.y,clean.z)),max(hud.x,max(hud.y,hud.z))));
-                    float lowerBound=min(0.f,min(min(clean.x,min(clean.y,clean.z)),min(hud.x,min(hud.y,hud.z))));
-                    uiMagnitude=max(upper,-lowerBound);
-                    float3 room=select(max(clean-float3(lowerBound),float3(1.e-7f)),
-                                       max(float3(upper)-clean,float3(1.e-7f)),delta>=0.f);
-                    float3 lowerOpacity=abs(delta)/room;
-                    float lower=max(lowerOpacity.x,max(lowerOpacity.y,lowerOpacity.z));
-                    float floor=max(p.uiNoiseFloor,1.e-7f)*uiMagnitude;
-                    float contrast=smoothstep(floor,8.f*floor,uiDifference);
-                    uiOpacity=clamp(lower*1.2f,0.f,1.f)*contrast;
-                    // Reconstruct the overlay residual on the interpolated
-                    // world. Weak effects stay on ANR instead of copying C.
-                    rgb=hud.rgb+(1.f-uiOpacity)*(rgb-clean);
+inline float max_abs(float3 v) {
+    return max3(abs(v.x), abs(v.y), abs(v.z));
+}
+
+inline bool finite_rgb(float3 v) {
+    return all((as_type<uint3>(v) & 0x7f800000u) != 0x7f800000u);
+}
+
+inline float3 clean_rgb(texture2d<float, access::read> color, uint2 pos, constant AnrConvert &p) {
+    float3 raw = color.read(pos + uint2(p.colorX, p.colorY)).rgb;
+    return p.colorSrgb && (p.encoding & 3u) == 1u ? srgb_encode(saturate(raw)) : raw;
+}
+
+inline float4 ui_rgba(texture2d<float, access::read> ui, uint2 pos, constant AnrConvert &p) {
+    float4 hud = ui.read(pos);
+    if (p.uiSrgb && (p.encoding & 3u) == 1u) hud.rgb = srgb_encode(saturate(hud.rgb));
+    return hud;
+}
+
+inline float noise_threshold(float3 hud, constant AnrConvert &p) {
+    return p.uiNoiseFloor * (1.f + max_abs(hud));
+}
+
+inline float3 alternative_transfer(float3 raw, constant AnrConvert &p) {
+    switch (p.encoding & 3u) {
+        case 1u: return srgb_encode(saturate(raw));
+        case 2u: return pq_encode(raw, p.whiteNits);
+        default: return srgb_decode(saturate(raw));
+    }
+}
+
+kernel void anr_hudless_match(constant AnrConvert &p [[buffer(0)]],
+                              device atomic_uint *votes [[buffer(2)]],
+                              texture2d<float, access::read> clean [[texture(2)]],
+                              texture2d<float, access::read> ui [[texture(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint2 pos = gid * 4u + 2u;
+    bool inside = all(pos < uint2(p.width, p.height));
+    uint4 vote = 0;
+    if (inside) {
+        float3 raw = clean_rgb(clean, pos, p);
+        float3 other = alternative_transfer(raw, p);
+        float3 hud = ui_rgba(ui, pos, p).rgb;
+        float floor = noise_threshold(hud, p);
+        bool distinct = max_abs(raw - other) > floor;
+        vote = uint4(1u, distinct, distinct && max_abs(raw - hud) <= floor,
+                     distinct && max_abs(other - hud) <= floor);
+    }
+    vote = simd_sum(vote);
+    if (simd_is_first()) {
+        for (uint i = 0; i < 4; ++i) {
+            if (vote[i]) atomic_fetch_add_explicit(votes + i, vote[i], memory_order_relaxed);
+        }
+    }
+}
+
+inline float3 matched_clean(float3 raw, float3 hud, device const uint *votes, constant AnrConvert &p) {
+    // Only discriminating samples vote. Require real screen support: a few
+    // chance matches inside a HUD must not switch the whole scene's transfer.
+    bool convert = votes[3] > votes[2] && votes[3] > votes[1] / 2u;
+    float3 clean = convert ? alternative_transfer(raw, p) : raw;
+    if (!finite_rgb(clean)) clean = float3(0);
+    clean = p.qMax > 0 ? saturate(clean) : clamp(clean, -65000.f, 65000.f);
+    if (finite_rgb(hud) && max_abs(clean - hud) <= noise_threshold(hud, p)) clean = hud;
+    return p.qMax > 0 ? round(clean * p.qMax) / p.qMax : clean;
+}
+
+kernel void anr_hudless_convert(constant AnrConvert &p [[buffer(0)]], device const uint *votes [[buffer(2)]],
+                                texture2d<float, access::read> color [[texture(2)]],
+                                texture2d<float, access::read> ui [[texture(3)]],
+                                texture2d<float, access::write> dest [[texture(4)]],
+                                uint2 pos [[thread_position_in_grid]]) {
+    if (any(pos >= uint2(p.width, p.height))) return;
+    float3 clean = matched_clean(clean_rgb(color, pos, p), ui_rgba(ui, pos, p).rgb, votes, p);
+    if (!(p.encoding & 8u) && (p.encoding & 3u) != 2u) {
+        clean = pq_encode((p.encoding & 3u) == 1u ? srgb_decode(clean) : clean, p.whiteNits);
+    }
+    dest.write(float4(clean, 1), pos);
+}
+
+struct TileFit {
+    float4 model;
+    float4 confidence;
+};
+
+kernel void anr_ui_fit(constant AnrConvert &p [[buffer(0)]], device const uint *votes [[buffer(2)]],
+                       device TileFit *tiles [[buffer(3)]], texture2d<float, access::read> color [[texture(2)]],
+                       texture2d<float, access::read> ui [[texture(3)]], uint2 tile [[threadgroup_position_in_grid]],
+                       uint2 xy [[thread_position_in_threadgroup]], uint lane [[thread_index_in_threadgroup]],
+                       uint simdWidth [[threads_per_simdgroup]]) {
+    threadgroup float sums[10][8];
+    uint2 pos = tile * 16u + xy * 2u;
+    bool valid = all(pos < uint2(p.width, p.height));
+    float3 hud = 0;
+    float3 clean = 0;
+    if (valid) {
+        hud = ui_rgba(ui, pos, p).rgb;
+        clean = matched_clean(clean_rgb(color, pos, p), hud, votes, p);
+        valid = finite_rgb(hud);
+        hud = valid ? hud - .5f : 0.f;
+        clean = valid ? clean - .5f : 0.f;
+    }
+    float moments[] = {float(valid), hud.x, hud.y, hud.z, clean.x, clean.y, clean.z,
+                       dot(clean, clean), dot(hud, clean), dot(hud, hud)};
+    for (uint i = 0; i < 10; ++i) {
+        float sum = simd_sum(moments[i]);
+        if (simd_is_first()) sums[i][lane / simdWidth] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane) return;
+    for (uint i = 0; i < 10; ++i) {
+        moments[i] = 0;
+        for (uint j = 0; j < (64u + simdWidth - 1u) / simdWidth; ++j) moments[i] += sums[i][j];
+    }
+    float count = max(moments[0], 1.f);
+    float3 sumHud(moments[1], moments[2], moments[3]);
+    float3 sumClean(moments[4], moments[5], moments[6]);
+    float varClean = max(moments[7] - dot(sumClean, sumClean) / count, 0.f);
+    float cov = moments[8] - dot(sumHud, sumClean) / count;
+    float varHud = max(moments[9] - dot(sumHud, sumHud) / count, 0.f);
+    float3 meanHud = sumHud / count + .5f;
+    float3 meanClean = sumClean / count + .5f;
+    float floor = noise_threshold(meanHud, p);
+    float prior = saturate(dot(meanHud, float3(1)) / max(dot(meanClean, float3(1)), 1.e-6f));
+    float regularizer = 3.f * count * floor * floor;
+    float slope = saturate((cov + regularizer * prior) / (varClean + regularizer));
+    float rms = sqrt(max(varHud - 2.f * slope * cov + slope * slope * varClean, 0.f) / (3.f * count));
+    uint index = tile.y * ((p.width + 15u) / 16u) + tile.x;
+    tiles[index].model = float4(slope, meanHud - meanClean * slope);
+    tiles[index].confidence = float4(saturate(2.f - rms / floor), 0, 0, 0);
+}
+
+kernel void anr_ui_history(constant AnrConvert &p [[buffer(0)]], device atomic_uint *stats [[buffer(1)]],
+                           device const uint *votes [[buffer(2)]], device const TileFit *tiles [[buffer(3)]],
+                           device uint *history [[buffer(4)]], device half *slopes [[buffer(5)]],
+                           device const uint &cut [[buffer(6)]], texture2d<float, access::read> color [[texture(2)]],
+                           texture2d<float, access::read> ui [[texture(3)]], uint2 pos [[thread_position_in_grid]],
+                           uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint2 grid = (uint2(p.width, p.height) + 15u) / 16u;
+    uint maskBase = 3u * p.width * p.height + 8u * (tile.y * grid.x + tile.x);
+    threadgroup uint oldMask[8];
+    threadgroup atomic_uint newMask[8];
+    if (lane < 8u) {
+        oldMask[lane] = (p.historyValid & 1u) && !cut ? history[maskBase + lane] : 0u;
+        atomic_store_explicit(newMask + lane, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (all(pos < uint2(p.width, p.height))) {
+        float3 hud = ui_rgba(ui, pos, p).rgb;
+        float3 raw = clean_rgb(color, pos, p);
+        float3 clean = matched_clean(raw, hud, votes, p);
+        uint index = pos.y * p.width + pos.x;
+        float floor = noise_threshold(hud, p);
+        bool active = finite_rgb(hud) && max_abs(clean - hud) > floor;
+        float slope = 1.f;
+        if (active) {
+            uint bit = 1u << (lane % 32u);
+            atomic_fetch_or_explicit(newMask + lane / 32u, bit, memory_order_relaxed);
+            slope = 0.f;
+            device uint *pixel = history + 3u * index;
+            if (oldMask[lane / 32u] & bit) {
+                float2 a = float2(as_type<half2>(pixel[0]));
+                float2 b = float2(as_type<half2>(pixel[1]));
+                float2 c = float2(as_type<half2>(pixel[2]));
+                float3 delta = float3(b.y, c) - clean;
+                float squared = dot(delta, delta);
+                if (squared > 1.e-10f && max_abs(delta) > max(4.f * p.uiNoiseFloor, .02f)) {
+                    slope = saturate(dot(float3(a, b.x) - hud, delta) / squared);
                 }
-            }else{
-                float alpha=clamp(hud.a,0.f,1.f);
-                if(alpha>0.f)rgb=hud.rgb+(1.f-alpha)*rgb;
+            }
+            float2 uv = clamp((float2(pos) + .5f) / 16.f - .5f, 0.f, float2(grid - 1u));
+            uint2 lo = uint2(uv);
+            uint2 hi = min(lo + 1u, grid - 1u);
+            float2 w = uv - float2(lo);
+            TileFit a = tiles[lo.y * grid.x + lo.x];
+            TileFit b = tiles[lo.y * grid.x + hi.x];
+            TileFit c = tiles[hi.y * grid.x + lo.x];
+            TileFit d = tiles[hi.y * grid.x + hi.x];
+            float4 model = mix(mix(a.model, b.model, w.x), mix(c.model, d.model, w.x), w.y);
+            float confidence = mix(mix(a.confidence.x, b.confidence.x, w.x), mix(c.confidence.x, d.confidence.x, w.x), w.y);
+            float residual = max_abs(hud - (model.yzw + model.x * clean));
+            slope = mix(slope, model.x, confidence * saturate(2.f - residual / floor));
+            pixel[0] = as_type<uint>(half2(hud.xy));
+            pixel[1] = as_type<uint>(half2(hud.z, clean.x));
+            pixel[2] = as_type<uint>(half2(clean.yz));
+        }
+        // Negative means bypass entirely (within noise / invalid UI), not a zero-opacity colour grade.
+        slopes[index] = active ? half(slope) : half(-1);
+        if ((p.uiMode & 256u) && !(pos.x & 31u) && !(pos.y & 31u)) {
+            float opacity = 1.f - slope;
+            atomic_fetch_add_explicit(stats, 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(stats + 1, uint(max_abs(raw - hud) > p.uiNoiseFloor), memory_order_relaxed);
+            atomic_fetch_add_explicit(stats + 2, uint(opacity > 0.f && opacity < .999f), memory_order_relaxed);
+            atomic_fetch_add_explicit(stats + 3, uint(opacity >= .999f), memory_order_relaxed);
+            atomic_fetch_add_explicit(stats + 4, uint(round(opacity * 4096.f)), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8u) history[maskBase + lane] = atomic_load_explicit(newMask + lane, memory_order_relaxed);
+}
+
+kernel void anr_export(constant AnrConvert &p [[buffer(0)]], device const uint *votes [[buffer(2)]],
+                       device const half *slopes [[buffer(5)]], device const uint &cut [[buffer(6)]],
+                       texture2d<float, access::read> generated [[texture(0)]],
+                       texture2d<float, access::write> output [[texture(1)]],
+                       texture2d<float, access::read> color [[texture(2)]],
+                       texture2d<float, access::read> ui [[texture(3)]], uint2 pos [[thread_position_in_grid]]) {
+    if (any(pos >= uint2(p.width, p.height))) return;
+    uint enc = p.encoding & 3u;
+    uint mode = p.uiMode & 255u;
+    float3 rgb = generated.read(pos).rgb;
+    if (!(p.encoding & 8u) && enc != 2u) {
+        rgb = pq_decode(rgb, p.whiteNits);
+        if (enc == 1u) rgb = srgb_encode(rgb);
+    }
+    if (cut) rgb = clean_rgb(color, pos, p);
+    if (mode) {
+        float4 hud = ui_rgba(ui, pos, p);
+        if (finite_rgb(hud.rgb)) {
+            if (mode == 2u) {
+                float slope = float(slopes[pos.y * p.width + pos.x]);
+                if (cut) rgb = hud.rgb;
+                else if (slope >= 0.f) {
+                    float3 clean = matched_clean(clean_rgb(color, pos, p), hud.rgb, votes, p);
+                    rgb = hud.rgb + slope * (rgb - clean);
+                    if (!finite_rgb(rgb)) rgb = hud.rgb;
+                }
+            } else if (isfinite(hud.a) && hud.a > 0) {
+                rgb = hud.rgb + (1.f - saturate(hud.a)) * rgb;
             }
         }
     }
-    // Sparse, opt-in samples, requested at most twice per second by the host.
-    // uiStats lives after the completion word, never in the same atomic slot.
-    if(uiMode==2&&(p.uiMode&256u)&&!(gid.x&31u)&&!(gid.y&31u)){
-        atomic_fetch_add_explicit(uiStats+0,1u,memory_order_relaxed);
-        float oldEpsilon=enc==0u?1.e-4f:1.f/4096.f;
-        if(uiDifference>oldEpsilon*uiMagnitude)atomic_fetch_add_explicit(uiStats+1,1u,memory_order_relaxed);
-        if(uiOpacity>0.f&&uiOpacity<.999f)atomic_fetch_add_explicit(uiStats+2,1u,memory_order_relaxed);
-        if(uiOpacity>=.999f)atomic_fetch_add_explicit(uiStats+3,1u,memory_order_relaxed);
-        atomic_fetch_add_explicit(uiStats+4,uint(round(uiOpacity*4096.f)),memory_order_relaxed);
-    }
-    output.write(float4(rgb,1),gid);
+    if (p.qMax > 0.f) rgb = round(saturate(rgb) * p.qMax) / p.qMax;
+    if (p.outputSrgb && enc == 1u) rgb = srgb_decode(rgb);
+    output.write(float4(rgb, 1), pos + uint2(p.outputX, p.outputY));
 }
 kernel void anr_retire(device atomic_uint *done [[buffer(0)]]) {
     atomic_store_explicit(done,1u,memory_order_relaxed);
+}
+
+// Each of the 30x18 groups owns one rectangular patch of the 320x180 luma grid.
+// Per-cell histograms avoid device atomics and a global last-group protocol.
+struct CutCell {
+    uint hist[128];
+    uint sums[2];
+    uint valid;
+    uint padding;
+};
+
+kernel void anr_cut_luma(constant AnrConvert &p [[buffer(0)]], device ushort *luma [[buffer(1)]],
+                         device CutCell *cells [[buffer(2)]], device const uint *votes [[buffer(3)]],
+                         texture2d<float, access::read> color [[texture(0)]], texture2d<float, access::read> ui [[texture(2)]],
+                         texture2d<float, access::read> motion [[texture(1)]], uint2 tile [[threadgroup_position_in_grid]],
+                         uint2 xy [[thread_position_in_threadgroup]], uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[128];
+    threadgroup atomic_uint sums[3];
+    if (lane < 128) atomic_store_explicit(hist + lane, 0u, memory_order_relaxed);
+    if (lane < 3) atomic_store_explicit(sums + lane, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 grid(320, 180);
+    const uint2 groups(30, 18);
+    uint2 pos = tile * grid / groups + xy;
+    uint3 sample = 0;
+    if (all(pos < (tile + 1u) * grid / groups)) {
+        uint2 extent(p.width, p.height);
+        uint2 pixel = ((2u * pos + 1u) * extent) / (2u * grid);
+        float3 rgb = clean_rgb(color, pixel, p);
+        if ((p.uiMode & 255u) == 2u) rgb = matched_clean(rgb, ui_rgba(ui, pixel, p).rgb, votes, p);
+        if (!finite_rgb(rgb)) rgb = 0;
+        const float3 rec709(.2126f, .7152f, .0722f);
+        float light = (p.encoding & 3u) == 0u ? pq_encode(float3(dot(rgb, rec709)), p.whiteNits).x
+                                                : dot(saturate(rgb), rec709);
+        uint current = uint(round(saturate(light) * 65535.f));
+        luma[p.lumaParity * 57600u + pos.y * 320u + pos.x] = ushort(current);
+        if (p.historyValid & 2u) {
+            float2 center = float2(pixel) + .5f;
+            uint2 render(p.renderWidth, p.renderHeight);
+            uint2 mvPixel = min(uint2(center / float2(extent) * float2(render)), render - 1u);
+            float2 mv = motion.read(mvPixel + uint2(p.motionX, p.motionY)).xy * float2(p.motionScaleX, p.motionScaleY);
+            float2 warped = (center + mv * (float2(extent) / float2(render))) * float2(grid) / float2(extent) - .5f;
+            if (all(warped >= 0.f) && all(warped <= float2(grid - 1u))) {
+                uint2 lo = min(uint2(warped), grid - 2u);
+                float2 w = warped - float2(lo);
+                device const ushort *prev = luma + (1u - p.lumaParity) * 57600u + lo.y * 320u + lo.x;
+                float past = mix(mix(float(prev[0]), float(prev[1]), w.x), mix(float(prev[320]), float(prev[321]), w.x), w.y);
+                uint binPrev = min(uint(past * (64.f / 65535.f)), 63u);
+                uint binCur = min(uint(float(current) * (64.f / 65535.f)), 63u);
+                atomic_fetch_add_explicit(hist + binPrev, 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(hist + 64u + binCur, 1u, memory_order_relaxed);
+                sample = uint3(round(past * (1024.f / 65535.f)), round(float(current) * (1024.f / 65535.f)), 1u);
+            }
+        }
+    }
+    sample = simd_sum(sample);
+    if (simd_is_first()) {
+        for (uint i = 0; i < 3; ++i) atomic_fetch_add_explicit(sums + i, sample[i], memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device CutCell &cell = cells[tile.y * 30u + tile.x];
+    if (lane < 128) cell.hist[lane] = atomic_load_explicit(hist + lane, memory_order_relaxed);
+    if (lane < 2) cell.sums[lane] = atomic_load_explicit(sums + lane, memory_order_relaxed);
+    if (!lane) cell.valid = atomic_load_explicit(sums + 2, memory_order_relaxed);
+}
+
+kernel void anr_cut_decide(constant AnrConvert &p [[buffer(0)]], device CutCell *cells [[buffer(2)]],
+                           device uint &cut [[buffer(3)]], device uint *hardFrame [[buffer(4)]],
+                           device uint &previousCut [[buffer(5)]], uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint regional[18][64];
+    threadgroup uint global[2][64];
+    threadgroup float rank[2][64];
+    threadgroup float regionRank[18];
+    threadgroup uint count[18];
+    threadgroup atomic_uint edges[4];
+    if (lane < 4) atomic_store_explicit(edges + lane, 0u, memory_order_relaxed);
+    for (uint i = lane; i < 18u * 64u; i += 256u) {
+        uint region = (i / 64u) % 9u;
+        uint first = region / 3u * 180u + region % 3u * 10u;
+        uint bin = i % 64u + i / 576u * 64u;
+        uint sum = 0u;
+        for (uint y = 0; y < 6u; ++y) {
+            for (uint x = 0; x < 10u; ++x) sum += cells[first + y * 30u + x].hist[bin];
+        }
+        regional[i / 64u][i % 64u] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 128u) {
+        uint sum = 0u;
+        for (uint r = 0; r < 9; ++r) sum += regional[(lane / 64u) * 9u + r][lane % 64u];
+        global[lane / 64u][lane % 64u] = sum;
+    }
+    uint4 flips = 0;
+    for (uint i = lane; i < 540u; i += 256u) {
+        for (uint axis = 0; axis < 2u; ++axis) {
+            if (axis ? i >= 510u : i % 30u == 29u) continue;
+            device const CutCell &a = cells[i];
+            device const CutCell &b = cells[i + (axis ? 30u : 1u)];
+            if (min(a.valid, b.valid) < 32u) continue;
+            float2 delta = float2(b.sums[0], b.sums[1]) / float(b.valid) - float2(a.sums[0], a.sums[1]) / float(a.valid);
+            if (any(abs(delta) > (1024.f * 4.f / 1023.f))) {
+                flips[2u * axis] += uint(sign(delta.x) != sign(delta.y));
+                flips[2u * axis + 1u]++;
+            }
+        }
+    }
+    flips = simd_sum(flips);
+    if (simd_is_first()) {
+        for (uint i = 0; i < 4; ++i) atomic_fetch_add_explicit(edges + i, flips[i], memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 128u) {
+        uint side = lane / 64u;
+        uint bin = lane % 64u;
+        uint total = 0;
+        uint prefix = 0;
+        for (uint b = 0; b < 64; ++b) {
+            total += global[side][b];
+            if (b <= bin) prefix += global[side][b];
+        }
+        rank[side][bin] = (float(prefix) - .5f * global[side][bin]) / max(float(total), 1.f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 18u) {
+        float weighted = 0;
+        uint valid = 0;
+        for (uint b = 0; b < 64; ++b) {
+            weighted += float(regional[lane][b]) * rank[lane / 9u][b];
+            valid += regional[lane][b];
+        }
+        regionRank[lane] = weighted / max(float(valid), 1.f);
+        count[lane] = valid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane) return;
+    float difference = 0;
+    uint regions = 0;
+    uint valid = 0;
+    for (uint r = 0; r < 9; ++r) {
+        if (!count[r]) continue;
+        difference += abs(regionRank[r] - regionRank[9u + r]);
+        valid += count[r];
+        ++regions;
+    }
+    uint peak = 0;
+    for (uint b = 0; b < 64; ++b) peak = max(peak, max(global[0][b], global[1][b]));
+    float gradient = 0;
+    for (uint axis = 0; axis < 2; ++axis) {
+        uint changed = atomic_load_explicit(edges + 2u * axis, memory_order_relaxed);
+        uint total = atomic_load_explicit(edges + 2u * axis + 1u, memory_order_relaxed);
+        gradient += .5f * changed / max(float(total), 1.f);
+    }
+    bool comparable = (p.historyValid & 2u) != 0u;
+    bool structureChanged = difference > .14f * regions && gradient > .40f && peak <= .85f * valid;
+    cut = comparable && (valid < .15f * 57600.f || structureChanged);
+    // V.B20 also invalidates pair state immediately after a cut; only the
+    // cut frame itself bypasses interpolation at export.
+    if (cut || (comparable && previousCut)) hardFrame[8] &= ~256u;
+    previousCut = cut;
 }
 
 // Fullscreen triangle render blit for 3x extra-frame presentation onto any CAMetalDrawable

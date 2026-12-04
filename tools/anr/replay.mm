@@ -264,6 +264,8 @@ int main(int argc, char **argv) {
                 @"release": [NSString stringWithUTF8String:runtime.release_name().c_str()],
                 @"backend": [NSString stringWithUTF8String:runtime.backend_name().c_str()],
                 @"device": device.name,
+                @"mpp_active": @(runtime.mpp_active()),
+                @"supports_apple10": @([device supportsFamily:MTLGPUFamilyApple10]),
                 @"width": @(w),
                 @"height": @(h),
                 @"frames": @(frames),

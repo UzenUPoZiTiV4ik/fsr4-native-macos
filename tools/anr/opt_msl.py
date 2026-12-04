@@ -306,6 +306,131 @@ def trust_half(body, linear):
     threadgroup packed_float3 flowRows[32];
     threadgroup packed_float3 colorRows[32];
 """)
+    if not linear:
+        # _503 unpacks _483 back into the exact quantized channels already in _463.
+        unpack_pat = re.compile(
+            r"uint3 (?P<u1>_\d+);\s+if \((?P<srgb>_\d+)\)\s+\{\s+(?P=u1) = uint3\(_\d+ & 255u.*?else\s+\{\s+(?P=u1) = uint3\(_\d+ & 1023u.*?\}",
+            re.S,
+        )
+        body = unpack_pat.sub(r"uint3 \g<u1> = _463;", body, count=1)
+
+        # Replace loop-invariant reads and divides before emitting hoisted locals.
+        body = body.replace(
+            "(float2(float(_406), float(_410)) + float2(0.5)) / float2(float((*spvDescriptorSet0.m_37)._m21), float((*spvDescriptorSet0.m_37)._m20));",
+            "(float2(float(_406), float(_410)) + float2(0.5)) * float2(_optInvW, _optInvH);",
+        )
+        body = body.replace("float _695 = precise::divide(float((*spvDescriptorSet0.m_37)._m21), float(_354));", "float _695 = _optMvRatioX;")
+        body = body.replace("float _760 = precise::divide(float((*spvDescriptorSet0.m_37)._m20), float(_356));", "float _760 = _optMvRatioY;")
+        body = body.replace("float _802 = as_type<float>((*spvDescriptorSet0.m_3)._m0[2u]);", "float _802 = _optNear;")
+        body = body.replace("float _805 = as_type<float>((*spvDescriptorSet0.m_3)._m0[3u]);", "float _805 = _optFar;")
+        body = body.replace(
+            "float2(as_type<float>((*spvDescriptorSet0.m_3)._m0[4u]), as_type<float>((*spvDescriptorSet0.m_3)._m0[5u]))",
+            "_optMvScale",
+        )
+        body = body.replace(
+            "float2(as_type<float>((*spvDescriptorSet0.m_3)._m0[6u]), as_type<float>((*spvDescriptorSet0.m_3)._m0[7u]))",
+            "_optMvOff",
+        )
+        body = body.replace("(*spvDescriptorSet0.m_3)._m0[8u]", "_optFlags")
+        body = body.replace("precise::divide(_802, _865)", "(_802 / _865)")
+        body = body.replace("precise::divide(_63, _818)", "(_63 / _818)")
+        body = body.replace("precise::divide(_72, _1210)", "(_72 * _optInvW)")
+        body = body.replace("precise::divide(_75, _1259)", "(_75 * _optInvH)")
+        body = body.replace("precise::max", "fast::max").replace("precise::min", "fast::min")
+        body = body.replace(
+            "            uint _377 = 0u;\n            for (;;)",
+            "            const float _optInvW = 1.0f / float((*spvDescriptorSet0.m_37)._m21);\n"
+            "            const float _optInvH = 1.0f / float((*spvDescriptorSet0.m_37)._m20);\n"
+            "            const float _optMvRatioX = float((*spvDescriptorSet0.m_37)._m21) / float(_354);\n"
+            "            const float _optMvRatioY = float((*spvDescriptorSet0.m_37)._m20) / float(_356);\n"
+            "            const uint _optFlags = (*spvDescriptorSet0.m_3)._m0[8u];\n"
+            "            const float _optNear = as_type<float>((*spvDescriptorSet0.m_3)._m0[2u]);\n"
+            "            const float _optFar = as_type<float>((*spvDescriptorSet0.m_3)._m0[3u]);\n"
+            "            const float2 _optMvScale = float2(as_type<float>((*spvDescriptorSet0.m_3)._m0[4u]), as_type<float>((*spvDescriptorSet0.m_3)._m0[5u]));\n"
+            "            const float2 _optMvOff = float2(as_type<float>((*spvDescriptorSet0.m_3)._m0[6u]), as_type<float>((*spvDescriptorSet0.m_3)._m0[7u]));\n"
+            "            uint _377 = 0u;\n            for (;;)",
+            1,
+        )
+
+        # Vectorize the 3 scalar asinh expansions into a single float3 pass.
+        asinh_pat = re.compile(
+            r"float _393 = _392\.x;.*?\(\*spvDescriptorSet0\.m_5\)\._m0\[_387\] = half4\(half3\(float3\(_925, _938, _951\)\), half\(0\.0\)\);",
+            re.S,
+        )
+        asinh_vec = (
+            "float3 _optAbs = abs(_392);\n"
+            "            float3 _optAsinh = copysign(log(_optAbs + sqrt(_optAbs * _optAbs + 1.0f)), _392);\n"
+            "            (*spvDescriptorSet0.m_5)._m0[_387] = half4(half3(_optAsinh), half(0.0));"
+        )
+        body = asinh_pat.sub(asinh_vec, body, count=1)
+
+        # Unroll the 4x4 camera projection matmul and hoist the row/col-major branch.
+        matmul_old = """                spvUnsafeArray<float, 4> _295 = _1305;
+                uint _1308;
+                spvUnsafeArray<float, 4> _296;
+                uint _1307 = 0u;
+                for (;;)
+                {
+                    if (!(_1307 < 4u))
+                    {
+                        break;
+                    }
+                    uint _1333;
+                    if (_1206)
+                    {
+                        _1333 = 4u * _1307;
+                    }
+                    else
+                    {
+                        _1333 = _1307;
+                    }
+                    float _1341;
+                    _1341 = spvFMul(_74, as_type<float>((*spvDescriptorSet0.m_3)._m0[((19u + _1333) * 4u) / 4u]));
+                    float _80;
+                    uint _1344;
+                    uint _1343 = 1u;
+                    for (;;)
+                    {
+                        if (!(_1343 < 4u))
+                        {
+                            break;
+                        }
+                        uint _1359;
+                        if (_1206)
+                        {
+                            _1359 = (4u * _1307) + _1343;
+                        }
+                        else
+                        {
+                            _1359 = (4u * _1343) + _1307;
+                        }
+                        _80 = spvFAdd(_1341, spvFMul(_295[_1343], as_type<float>((*spvDescriptorSet0.m_3)._m0[((19u + _1359) * 4u) / 4u])));
+                        _1344 = _1343 + 1u;
+                        _1341 = _80;
+                        _1343 = _1344;
+                        continue;
+                    }
+                    _296[_1307] = _1341;
+                    _1308 = _1307 + 1u;
+                    _1307 = _1308;
+                    continue;
+                }"""
+        matmul_new = """                const float4 _optV = float4(_1305[0], _1305[1], _1305[2], _1305[3]);
+                const device float *_optM = (const device float *)((*spvDescriptorSet0.m_3)._m0 + 19u);
+                const float4 _optR0 = float4(_optM[0], _optM[1], _optM[2], _optM[3]);
+                const float4 _optR1 = float4(_optM[4], _optM[5], _optM[6], _optM[7]);
+                const float4 _optR2 = float4(_optM[8], _optM[9], _optM[10], _optM[11]);
+                const float4 _optR3 = float4(_optM[12], _optM[13], _optM[14], _optM[15]);
+                float4 _optRes;
+                if (_1206) {
+                    _optRes = float4(dot(_optV, _optR0), dot(_optV, _optR1), dot(_optV, _optR2), dot(_optV, _optR3));
+                } else {
+                    _optRes = _optV.x * _optR0 + _optV.y * _optR1 + _optV.z * _optR2 + _optV.w * _optR3;
+                }
+                spvUnsafeArray<float, 4> _296 = spvUnsafeArray<float, 4>({ _optRes.x, _optRes.y, _optRes.z, _optRes.w });"""
+        if matmul_old in body:
+            body = body.replace(matmul_old, matmul_new, 1)
+
     first = body.index("        bool2 _2067" if linear else "        bool2 _2057")
     # Bind both translations to the named inputs and outputs of the same tail.
     locals_start = 2059 if linear else 2049
@@ -387,7 +512,8 @@ def pair_inputs(body):
     flags = "((*spvDescriptorSet0.m_15)._m0[_231] & 16u) != 0u"
     body = body.replace(flags, "flag16").replace("float _698 =", f"const bool flag16 = {flags};\n            float _698 =")
     body = body.replace("float _704 = (*spvDescriptorSet0.m_13)._m0[2];", "float _704 = _698;")
-    return body.replace(" - (*spvDescriptorSet0.m_13)._m0[2];", " - _698;").replace("precise::tanh", "fast::tanh")
+    body = body.replace("precise::tanh", "fast::tanh").replace("precise::max", "fast::max")
+    return body.replace(" - (*spvDescriptorSet0.m_13)._m0[2];", " - _698;")
 
 
 def push0(body):

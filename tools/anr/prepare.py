@@ -691,7 +691,17 @@ inline float tg_atomic_add_f32(threadgroup float *ptr, float delta) {
     return head + helper + body
 
 
-def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kernel_key=None, backend="packed"):
+# Kernels whose depth-tie comparisons or scatter-weight accumulation depend on
+# IEEE rounding; the remaining neural/blend kernels stay in default fast-math.
+STRICT_MATH_KERNELS = frozenset({
+    "fg.slang:phase_gather_sil_pd",
+    "gather.slang:bin_blocks",
+    "fg.slang:logdepth_final",
+})
+
+
+def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kernel_key=None, backend="packed",
+                         *, unoptimized=False):
     spv_path = work_dir / (entry_name + ".spv")
     msl_path = work_dir / (entry_name + ".metal")
     air_path = work_dir / (entry_name + ".air")
@@ -712,7 +722,7 @@ def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kern
             "1",
             "--msl-fixed-subgroup-size",
             "32",
-            "--msl-no-readwrite-texture-fences",
+            *([] if unoptimized else ["--msl-no-readwrite-texture-fences"]),
             "--rename-entry-point",
             "main",
             entry_name,
@@ -724,7 +734,9 @@ def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kern
         timeout=60,
     )
 
-    msl_code = strip_optnone_msl(msl_path.read_text())
+    msl_code = msl_path.read_text()
+    if not unoptimized:
+        msl_code = strip_optnone_msl(msl_code)
     # Metal limits threadgroup memory to 32768 bytes. pushpull_tail allocates
     # float2[2752] + float[2752] = 33024 bytes when staging level 0 + coarse levels.
     # Keep level 0 in-place in the L1/L2-cached device buffers (m_4/m_6) and stage
@@ -733,14 +745,18 @@ def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kern
         msl_code = rewrite_pushpull_tail_msl(msl_code)
     if "(threadgroup atomic_float*)" in msl_code:
         msl_code = rewrite_tg_float_atomics_msl(msl_code)
-    msl_code = opt_final_trust.optimize_final_trust_msl(kernel_key, msl_code)
-    msl_code = opt_gather.optimize_gather_msl(kernel_key, msl_code)
-    msl_code = opt_msl.optimize(msl_code, slang_reflection)
+    if not unoptimized:
+        msl_code = opt_final_trust.optimize_final_trust_msl(kernel_key, msl_code)
+        msl_code = opt_gather.optimize_gather_msl(kernel_key, msl_code)
+        msl_code = opt_msl.optimize(msl_code, slang_reflection)
     msl_path.write_text(msl_code)
 
+    metal_flags = ["xcrun", "metal", "-std=metal3.1", "-O2" if unoptimized else "-O3"]
+    if unoptimized or kernel_key in STRICT_MATH_KERNELS:
+        metal_flags.append("-fno-fast-math")
+    metal_flags.extend(["-Wno-sometimes-uninitialized", "-c", str(msl_path), "-o", str(air_path)])
     subprocess.run(
-        ["xcrun", "metal", "-std=metal3.1", "-O3", "-Wno-sometimes-uninitialized",
-         "-c", str(msl_path), "-o", str(air_path)],
+        metal_flags,
         check=True,
         timeout=60,
     )
@@ -887,7 +903,7 @@ def pack_v20_program(program_dict, kernel_uniform_fields):
     }
 
 
-def prepare_v20(addon, output, backend="packed"):
+def prepare_v20(addon, output, backend="packed", *, unoptimized=False):
     if not shutil.which("spirv-cross"):
         raise ValueError("spirv-cross is required to prepare ANR V.B20 Metal shaders")
     if backend not in V20_PROGRAMS:
@@ -937,7 +953,8 @@ def prepare_v20(addon, output, backend="packed"):
             prefix = module.removesuffix(".slang") + "/" + module + "." + entry
             slang_refl = json.loads(kernels_main[prefix + ".json"])
             spv_bytes = kernels_main[prefix + ".spv"]
-            air_path, meta, ufields = translate_spv_kernel(spv_bytes, slang_refl, "k" + str(index), compile_dir, kernel_key, backend)
+            air_path, meta, ufields = translate_spv_kernel(spv_bytes, slang_refl, "k" + str(index), compile_dir,
+                                                         kernel_key, backend, unoptimized=unoptimized)
             return kernel_key, str(air_path), meta, ufields
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -959,12 +976,14 @@ def prepare_v20(addon, output, backend="packed"):
         mpp_kernels = {}
         metallib_mpp_name = None
         conv_key = "conv_mf.slang:conv_packed_m1"
-        overrides = {conv_key: CONV_PACKED_M1_MPP_MSL}
-        if CONV_FUSE_KEY in kernel_meta and supports_fuse_mpp(raw_programs, kernel_uniform_fields[CONV_FUSE_KEY]):
-            overrides[CONV_FUSE_KEY] = CONV_FUSE_MPP_MSL
+        overrides = {}
+        if not unoptimized and backend == "packed":
+            overrides[conv_key] = CONV_PACKED_M1_MPP_MSL
+            if CONV_FUSE_KEY in kernel_meta and supports_fuse_mpp(raw_programs, kernel_uniform_fields[CONV_FUSE_KEY]):
+                overrides[CONV_FUSE_KEY] = CONV_FUSE_MPP_MSL
         mpp_objects = []
         for key, shader in overrides.items():
-            if backend != "packed" or key not in kernel_meta:
+            if key not in kernel_meta:
                 continue
             mpp_entry = kernel_meta[key]["entry"] + "_mpp"
             mpp_src = compile_dir / (mpp_entry + ".metal")
@@ -1000,6 +1019,7 @@ def prepare_v20(addon, output, backend="packed"):
 
         manifest = {
             "schema": "fsr4_anr_runtime_v2",
+            "oracle": unoptimized,
             "release": V20_RELEASE,
             "backend": backend,
             "checkpoint_id": expected_ckpt,
@@ -1026,6 +1046,7 @@ def prepare_v20(addon, output, backend="packed"):
 
     return {
         "schema": "fsr4_anr_runtime_v2",
+        "oracle": unoptimized,
         "release": V20_RELEASE,
         "backend": backend,
         "output": str(output),
@@ -1137,6 +1158,7 @@ def prepare(kit, headers, output, size="1080p", backend="native"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--addon", type=Path, help="ANR FG-V.B20 addon zip or extracted directory (recommended, any resolution)")
+    parser.add_argument("--oracle", action="store_true", help="preserve the V.B20 SPIR-V translation, except Metal legality fixes")
     parser.add_argument("--kit", type=Path, help="legacy ANR FG-V.B14 macOS test kit directory")
     parser.add_argument("--converter-headers", type=Path, help="Apple converter include directory (legacy --kit only)")
     parser.add_argument("--output", type=Path, required=True)
@@ -1144,10 +1166,12 @@ def main():
     parser.add_argument("--backend", choices=("native", "packed", "dp4a"), default="packed",
                         help="packed (FP16, default for V.B20), dp4a (INT8, V.B20), or native (legacy V.B14)")
     args = parser.parse_args()
+    if args.oracle and not args.addon:
+        parser.error("--oracle requires --addon (V.B20)")
     try:
         if args.addon:
             backend = "packed" if args.backend == "native" else args.backend
-            print(json.dumps(prepare_v20(args.addon, args.output, backend), indent=2))
+            print(json.dumps(prepare_v20(args.addon, args.output, backend, unoptimized=args.oracle), indent=2))
         elif args.kit and args.converter_headers:
             print(json.dumps(prepare(args.kit, args.converter_headers, args.output, args.size, args.backend), indent=2))
         else:

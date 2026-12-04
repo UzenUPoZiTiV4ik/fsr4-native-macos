@@ -36,6 +36,8 @@ struct StageProfile {
 struct FrameExtras {
     id<MTLFence> fence = nil;
     void (^import)(id encoder) = nil;
+    // Synchronous, after CPU upload/import and before the first pair dispatch.
+    void (^beforePair)(id encoder, id<MTLBuffer> hardFrame) = nil;
     void (^exportPhase)(id encoder, unsigned phaseIndex) = nil;
     void (^retire)(id encoder) = nil;
 };
