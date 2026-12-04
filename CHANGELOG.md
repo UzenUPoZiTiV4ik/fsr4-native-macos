@@ -1,5 +1,35 @@
 # Releases
 
+## v4.5 (2026-12-04)
+
+Upgrades **Reduced-Grid Lossy** to **Beta 2** (opt-in **Fast Beta mode** in the
+redesigned **FSR4 Panel**), restores full-grid **Nov 22 Lossy** with
+**Preserve fine details** (`new-look`) as the default quality path for Lossy modes,
+and brings **ANR FG-V.B20** live fidelity, HDR HUD, and gather accuracy fixes.
+[Release notes](docs/releases/v4.5.md).
+
+- **Reduced-Grid Beta 2 (`b4523bd`) & Lossy defaults**: 10-bit `RGB10A2Unorm`
+  FastHistory default (-50% history VRAM), upgraded `U1 + G1/G1H + SMP + UFF`
+  skipped-frame anti-ghosting and bright-spark cleanup with Apple Silicon
+  register/early-out optimizations (`Auto / Full / Light` skip rules), non-linear
+  SDR (`colorspace=1`), Lite Ultra Performance, Native AA Lite with frame skip,
+  and automatic grid coarsening up to 5K (`5760x3240`). Full-grid Nov 22 Lossy
+  is restored as the quality-first default (with `new-look` default-on for Lite
+  Lossy and Nov 22 spark/depth-edge rules for Full `lossy2`), and `compile_fsr412.py`
+  fixes `signed_square()` on sRGB/PQ transfer exponents.
+- **Simplified FSR4 Panel**: plain labels (**Fast Beta mode**, **Preserve fine
+  details**, **Lower VRAM (10-bit)**), one-click segmented buttons for
+  **Frame skip** (`Off | 1 of 4 | 1 of 3 | 1 of 2`) and **Skip quality**
+  (`Auto | High | Fast`), progressive disclosure hiding irrelevant controls, and
+  plain one-line mode hints.
+- **ANR FG-V.B20 live fidelity & gather accuracy**: subrect offsets, `_sRGB` view
+  handling, infinite far planes, previous camera plane tracking, GPU scene-cut
+  detection, `anr_hudless_match` transfer matching, `RGBA16Float` HDR
+  `ui_noise_floor` fix (25/25 UI tests on Metal 3 and Metal 4), `opt_gather.py`
+  accuracy fix + strict-math compilation + `trust_half` hoisting, and new pure
+  SPIR-V GPU oracle `tools/anr/verify_oracle.py` (6/6 PASS, **85.9-89.8 dB**,
+  max **2/1023** on Portable and MPP NAX).
+
 ## v4.4 (2026-12-03)
 
 Introduces **Reduced-Grid Lossy** as the default path for **FSR 4.1.2 Lite Lossy**
