@@ -27,6 +27,8 @@ static_assert(offsetof(RgFinalConstants, motionClampGate) == 48);
 static_assert(offsetof(RgFinalConstants, reset) == 52);
 static_assert(offsetof(RgFinalConstants, jitterCancel) == 56);
 static_assert(offsetof(RgFinalConstants, mvWidth) == 64);
+static_assert(offsetof(RgFinalConstants, historyStoreBias) == 72);
+static_assert(offsetof(RgFinalConstants, skipRuleMask) == 76);
 static_assert(offsetof(RgWarpConstants, mvScale) == 16);
 static_assert(offsetof(RgWarpConstants, jitterCancel) == 24);
 static_assert(offsetof(RgWarpConstants, mvWidth) == 32);
@@ -41,8 +43,9 @@ void check(bool passed, const char *what) {
 void test_settings() {
     const Config cfg;
     check(!cfg.enabled && cfg.gridDiv == 0 && cfg.filterWidth == 0 && cfg.frameSkip == 0, "default settings");
-    check(cfg.depth5Tap && cfg.history5Tap && !cfg.useColorTile, "default sampling");
-    check(kDefaultMotionClampGate == 0.08f, "motion clamp gate");
+    check(cfg.fastHistory && cfg.skipRules == 0, "beta 2 fast history and skip rules defaults");
+    check(cfg.depth5Tap && !cfg.history5Tap && !cfg.useColorTile, "shipping D5/H9 sampling");
+    check(kDefaultMotionClampGate == 0.08f && kFastHistoryStoreBias == 0.00034f, "motion clamp & fast history bias");
 
     auto check_range = [](float min, float mid, float max, auto valid, auto clamp, auto parse) {
         const float below = std::nextafter(min, 0.0f);
@@ -79,6 +82,27 @@ void test_settings() {
         uint32_t result = 3;
         check(!parse_frame_skip(text, result) && result == 3, "bad frame skip parse changed setting");
     }
+
+    for (uint32_t rules : {0u, 1u, 2u}) {
+        check(valid_skip_rules(rules) && sanitize_skip_rules(int(rules)) == rules, "valid skip rules");
+        uint32_t result = 99;
+        check(parse_skip_rules(std::to_string(rules), result) && result == rules, "numeric skip rules parse");
+    }
+    {
+        uint32_t parsed = 99;
+        check(parse_skip_rules("auto", parsed) && parsed == 0u, "auto skip rules");
+        check(parse_skip_rules("full", parsed) && parsed == 1u, "full skip rules");
+        check(parse_skip_rules("light", parsed) && parsed == 2u, "light skip rules");
+        for (const char *bad : {"", "3", "-1", "FULL", "auto ", "other"}) {
+            uint32_t keep = 1u;
+            check(!parse_skip_rules(bad, keep) && keep == 1u, "bad skip rules parse");
+        }
+        check(!valid_skip_rules(3u) && sanitize_skip_rules(9) == 0u && sanitize_skip_rules(-1) == 0u, "invalid skip rules");
+        check(resolve_skip_rule_mask(0u, false) == kSkipRuleFullMask, "auto full mask");
+        check(resolve_skip_rule_mask(0u, true) == kSkipRuleLightMask, "auto light mask");
+        check(resolve_skip_rule_mask(1u, true) == kSkipRuleFullMask, "explicit full mask");
+        check(resolve_skip_rule_mask(2u, false) == kSkipRuleLightMask, "explicit light mask");
+    }
 }
 
 void test_eligibility() {
@@ -88,11 +112,13 @@ void test_eligibility() {
     cfg.enabled = true;
 
     auto reject = [&](uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int colorspace,
-                      bool lite, std::string_view expectedReason, bool lowResMV = true) {
+                      bool lite, std::string_view expectedReason, bool lowResMV = true, uint32_t frameSkip = 0u) {
         const char *reason = nullptr;
-        check(!eligible(rw, rh, ow, oh, colorspace, lite, &reason, lowResMV), "unexpectedly eligible");
+        check(!eligible(rw, rh, ow, oh, colorspace, lite, &reason, lowResMV, frameSkip), "unexpectedly eligible");
         check(reason && reason == expectedReason, "eligibility reason");
-        const Geometry geom = compute(rw, rh, ow, oh, colorspace, lite, cfg, lowResMV);
+        Config local = cfg;
+        local.frameSkip = frameSkip;
+        const Geometry geom = compute(rw, rh, ow, oh, colorspace, lite, local, lowResMV);
         check(!geom.active && geom.netTier == 0 && geom.iw == 0 && geom.ih == 0, "fallback geometry");
         check(geom.fallbackReason == expectedReason, "compute lost fallback reason");
     };
@@ -104,19 +130,30 @@ void test_eligibility() {
     for (bool lite : {false, true}) {
         reject(1280, 720, 1920, 1080, 0, lite, "output-resolution motion vectors", false);
     }
-    reject(960, 540, 1920, 1080, 1, true, "non-linear colorspace");
-    reject(2560, 1440, 5120, 2880, 0, false, "output above 3840x2160");
-    reject(1920, 1080, 3841, 2160, 0, true, "output above 3840x2160");
-    reject(1920, 1080, 3840, 2161, 0, false, "output above 3840x2160");
+    check(eligible(960, 540, 1920, 1080, 1, true), "beta 2 non-linear colorspace eligible");
+    check(eligible(960, 540, 1920, 1080, 1, false), "beta 2 non-linear Full eligible");
+    reject(960, 540, 1920, 1080, 2, true, "non-linear color input (sRGB / PQ)");
+    reject(960, 540, 1920, 1080, 3, false, "non-linear color input (sRGB / PQ)");
+    check(eligible(2560, 1440, 5120, 2880, 0, false), "beta 2 5K output eligible");
+    check(eligible(3840, 2160, 5760, 3240, 0, true), "beta 2 5760x3240 output eligible");
+    reject(1920, 1080, 5761, 3240, 0, true, "output above 5760x3240");
+    reject(1920, 1080, 5760, 3241, 0, false, "output above 5760x3240");
+    reject(1920, 1080, 5760, 3240, 0, true, "Ultra Performance render above 1916x1080");
+    reject(1917, 1080, 5751, 3240, 0, false, "Ultra Performance render above 1916x1080");
 
-    const char *nativeAA = "render size above two thirds of output (native AA)";
-    reject(1400, 788, 1920, 1080, 0, true, nativeAA);
-    reject(1000, 500, 1498, 750, 0, false, nativeAA);
-    reject(1000, 500, 1499, 749, 0, false, nativeAA);
+    const char *betweenNative = "render size between native and two thirds of output";
+    reject(1400, 788, 1920, 1080, 0, true, betweenNative);
+    reject(1000, 500, 1498, 750, 0, false, betweenNative);
+    reject(1000, 500, 1499, 749, 0, false, betweenNative);
     check(eligible(1000, 500, 1499, 750, 0, true), "inclusive 1.499 scale cutoff");
-    reject(640, 360, 1920, 1080, 0, true, "Ultra Performance with Lite model");
-    reject(1000, 500, 2986, 750, 0, true, "Ultra Performance with Lite model");
-    check(eligible(1000, 500, 2985, 750, 0, true), "just below Lite Ultra Performance cutoff");
+
+    reject(1920, 1080, 1920, 1080, 0, false, "native AA with Full model (Lite only)", true, 2u);
+    reject(1920, 1080, 1920, 1080, 0, true, "native AA without frame skip", true, 0u);
+    check(eligible(1920, 1080, 1920, 1080, 0, true, nullptr, true, 2u), "beta 2 native AA Lite with skip");
+    check(eligible(640, 360, 1920, 1080, 0, true), "beta 2 Lite Ultra Performance eligible");
+    check(eligible(1000, 500, 2986, 750, 0, true), "inclusive Lite UP cutoff");
+    check(!compute(1000, 500, 2985, 750, 0, true, cfg).ultraPerformance, "below Lite UP cutoff");
+    check(compute(1000, 500, 2986, 750, 0, true, cfg).ultraPerformance, "inclusive Lite UP flag");
     check(!compute(1000, 500, 2985, 750, 0, false, cfg).ultraPerformance, "below Full UP cutoff");
     check(compute(1000, 500, 2986, 750, 0, false, cfg).ultraPerformance, "inclusive Full UP cutoff");
 }
@@ -134,16 +171,18 @@ void test_geometry() {
     const Case cases[] = {
         {"1080p Lite", 960, 540, 1920, 1080, true, 700, 392, 1400, 784, 1080, 2.75f, 1.2f},
         {"1080p Full", 960, 540, 1920, 1080, false, 640, 360, 1280, 720, 1080, 3.0f, 1.2f},
-        {"1440p Lite", 1280, 720, 2560, 1440, true, 852, 480, 1704, 960, 1080, 3.0f, 1.2f},
-        {"1440p Full", 1280, 720, 2560, 1440, false, 852, 480, 1704, 960, 1080, 3.0f, 1.2f},
+        {"1440p Lite", 1280, 720, 2560, 1440, true, 853, 480, 1706, 960, 1080, 3.0f, 1.2f},
+        {"1440p Full", 1280, 720, 2560, 1440, false, 853, 480, 1706, 960, 1080, 3.0f, 1.2f},
         {"4K Lite", 1920, 1080, 3840, 2160, true, 1280, 720, 2560, 1440, 2160, 3.0f, 1.2f},
         {"4K Full", 1920, 1080, 3840, 2160, false, 1280, 720, 2560, 1440, 2160, 3.0f, 1.2f},
         {"small Lite", 64, 40, 128, 80, true, 48, 28, 96, 56, 1080, 2.75f, 1.2f},
-        {"odd input and output", 273, 151, 551, 307, false, 184, 104, 368, 208, 1080, 3.0f, 1.2f},
+        {"odd input and output", 273, 151, 551, 307, false, 184, 102, 368, 204, 1080, 3.0f, 1.2f},
         {"Steam Deck Lite", 640, 400, 1280, 800, true, 464, 292, 928, 584, 1080, 2.75f, 1.2f},
         {"Full UP", 640, 360, 1920, 1080, false, 640, 360, 1280, 720, 1080, 3.0f, 1.0f, true},
-        {"Full UP rounding", 642, 362, 1920, 1080, false, 644, 364, 1288, 728, 1080, 3.0f, 1.0f, true},
-        {"Full UP height clamp", 10, 16, 32, 24, false, 12, 12, 24, 24, 1080, 3.0f, 1.0f, true},
+        {"Lite UP", 640, 360, 1920, 1080, true, 640, 360, 1280, 720, 1080, 2.75f, 1.0f, true},
+        {"Full UP no rounding", 642, 362, 1920, 1080, false, 642, 362, 1284, 724, 1080, 3.0f, 1.0f, true},
+        {"Full UP no height clamp", 10, 16, 32, 24, false, 10, 16, 20, 32, 1080, 3.0f, 1.0f, true},
+        {"5K Lite", 2560, 1440, 5120, 2880, true, 1707, 960, 3414, 1920, 2160, 3.0f, 1.2f},
     };
     Config cfg;
     cfg.enabled = true;
@@ -152,6 +191,28 @@ void test_geometry() {
         check(geom.active && !*geom.fallbackReason && geom.ultraPerformance == test.up, test.name);
         check(geom.gw == test.gw && geom.gh == test.gh && geom.iw == test.iw && geom.ih == test.ih, test.name);
         check(geom.netTier == test.tier && geom.effectiveDiv == test.div && geom.effectiveKu == test.ku, test.name);
+        check(geom.usePreTonemapped == use_pretonemapped(test.ow, test.oh, test.rw, test.rh), test.name);
+        check(geom.fastHistory && !geom.nonLinear && !geom.nativeAA && !geom.coarsenedAbove4K, test.name);
+    }
+
+    // Beta 2: above-4K coarsening caps gw<=1916, gh<=1080 to fit tier 2160 scratch buffers.
+    {
+        const Geometry maxOut = compute(3840, 2160, 5760, 3240, 0, true, cfg);
+        check(maxOut.active && maxOut.coarsenedAbove4K && maxOut.gw <= 1916 && maxOut.gh <= 1080
+              && maxOut.netTier == 2160 && !maxOut.usePreTonemapped, "5760x3240 coarsening");
+        Config fine = cfg;
+        fine.gridDiv = 2.25f;
+        const Geometry fine5k = compute(2560, 1440, 5120, 2880, 0, false, fine);
+        check(fine5k.active && fine5k.coarsenedAbove4K && fine5k.gw == 1916 && fine5k.gh == 1076
+              && fine5k.netTier == 2160, "5K fine divisor coarsening");
+        Config natCfg = cfg;
+        natCfg.frameSkip = 2;
+        const Geometry nat = compute(1920, 1080, 1920, 1080, 0, true, natCfg);
+        check(nat.active && nat.nativeAA && nat.gw == 768 && nat.gh == 432 && nat.iw == 1536 && nat.ih == 864
+              && nat.netTier == 1080 && nat.effectiveDiv == 2.5f && nat.effectiveKu == 1.2f
+              && !nat.usePreTonemapped, "native AA Lite geometry");
+        const Geometry nl = compute(960, 540, 1920, 1080, 1, true, cfg);
+        check(nl.active && nl.nonLinear && !nl.usePreTonemapped, "non-linear disables pretonemap");
     }
 
     auto tier = [&](uint32_t ow, uint32_t oh) { return compute(ow / 2, oh / 2, ow, oh, 0, false, cfg).netTier; };
@@ -165,13 +226,27 @@ void test_geometry() {
         for (uint32_t ow = 8; ow <= 128; ++ow) {
             for (uint32_t oh = 8; oh <= 80; ++oh) {
                 const Geometry geom = compute(ow / 2, oh / 2, ow, oh, 0, false, cfg);
-                check(geom.active && geom.gw >= 4 && geom.gh >= 4, "small grid minimum");
-                check(geom.gw % 4 == 0 && geom.gh % 4 == 0, "small grid alignment");
+                auto cells = [div](uint32_t size) {
+                    if (div == 3.0f) return (size + 1u) / 3u;
+                    return uint32_t(std::lround(float(size) / div / 4.0f)) * 4u;
+                };
+                check(geom.active && geom.gw == cells(ow) && geom.gh == cells(oh), "upstream grid size");
                 check(geom.iw == geom.gw * 2 && geom.ih == geom.gh * 2, "virtual size");
-                check(geom.iw <= ow && geom.ih <= oh, "rounded grid exceeds output");
             }
         }
     }
+}
+
+void test_pretonemapped() {
+    check(use_pretonemapped(2560, 1440, 1280, 720), "inclusive 1440p / 2x boundary");
+    check(!use_pretonemapped(2561, 1440, 1600, 900), "width above 2560");
+    check(!use_pretonemapped(3840, 2160, 1920, 1080), "4K direct");
+    check(!use_pretonemapped(384, 240, 128, 80), "Ultra Performance direct");
+    check(!use_pretonemapped(1921, 1081, 960, 540), "both axes just over 2x");
+    check(use_pretonemapped(1921, 1080, 960, 540), "only width above 2x");
+    check(use_pretonemapped(1920, 1081, 960, 540), "only height above 2x");
+    check(!use_pretonemapped(1920, 1080, 1920, 1080), "native AA direct");
+    check(!use_pretonemapped(1920, 1080, 960, 540, 1), "non-linear direct");
 }
 
 void test_overrides() {
@@ -226,11 +301,11 @@ void test_frame_skip() {
     check(!on_skip_frame(false, false, 960, 540, 1920, 1080), "unstable exposure must infer");
     check(!on_skip_frame(false, true, 959, 540, 1920, 1080), "render width change must infer");
     check(!on_skip_frame(false, true, 960, 539, 1920, 1080), "render height change must infer");
-    check(!on_skip_frame(false, true, 960, 540, 1921, 1081), "both axes above 2x must infer");
+    check(on_skip_frame(false, true, 960, 540, 1921, 1081), "beta 2 allows skip above 2x");
     check(on_skip_frame(false, true, 960, 540, 1921, 1080), "only width above 2x");
     check(on_skip_frame(false, true, 960, 540, 1920, 1081), "only height above 2x");
     geom.ultraPerformance = true;
-    check(!on_skip_frame(false, true, 960, 540, 1920, 1080), "Ultra Performance must infer");
+    check(on_skip_frame(false, true, 960, 540, 1920, 1080), "beta 2 allows skip in Ultra Performance");
     geom.ultraPerformance = false;
     geom.active = false;
     check(!on_skip_frame(false, true, 960, 540, 1920, 1080), "inactive geometry cannot skip");
@@ -241,6 +316,7 @@ int main() {
     test_settings();
     test_eligibility();
     test_geometry();
+    test_pretonemapped();
     test_overrides();
     test_frame_skip();
     std::puts("Reduced-grid CPU: settings, eligibility, geometry, cadence and ABI passed");

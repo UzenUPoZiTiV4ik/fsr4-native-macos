@@ -146,14 +146,15 @@ void fsr4_live_get_profile(int *profile);
 // FSR 4.1.2 Lite pixelization fix strength 0..1 (panel slider, default 0.5);
 // used only with profile 6.
 void fsr4_live_get_pixelization_strength(float *strength);
-// Experimental new-look preference; only the whole-frame Lite Lossy bridge uses it.
-// Saved as new_look=0|1 in panel.conf; default off. Other engines ignore it.
+// Whole-frame Lite Lossy uses new-look by default. Set new_look=0 in
+// panel.conf to opt out; an explicit FSR4_NEW_LOOK=0|1 takes precedence.
 void fsr4_live_get_new_look(int *enabled);
-// Reduced-grid settings for profiles 4 and 7 (enabled by default; set
-// FSR4_LOSSY_GRID=0 or lossy_grid=0 in panel.conf to restore legacy lossy).
+// Reduced-Grid Beta is opt-in for profiles 4 and 7. FSR4_LOSSY_GRID=0|1
+// takes precedence over the panel's lossy_grid preference.
 // Zero means Auto for divisor/filter and Off for frame skipping.
 void fsr4_live_get_lossy_grid(int *enabled);
 void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_width, int *frame_skip);
+void fsr4_live_get_lossy_grid_beta2(int *fast_history, int *skip_rules);
 void fsr4_live_set_profile(int profile);
 // Model the live bridge encodes: "4.0.2" when FSR4_VERSION=4.0.2 or the
 // profile is 3, "netal" for mode 9, "4.1.2" for INT8 Lite modes 5-8,
@@ -172,14 +173,23 @@ void fsr4_panel_publish(void);
 #include <cstdlib>
 
 // Shared by the live reader and the standalone panel (which does not link
-// the encoder). Reduced-grid lossy is enabled by default unless opted out
-// with FSR4_LOSSY_GRID=0 or lossy_grid=0.
+// the encoder). Prefer the full-grid dll-2026-11-22 Lossy path for image
+// quality. Opt into Reduced-Grid Beta via the panel, lossy_grid=1 or FSR4_LOSSY_GRID=1.
 namespace fsr4_settings {
+inline int environment_flag(const char *name) {
+    const char *value = std::getenv(name);
+    if (value && !strcmp(value, "0")) return 0;
+    if (value && !strcmp(value, "1")) return 1;
+    return -1;
+}
+
 struct LossyGrid {
-    bool enabled = true;
+    bool enabled = false;
     float gridDiv = 0;
     float filterWidth = 0;
     int frameSkip = 0;
+    bool fastHistory = true;
+    int skipRules = 0; // 0 = auto, 1 = full, 2 = light
 
     static float in_range_or_auto(float value, float minimum, float maximum) {
         return value >= minimum && value <= maximum ? value : 0.f;
@@ -199,20 +209,39 @@ struct LossyGrid {
         return fallback;
     }
 
+    static int read_skip_rules(const char *text, int fallback = 0) {
+        if (!text) return fallback;
+        char token[16], trailing;
+        if (std::sscanf(text, " %15s %c", token, &trailing) != 1) return fallback;
+        if (!strcmp(token, "0") || !strcmp(token, "auto")) return 0;
+        if (!strcmp(token, "1") || !strcmp(token, "full")) return 1;
+        if (!strcmp(token, "2") || !strcmp(token, "light")) return 2;
+        return fallback;
+    }
+
     void read(const char *key, const char *value) {
         if (!value) return;
-        if (!strcmp(key, "lossy_grid")) enabled = read_digit(value, "01", 1) == 1;
+        if (!strcmp(key, "lossy_grid")) enabled = read_digit(value, "01", 0) == 1;
         else if (!strcmp(key, "lossy_grid_div")) gridDiv = read_float(value, 2.25f, 3.5f);
         else if (!strcmp(key, "lossy_filter_width")) filterWidth = read_float(value, 1.f, 1.6f);
         else if (!strcmp(key, "lossy_frame_skip")) frameSkip = read_digit(value, "0234", 0);
+        else if (!strcmp(key, "lossy_fast_history")) fastHistory = read_digit(value, "01", 1) == 1;
+        else if (!strcmp(key, "lossy_skip_rules")) skipRules = read_skip_rules(value, 0);
     }
 
-    static LossyGrid from_environment() {
+    static LossyGrid parameters_from_environment() {
         LossyGrid settings;
-        settings.read("lossy_grid", std::getenv("FSR4_LOSSY_GRID"));
         settings.read("lossy_grid_div", std::getenv("FSR4_LOSSY_GRID_DIV"));
         settings.read("lossy_filter_width", std::getenv("FSR4_LOSSY_FILTER_WIDTH"));
         settings.read("lossy_frame_skip", std::getenv("FSR4_LOSSY_FRAME_SKIP"));
+        settings.read("lossy_fast_history", std::getenv("FSR4_LOSSY_FAST_HISTORY"));
+        settings.read("lossy_skip_rules", std::getenv("FSR4_LOSSY_SKIP_RULES"));
+        return settings;
+    }
+
+    static LossyGrid from_environment() {
+        LossyGrid settings = parameters_from_environment();
+        settings.enabled = environment_flag("FSR4_LOSSY_GRID") == 1;
         return settings;
     }
 };

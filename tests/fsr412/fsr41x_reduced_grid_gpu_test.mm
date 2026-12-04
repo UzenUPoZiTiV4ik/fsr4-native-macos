@@ -160,13 +160,18 @@ void check_warp(const Bytes &before, const Bytes &after, unsigned width, unsigne
     }
 }
 
-void cadence_and_quality(GPU &gpu, bool lite) {
-    auto frame = fixture(gpu.device);
+void set_motion_x(Frame &frame, float dx) {
     const auto rw = frame.input.rw;
     const auto rh = frame.input.rh;
     std::vector<_Float16> motion(size_t(rw) * rh * 2, 0);
-    for (size_t i = 0; i < motion.size(); i += 2) motion[i] = 1;
+    for (size_t i = 0; i < motion.size(); i += 2) motion[i] = (_Float16)dx;
     [frame.motion replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:motion.data() bytesPerRow:rw * 4];
+}
+
+void cadence_and_quality(GPU &gpu, bool lite) {
+    auto frame = fixture(gpu.device);
+    const auto rw = frame.input.rw;
+    set_motion_x(frame, 1.0f);
     View baseline;
     auto exact = options(lite);
     exact.reducedGrid.enabled = false;
@@ -229,6 +234,94 @@ void color_tiles(GPU &gpu, bool lite) {
     }
 }
 
+void history_sampling(GPU &gpu, bool lite) {
+    auto frame = fixture(gpu.device);
+    auto defaults = options(lite);
+    auto h9 = defaults;
+    auto h5 = defaults;
+    h9.reducedGrid.history5Tap = false;
+    h5.reducedGrid.history5Tap = true;
+    View defaultView, h9View, h5View;
+    for (unsigned index = 0; index < 2; ++index) {
+        auto baseline = gpu.run(defaultView, frame, defaults, index);
+        auto nine = gpu.run(h9View, frame, h9, index);
+        auto five = gpu.run(h5View, frame, h5, index);
+        require(baseline == nine, "default history is not H9");
+        require((five == nine) == (index == 0), "H5 should diverge only after reset");
+    }
+}
+
+void tiny_feature_motion(GPU &gpu, bool lite) {
+    auto frame = fixture(gpu.device);
+    auto opts = options(lite);
+    opts.reducedGrid.frameSkip = 2;
+    View view;
+    gpu.run(view, frame, opts, 0);
+    auto previous = bench::readback(gpu.queue, view.rgRecurrent[view.rgParity], 4);
+    constexpr float fraction = 1.0f / 64.0f;
+    set_motion_x(frame, 1.0f);
+    frame.input.mvScaleX = fraction * float(frame.input.rw) / float(view.rgIW);
+    gpu.run(view, frame, opts, 1);
+    auto warped = bench::readback(gpu.queue, view.rgRecurrent[view.rgParity], 4);
+    require(view.skippedInference && previous != warped, "sub-deadzone feature warp was discarded");
+    for (size_t i = 0; i < warped.size(); ++i) {
+        const bool lastColumn = (i / 4 + 1) % view.rgIW == 0;
+        const float expected = lastColumn ? 0.0f : previous[i] + fraction * (previous[i + 4] - previous[i]);
+        require(std::abs(warped[i] - expected) <= 1.0f, "incorrect subpixel feature or offscreen border");
+    }
+}
+
+void direct_gradient(GPU &gpu, bool lite) {
+    constexpr uint32_t rw = 128;
+    constexpr uint32_t ow = 320;
+    constexpr uint32_t oh = 192;
+    constexpr float red = 0.678912f;
+    for (bool tile : {false, true}) {
+        Bytes preparedOutput;
+        View view;
+        auto opts = options(lite);
+        opts.reducedGrid.useColorTile = tile;
+        // Removing one render row crosses the 2x threshold without changing
+        // the X gradient, output size, network size or PSO cache owner.
+        for (uint32_t rh : {96u, 95u}) {
+            bool prepared = rh == 96u;
+            auto frame = fixture(gpu.device, rw, rh, ow, oh);
+            frame.color = bench::texture(gpu.device, MTLPixelFormatRGBA32Float, rw, rh);
+            frame.exposure = bench::texture(gpu.device, MTLPixelFormatR32Float, 1, 1);
+            const float exposure = 2.0f;
+            [frame.exposure replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&exposure bytesPerRow:4];
+            frame.input.hasExposureTexture = 1;
+            frame.input.preExposure = 1.5f;
+            std::vector<std::array<float, 4>> colors(size_t(rw) * rh);
+            for (size_t i = 0; i < colors.size(); ++i) {
+                float x = float(i % rw) / float(rw - 1);
+                colors[i] = {red, 0.1f + 0.8f * x, 0.75f - 0.5f * x, 1.0f};
+            }
+            [frame.color replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:colors.data() bytesPerRow:rw * 16];
+            auto output = gpu.run(view, frame, opts, 0);
+            require(view.rgActive && bool(view.rgPreparedColor) == prepared, "wrong final color route");
+            if (lite) require(view.preparedColor.pixelFormat == MTLPixelFormatRGBA32Float, "Lite PRE lost its FP32 input");
+            const float gain = exposure / frame.input.preExposure;
+            float expectedRed = red;
+            if (prepared) {
+                // The texture unit's half conversion need not match a CPU half cast.
+                auto cache = bench::readback(gpu.queue, view.rgPreparedColor, 8, true);
+                expectedRed = (std::exp2(half_at(cache, 0) * 12.2887039185f) - 1.0f) / (150.0f * gain);
+                require(std::abs(expectedRed - red) > 0.0005f, "fixture cannot distinguish the two color paths");
+            }
+            for (size_t i = 0; i < output.size() / 2; i += 4) {
+                float actual = half_at(output, i);
+                if (std::abs(actual - expectedRed) >= 0.0005f) {
+                    throw std::runtime_error(std::string(prepared ? "prepared" : "raw") + " red=" + std::to_string(actual) +
+                        " expected=" + std::to_string(expectedRed) + " pixel=" + std::to_string(i / 4));
+                }
+            }
+            if (prepared) preparedOutput = std::move(output);
+            else require(psnr(output, preparedOutput) > 56.0, "raw/prepared gradient mismatch");
+        }
+    }
+}
+
 void sharpening_and_exposure(GPU &gpu, bool lite) {
     auto frame = fixture(gpu.device);
     frame.input.autoExposure = 1;
@@ -240,7 +333,7 @@ void sharpening_and_exposure(GPU &gpu, bool lite) {
         const auto baseline = gpu.run(plain, frame, opts, index);
         opts.rcas = true;
         const auto result = gpu.run(sharp, frame, opts, index);
-        require(sharp.rgActive && sharp.rcasTemp && sharp.rgFullFrames == index + 1, "RCAS took fallback");
+        require(sharp.rgActive && !sharp.rcasTemp && sharp.rgFullFrames == index + 1, "RG RCAS should reuse history");
         require(result != baseline, "enabling RCAS did not sharpen output");
         const auto data = bench::readback(gpu.queue, sharp.autoExposure, 4);
         std::array<float, 2> exposure;
@@ -268,11 +361,9 @@ void fallback_and_recovery(GPU &gpu, bool lite) {
     step(normal, true, true);
     step(normal, true, false);
     step(fixture(gpu.device, 220, 140), false, true);
-    if (lite) {
-        opts.ultraPerformance = true;
-        step(fixture(gpu.device, 80, 50), false, true);
-        opts.ultraPerformance = false;
-    }
+    opts.colorspace = 2; // sRGB falls back cleanly; non-linear (1) is supported in beta 2.
+    step(normal, false, true);
+    opts.colorspace = 0;
     step(fixture(gpu.device, 128, 80, 256, 160, true), false, true);
     const auto recovered = step(normal, true, true);
     View fresh;
@@ -281,13 +372,169 @@ void fallback_and_recovery(GPU &gpu, bool lite) {
     step(normal, true, false);
 }
 
+void fast_history_and_toggle(GPU &gpu, bool lite) {
+    auto frame = fixture(gpu.device);
+    auto opts10 = options(lite);
+    auto opts16 = options(lite);
+    opts16.reducedGrid.fastHistory = false;
+    View v10, v16, vSwitch;
+    for (unsigned index = 0; index < 4; ++index) {
+        auto out10 = gpu.run(v10, frame, opts10, index);
+        auto out16 = gpu.run(v16, frame, opts16, index);
+        require(v10.rgActive && v10.rgFastHistory && v10.history.pixelFormat == MTLPixelFormatRGB10A2Unorm,
+                "default beta 2 history is not RGB10A2Unorm");
+        require(v16.rgActive && !v16.rgFastHistory && v16.history.pixelFormat == MTLPixelFormatRGBA16Float,
+                "fastHistory=false did not allocate RGBA16Float");
+        const double db = psnr(out10, out16);
+        require(db > 42.0, "10-bit fast history diverged from 16-bit: " + std::to_string(db) + " dB");
+    }
+    // Dynamic 10-bit -> 16-bit -> 10-bit switch must reset and reallocate cleanly.
+    gpu.run(vSwitch, frame, opts10, 0);
+    require(vSwitch.history.pixelFormat == MTLPixelFormatRGB10A2Unorm, "initial fast history format wrong");
+    gpu.run(vSwitch, frame, opts16, 1);
+    require(vSwitch.history.pixelFormat == MTLPixelFormatRGBA16Float && vSwitch.prepared.reset,
+            "fastHistory toggle did not reallocate and reset");
+    gpu.run(vSwitch, frame, opts10, 2);
+    require(vSwitch.history.pixelFormat == MTLPixelFormatRGB10A2Unorm && vSwitch.prepared.reset,
+            "fastHistory re-enable did not reallocate and reset");
+    std::printf("  fast_history: 10-bit vs 16-bit parity + dynamic toggle ok\n");
+}
+
+void beta2_modes_and_rules(GPU &gpu, bool lite) {
+    // 1. Non-linear colorspace (NL) with and without RCAS.
+    {
+        auto frame = fixture(gpu.device);
+        auto opts = options(lite);
+        opts.colorspace = 1;
+        opts.sharpness = 0.4f;
+        View plain, sharp;
+        for (unsigned index = 0; index < 3; ++index) {
+            opts.rcas = false;
+            auto a = gpu.run(plain, frame, opts, index);
+            opts.rcas = true;
+            auto b = gpu.run(sharp, frame, opts, index);
+            require(plain.rgActive && !plain.rgPreparedColor && sharp.rgActive, "NL colorspace fell back or pre-tonemapped");
+            require(a != b, "NL RCAS had no effect");
+        }
+    }
+    // 2. Ultra Performance + frame skip (beta 2 supports Lite UP and UP skipping).
+    {
+        auto frame = fixture(gpu.device, 80, 50, 256, 160);
+        auto opts = options(lite);
+        opts.reducedGrid.frameSkip = 2;
+        View view;
+        for (unsigned index = 0; index < 4; ++index) {
+            gpu.run(view, frame, opts, index);
+            const bool skipNow = (index + 1) % 2 == 0;
+            require(view.rgActive && view.rgIW == 160 && view.rgIH == 100 && view.skippedInference == skipNow,
+                    "UP + skip failed for " + std::string(lite ? "Lite" : "Full"));
+        }
+    }
+    // 3. Native AA: Lite with skip runs RG; Lite without skip and Full fall back.
+    {
+        auto frame = fixture(gpu.device, 160, 100, 160, 100);
+        auto opts = options(lite);
+        opts.reducedGrid.frameSkip = 2;
+        View view;
+        for (unsigned index = 0; index < 3; ++index) {
+            gpu.run(view, frame, opts, index);
+            require(view.rgActive == lite && view.rgNativeAA == lite, "native AA routing mismatch");
+            if (lite) require(view.rgIW == 128 && view.rgIH == 80 && !view.rgPreparedColor, "native AA grid mismatch");
+        }
+        if (lite) {
+            opts.reducedGrid.frameSkip = 0;
+            View noSkip;
+            gpu.run(noSkip, frame, opts, 0);
+            require(!noSkip.rgActive, "native AA without skip did not fall back");
+        }
+    }
+    // 4. Skipped-frame beta 2 rules (U1+G1/G1H ghost fix, SMP particle rule, UF+UFF feature warp).
+    {
+        constexpr unsigned rw = 128, rh = 80, uw = 256, uh = 160;
+        auto makeScene = [&](unsigned fgX0, bool brightSpark) {
+            auto frame = fixture(gpu.device, rw, rh, uw, uh);
+            std::vector<_Float16> col(size_t(rw) * rh * 4, 0);
+            std::vector<float> dep(size_t(rw) * rh, 0.2f); // far background (inverted depth)
+            std::vector<_Float16> mv(size_t(rw) * rh * 2, 0);
+            for (unsigned y = 0; y < rh; ++y) {
+                for (unsigned x = 0; x < rw; ++x) {
+                    const size_t p = size_t(y) * rw + x;
+                    const bool fg = x >= fgX0 && x < fgX0 + 24 && y >= 20 && y < 60;
+                    const bool spark = brightSpark && x >= 10 && x <= 14 && y >= 10 && y <= 14;
+                    float r = fg ? 0.9f : spark ? 3.0f : 0.1f;
+                    float g = fg ? 0.1f : spark ? 3.0f : 0.15f;
+                    float b = fg ? 0.1f : spark ? 3.0f : 0.2f;
+                    col[p * 4 + 0] = (_Float16)r;
+                    col[p * 4 + 1] = (_Float16)g;
+                    col[p * 4 + 2] = (_Float16)b;
+                    col[p * 4 + 3] = (_Float16)1.0f;
+                    if (fg) {
+                        dep[p] = 0.8f; // nearer surface (inverted depth)
+                        mv[p * 2 + 0] = (_Float16)(-10.0f / float(rw)); // moved right by +10 render px
+                    }
+                }
+            }
+            [frame.color replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:col.data() bytesPerRow:rw * 8];
+            [frame.depth replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:dep.data() bytesPerRow:rw * 4];
+            [frame.motion replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:mv.data() bytesPerRow:rw * 4];
+            frame.input.mvScaleX = float(rw);
+            frame.input.mvScaleY = float(rh);
+            return frame;
+        };
+        auto f0 = makeScene(40, false);
+        auto f1 = makeScene(50, true); // occluder moved right 10 px -> [40..50) uncovered; spark appears at [10..14]
+        auto fullOpts = options(lite);
+        fullOpts.reducedGrid.frameSkip = 3; // frame 0 reset, frame 1 seasoned steady heads, frame 2 skipped
+        fullOpts.reducedGrid.skipRules = 1; // Full (ghost + particle)
+        auto lightOpts = fullOpts;
+        lightOpts.reducedGrid.skipRules = 2; // Light (ghost only)
+        View vFull, vLight;
+        gpu.run(vFull, f0, fullOpts, 0);
+        gpu.run(vFull, f0, fullOpts, 1);
+        auto outFull = gpu.run(vFull, f1, fullOpts, 2);
+        gpu.run(vLight, f0, lightOpts, 0);
+        gpu.run(vLight, f0, lightOpts, 1);
+        auto outLight = gpu.run(vLight, f1, lightOpts, 2);
+        require(vFull.skippedInference && vFull.rgSkipRuleMask == fsr41x_rg::kSkipRuleFullMask, "Full skip rules inactive");
+        require(vLight.skippedInference && vLight.rgSkipRuleMask == fsr41x_rg::kSkipRuleLightMask, "Light skip rules inactive");
+        // In the spark patch [22..26, 22..26], Full (SMP) must pull brighter toward the new spark than Light.
+        double fullSpark = 0, lightSpark = 0;
+        for (unsigned y = 22; y <= 26; ++y) for (unsigned x = 22; x <= 26; ++x) {
+            const size_t base = (size_t(y) * uw + x) * 4;
+            fullSpark += half_at(outFull, base);
+            lightSpark += half_at(outLight, base);
+        }
+        require(fullSpark > lightSpark + 0.5, "beta 2 SMP particle rule did not brighten new spark");
+        // In the disoccluded wake [84..96, 50..110], red ghosting must be suppressed near background 0.1.
+        double wakeRed = 0;
+        unsigned wakeN = 0;
+        for (unsigned y = 50; y < 110; ++y) for (unsigned x = 84; x < 96; ++x) {
+            wakeRed += half_at(outFull, (size_t(y) * uw + x) * 4);
+            ++wakeN;
+        }
+        wakeRed /= wakeN;
+        require(wakeRed < 0.25, "beta 2 U1+G1 ghost fix failed to clear disoccluded wake: red=" + std::to_string(wakeRed));
+    }
+    // 5. Above-4K coarsening: 5120x2880 with fine gridDiv=2.25 stays inside tier 2160.
+    if (lite) {
+        auto frame = fixture(gpu.device, 2560, 1440, 5120, 2880);
+        auto opts = options(lite);
+        opts.reducedGrid.gridDiv = 2.25f;
+        View view;
+        gpu.run(view, frame, opts, 0);
+        require(view.rgActive && view.rgCoarsenedAbove4K && view.rgIW <= 3832 && view.rgIH <= 2160,
+                "5K coarsening failed");
+    }
+    std::printf("  beta2 modes: NL+RCAS, UP+skip, NativeAA, U1+G1+SMP+UFF%s ok\n", lite ? ", 5K" : "");
+}
+
 void tier_downshift(GPU &gpu, bool lite) {
     auto frame = fixture(gpu.device, 1504, 846, 2560, 1440);
     View view;
     for (unsigned index = 0; index < 2; ++index) {
         gpu.run(view, frame, options(lite), index);
-        require(view.rgActive && view.rgFullFrames == index + 1 && view.rgIW == 1704 && view.rgIH == 960,
-                "1440p did not use a 1704x960 network");
+        require(view.rgActive && view.rgFullFrames == index + 1 && view.rgIW == 1706 && view.rgIH == 960,
+                "1440p did not use a 1706x960 network");
         require(view.scratch && view.scratch.length > 0 && view.scratch.length < 30'000'000,
                 "1440p exceeded tier 1080 scratch budget");
     }
@@ -304,8 +551,13 @@ int main(int argc, char **argv) {
             backend_parity(gpu, lite);
             cadence_and_quality(gpu, lite);
             color_tiles(gpu, lite);
+            history_sampling(gpu, lite);
+            tiny_feature_motion(gpu, lite);
+            direct_gradient(gpu, lite);
             sharpening_and_exposure(gpu, lite);
             fallback_and_recovery(gpu, lite);
+            fast_history_and_toggle(gpu, lite);
+            beta2_modes_and_rules(gpu, lite);
             tier_downshift(gpu, lite);
         }}
         std::puts("All reduced-grid GPU checks passed");

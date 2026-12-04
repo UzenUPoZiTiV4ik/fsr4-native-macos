@@ -12,7 +12,7 @@ static id<MTLDevice> fsr412_cpu_only_device() { ++deviceQueries; return nil; }
 #undef MTLCreateSystemDefaultDevice
 
 static int selectedProfile = 5;
-static int selectedNewLook = 0;
+static int selectedNewLook = 1;
 extern "C" void fsr4_live_get_new_look(int *enabled) { if (enabled) *enabled = selectedNewLook; }
 extern "C" void fsr4_live_get_lossy_grid(int *enabled) {
     *enabled = fsr4_settings::LossyGrid::from_environment().enabled;
@@ -22,6 +22,11 @@ extern "C" void fsr4_live_get_lossy_grid_params(float *div, float *width, int *s
     *div = grid.gridDiv;
     *width = grid.filterWidth;
     *skip = grid.frameSkip;
+}
+extern "C" void fsr4_live_get_lossy_grid_beta2(int *fast_history, int *skip_rules) {
+    const auto grid = fsr4_settings::LossyGrid::from_environment();
+    if (fast_history) *fast_history = grid.fastHistory ? 1 : 0;
+    if (skip_rules) *skip_rules = grid.skipRules;
 }
 extern "C" void fsr4_live_get_profile(int *profile) { if (profile) *profile = selectedProfile; }
 extern "C" void fsr4_live_get_sharpness(float *sharpness, int *rcas) {
@@ -42,7 +47,8 @@ static void clear_settings_env() {
                            "FSR4_OPTIMIZE", "FSR4_PRESET", "FSR4_COLORSPACE", "FSR4_LOW_RES_MV",
                            "FSR4_JITTERED_MV", "FSR4_AUTOEXPOSURE", "FSR4_COMPILE", "FSR4_TEMPORAL_QUALITY",
                            "FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP",
-                           "FSR4_RG_H5", "FSR4_RG_D5", "FSR4_RG_COLOR_TILE"}) unsetenv(key);
+                           "FSR4_LOSSY_FAST_HISTORY", "FSR4_LOSSY_SKIP_RULES",
+                           "FSR4_RG_H5", "FSR4_RG_D5", "FSR4_RG_COLOR_TILE", "FSR4_NEW_LOOK"}) unsetenv(key);
     setenv("FSR4_ROOT", "/tmp/fsr412-cpu-options", 1);
 }
 static void cli(std::vector<std::string> arguments, bool accepted) {
@@ -75,6 +81,7 @@ static void test_grid_validation() {
     reject([](auto &o) { o.reducedGrid.gridDiv = 2.0f; }, "divisor");
     reject([](auto &o) { o.reducedGrid.filterWidth = 1.7f; }, "filter width");
     reject([](auto &o) { o.reducedGrid.frameSkip = 1; }, "frame skip");
+    reject([](auto &o) { o.reducedGrid.skipRules = 3; }, "skip rules");
     reject([](auto &o) { o.backend = fsr412::Backend::Reference; }, "reference");
     reject([](auto &o) { o.newLook = true; }, "new-look");
     reject([](auto &o) { o.neuralTileSize = 128; }, "tiling");
@@ -83,23 +90,43 @@ static void test_grid_validation() {
 
 static void test_grid_live_and_cli(const Fsr4LiveFrameV2 &input) {
     clear_settings_env();
-    setenv("FSR4_LOSSY_GRID", "1", 1);
-    setenv("FSR4_LOSSY_GRID_DIV", "3.25", 1);
-    setenv("FSR4_LOSSY_FILTER_WIDTH", "1.5", 1);
-    setenv("FSR4_LOSSY_FRAME_SKIP", "4", 1);
-    setenv("FSR4_RG_H5", "1", 1);
-    setenv("FSR4_RG_D5", "0", 1);
-    setenv("FSR4_RG_COLOR_TILE", "1", 1);
-    selectedNewLook = 1;
     selectedProfile = 7;
     fsr412::Frame frame;
     fsr412::Options live;
     std::string error;
+    require(!fsr4_settings::LossyGrid{}.enabled, "reduced-grid became a default");
+    require(options_for(input, frame, live, error) && !live.reducedGrid.enabled && live.newLook,
+            "stable Lite Lossy did not apply new-look by default");
+    selectedNewLook = 0;
+    setenv("FSR4_LOSSY_GRID", "0", 1);
+    require(options_for(input, frame, live, error) && !live.reducedGrid.enabled && !live.newLook,
+            "explicit full-grid/new-look opt-out ignored");
+    selectedNewLook = 1;
+    for (const auto *key : {"FSR4_NEURAL_TILE_SIZE", "FSR4_COLORSPACE"}) {
+        setenv(key, !strcmp(key, "FSR4_COLORSPACE") ? "srgb" : "128", 1);
+        fsr412::Options incompatible;
+        require(options_for(input, frame, incompatible, error) && !incompatible.newLook,
+                "default new-look broke a supported Lite Lossy route");
+        unsetenv(key);
+    }
+    auto large = input;
+    large.frame.uw = 5120;
+    require(options_for(large, frame, live, error) && !live.newLook, "5K live frame requested unsupported new-look");
+    setenv("FSR4_LOSSY_GRID", "1", 1);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.25", 1);
+    setenv("FSR4_LOSSY_FILTER_WIDTH", "1.5", 1);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "4", 1);
+    setenv("FSR4_LOSSY_FAST_HISTORY", "0", 1);
+    setenv("FSR4_LOSSY_SKIP_RULES", "light", 1);
+    setenv("FSR4_RG_H5", "1", 1);
+    setenv("FSR4_RG_D5", "0", 1);
+    setenv("FSR4_RG_COLOR_TILE", "1", 1);
     setenv("FSR4_NEURAL_TILE_SIZE", "128", 1);
     require(options_for(input, frame, live, error), "live Lite Lossy rejected reduced-grid");
     const auto &grid = live.reducedGrid;
     require(grid.enabled && !live.newLook && !live.neuralTileSize, "reduced-grid did not override conflicting live settings");
-    require(grid.gridDiv == 3.25f && grid.filterWidth == 1.5f && grid.frameSkip == 4, "live grid parameters lost");
+    require(grid.gridDiv == 3.25f && grid.filterWidth == 1.5f && grid.frameSkip == 4
+            && !grid.fastHistory && grid.skipRules == 2u, "live grid parameters lost");
     require(grid.history5Tap && !grid.depth5Tap && grid.useColorTile, "live grid tuning lost");
     unsetenv("FSR4_NEURAL_TILE_SIZE");
 
@@ -114,11 +141,13 @@ static void test_grid_live_and_cli(const Fsr4LiveFrameV2 &input) {
     clear_settings_env();
 
     cli({"--lossy-grid", "--scalar", "--grid-div", "3", "--filter-width", "1.2", "--frame-skip", "2",
+         "--skip-rules", "full", "--rg-no-fast-history", "--rg-fast-history",
          "--rg-h5", "--rg-h9", "--rg-d5", "--rg-d9", "--rg-tile", "--rg-no-tile"}, true);
     cli({"--reduced-grid", "--reference"}, false);
     cli({"--reduced-grid", "--grid-div", "1"}, false);
     cli({"--reduced-grid", "--filter-width", "3"}, false);
     cli({"--reduced-grid", "--frame-skip", "1"}, false);
+    cli({"--reduced-grid", "--skip-rules", "3"}, false);
 }
 
 int main() { @autoreleasepool { try {

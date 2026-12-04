@@ -15,9 +15,12 @@ static void choose_stop(PanelApp *panel, int profile) {
 static void check_layout(NSView *content) {
     NSArray<NSView *> *views = content.subviews;
     for (NSUInteger i = 0; i < views.count; ++i) {
+        if (views[i].hidden) continue;
         require(NSContainsRect(content.bounds, views[i].frame), "control outside the panel");
-        for (NSUInteger j = 0; j < i; ++j)
+        for (NSUInteger j = 0; j < i; ++j) {
+            if (views[j].hidden) continue;
             require(!NSIntersectsRect(views[i].frame, views[j].frame), "panel controls overlap");
+        }
     }
 }
 
@@ -29,68 +32,125 @@ int main() { @autoreleasepool { try {
         withIntermediateDirectories:YES attributes:nil error:&error], "cannot create fixture directory");
     [NSApplication sharedApplication];
     for (const char *key : {"FSR4_PROFILE", "FSR4_LOSSY2_WEIGHTS", "FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV",
-                            "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"}) unsetenv(key);
+                            "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP",
+                            "FSR4_LOSSY_FAST_HISTORY", "FSR4_LOSSY_SKIP_RULES", "FSR4_NEW_LOOK"}) unsetenv(key);
     PanelApp *panel=[PanelApp new]; [panel build]; [panel.timer invalidate]; [panel.panel orderOut:nil];
-    // Reduced-grid is on by default, unlocking Exact, Lossy, Lite and Lite Lossy with base weights.
-    require(panel.modeSlider.numberOfTickMarks==4 && panel.modeSlider.allowsTickMarkValuesOnly && !panel.modeSlider.continuous,
+    // Without optional weights, the stable default offers just Exact and Lite.
+    require(panel.modeSlider.numberOfTickMarks==2 && panel.modeSlider.allowsTickMarkValuesOnly && !panel.modeSlider.continuous,
             "mode slider is not discrete or applies while dragging");
-    require(panel.modeSlider.minValue==0 && panel.modeSlider.maxValue==3, "mode slider bounds wrong");
+    require(panel.modeSlider.minValue==0 && panel.modeSlider.maxValue==1, "mode slider bounds wrong");
     require([panel.modeExplanation.stringValue isEqual:kModeExplanation], "mode explanation hidden/changed");
     require(!NSIntersectsRect(panel.modeExplanation.frame,panel.slider.frame), "explanation overlaps sharpness");
     require(!NSIntersectsRect(panel.captureButton.frame,panel.captureMessage.frame), "capture controls overlap");
     require(panel.panel.contentView.bounds.size.height>=578, "new panel content is clipped");
     check_layout(panel.panel.contentView);
-    require([panel.newLook.title isEqual:@"Experimental new-look"] && !panel.newLook.enabled
-            && panel.newLook.state==NSControlStateValueOff, "new-look button/default wrong");
-    require(!NSIntersectsRect(panel.newLook.frame,panel.profileHint.frame)
-            && !NSIntersectsRect(panel.newLook.frame,panel.rcas.frame), "new-look controls overlap");
+    require(read_new_look() && !lossy_grid_enabled(), "missing keys did not select stable Lossy defaults");
+    require([panel.lossyGrid.title isEqual:@"Fast Beta mode"] && panel.lossyGrid.hidden && !panel.lossyGrid.enabled
+            && panel.lossyGrid.state==NSControlStateValueOff, "Beta visible/available on ordinary Lite");
+    require([panel.newLook.title isEqual:@"Preserve fine details"] && panel.newLook.hidden && !panel.newLook.enabled
+            && panel.newLook.state==NSControlStateValueOff, "fine-details button/default wrong");
+    require(panel.fastHistory.hidden && panel.frameSkip.hidden && panel.skipRules.hidden,
+            "Beta 2 controls visible on ordinary Lite");
     choose_stop(panel, 2);
     float sharp,strength; bool rcas,fix; int profile;
     read_settings(sharp,rcas,profile,fix,strength); require(profile==2, "Quality endpoint did not select Exact");
+    check_layout(panel.panel.contentView);
     panel.pixelFix.state=NSControlStateValueOn; choose_stop(panel, 5);
     read_settings(sharp,rcas,profile,fix,strength); require(profile==6 && fix, "Lite stop lost the remembered fix");
+    check_layout(panel.panel.contentView);
     choose_stop(panel, 2);
     read_settings(sharp,rcas,profile,fix,strength); require(profile==2 && fix && panel.pixelFix.hidden, "Exact switch lost/used Lite fix");
+    g_has_lite_lossy = true;
+    [panel refresh];
     choose_stop(panel, 7);
-    read_settings(sharp,rcas,profile,fix,strength); require(profile==7 && !panel.newLook.enabled, "default RG Lite Lossy enabled new-look");
-    require([panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy"], "default RG mode label wrong");
-    require([panel.profileHint.stringValue containsString:@"Reduced-grid lossy"], "default RG hint missing");
+    read_settings(sharp,rcas,profile,fix,strength);
+    require(profile == 7 && !panel.newLook.hidden && panel.newLook.enabled && panel.newLook.state == NSControlStateValueOn,
+            "stable Lite Lossy did not enable fine details");
+    require(!panel.lossyGrid.hidden && panel.lossyGrid.enabled && panel.lossyGrid.state == NSControlStateValueOff, "Beta not opt-in");
+    require(panel.fastHistory.hidden && panel.frameSkip.hidden && panel.skipRules.hidden,
+            "Beta controls visible while Beta is off");
+    check_layout(panel.panel.contentView);
     require(!read_kv(dist_path("panel.conf")).count("lossy_grid"), "panel save wrote implicit lossy_grid key");
+    [panel.lossyGrid performClick:nil];
+    require(read_kv(dist_path("panel.conf"))["lossy_grid"] == "1" && panel.newLook.hidden && !panel.newLook.enabled
+            && panel.newLook.state == NSControlStateValueOff && read_new_look(), "Beta discarded or showed fine details");
+    require(!panel.fastHistory.hidden && !panel.frameSkip.hidden && panel.skipRules.hidden,
+            "Beta on with skip off did not hide skip quality");
+    require([panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta)"], "Fast Beta label missing");
+    require([panel.lossyGrid.toolTip containsString:@"Beta 2"], "Beta tooltip missing explanation");
+    check_layout(panel.panel.contentView);
+    require(panel.modeSlider.numberOfTickMarks == 4 && stop_for_profile(4) >= 0, "Beta did not unlock Full Lossy");
     choose_stop(panel, 4);
-    read_settings(sharp,rcas,profile,fix,strength); require(profile==4 && !panel.newLook.enabled, "default RG Lossy failed");
-    require([panel.profileHint.stringValue containsString:@"Reduced-grid lossy"], "Lossy RG hint missing");
+    read_settings(sharp,rcas,profile,fix,strength);
+    require(profile==4 && panel.newLook.hidden && !panel.newLook.enabled && !panel.lossyGrid.hidden && panel.lossyGrid.enabled,
+            "Full Lossy Beta toggle unavailable");
+    check_layout(panel.panel.contentView);
+    [panel.lossyGrid performClick:nil];
+    require(read_kv(dist_path("panel.conf"))["lossy_grid"] == "0" && panel.modeSlider.numberOfTickMarks == 3,
+            "turning off Beta did not restore stable stops");
     require(write_settings(.235f,false,8,false,.7f), "cannot save retired fixture"); [panel refresh];
     panel.slider.doubleValue=.3; [panel changed:panel.slider];
     read_settings(sharp,rcas,profile,fix,strength);
     require(profile==8 && fabs(sharp-.3)<.001 && !rcas && fabs(strength-.7)<.001, "unrelated edit replaced retired mode/settings");
     choose_stop(panel, 2);
     read_settings(sharp,rcas,profile,fix,strength); require(profile==2 && !rcas, "explicit recovery from tiled failed");
-    // Explicit lossy_grid=0 restores legacy Lite Lossy + new-look interaction.
-    g_has_lite_lossy=true;
+    // An explicit new-look opt-out survives unrelated edits and profile switches.
     require(write_settings(.3f,false,7,false,.7f,0,0), "cannot save legacy new-look fixture"); [panel refresh];
-    require(panel.newLook.enabled && panel.newLook.state==NSControlStateValueOff, "new-look not available for legacy Lite Lossy");
+    require(!panel.newLook.hidden && panel.newLook.enabled && panel.newLook.state==NSControlStateValueOff, "fine details not available for Lite Lossy");
     [panel.newLook performClick:nil];
-    require(read_new_look() && [panel.modeValue.stringValue containsString:@"new-look"], "new-look click did not apply");
+    require(read_new_look() && [panel.modeValue.stringValue containsString:@"fine details"], "fine details click did not apply");
     read_settings(sharp,rcas,profile,fix,strength);
-    require(profile==7 && !rcas && fabs(strength-.7)<.001, "new-look click changed model/RCAS/fix strength");
+    require(profile==7 && !rcas && fabs(strength-.7)<.001, "fine details click changed model/RCAS/fix strength");
     choose_stop(panel, 2);
-    require(!panel.newLook.enabled && read_new_look(), "Exact used/discarded new-look preference");
+    require(panel.newLook.hidden && !panel.newLook.enabled && read_new_look(), "Exact used/discarded fine details preference");
     panel.slider.doubleValue=.4; [panel changed:panel.slider];
-    require(read_new_look(), "sharpness discarded new-look preference");
+    require(read_new_look(), "sharpness discarded fine details preference");
     choose_stop(panel, 7);
-    require(panel.newLook.enabled && read_new_look(), "legacy Lite Lossy did not restore new-look preference");
+    require(!panel.newLook.hidden && panel.newLook.enabled && read_new_look(), "Lite Lossy did not restore fine details preference");
     [panel.newLook performClick:nil];
-    require(!read_new_look() && ![panel.modeValue.stringValue containsString:@"new-look"], "new-look opt-out did not restore old mode");
+    require(!read_new_look() && ![panel.modeValue.stringValue containsString:@"fine details"], "fine details opt-out did not restore base label");
     // Manual custom divisor/skip in panel.conf survive unrelated panel edits.
-    require(write_settings(.4f, false, 7, false, .7f, 1, 1, 2.875f, 1.35f, 4), "cannot save manual grid overrides");
+    require(write_settings(.4f, false, 7, false, .7f, 1, 1, 2.875f, 1.35f, 4, 0, 2), "cannot save manual grid overrides");
     [panel refresh];
-    require(!panel.newLook.enabled && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (skip 1/4)"], "skip label missing");
+    require(panel.newLook.hidden && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta, skip 1/4)"], "skip label missing");
+    require(!panel.fastHistory.hidden && panel.fastHistory.enabled && panel.fastHistory.state == NSControlStateValueOff, "fast history toggle state wrong");
+    require(!panel.frameSkip.hidden && panel.frameSkip.enabled && panel.frameSkip.selectedSegment == 1, "frame skip segment state wrong");
+    require(!panel.skipRules.hidden && panel.skipRules.enabled && panel.skipRules.selectedSegment == 2, "skip quality segment state wrong");
+    check_layout(panel.panel.contentView);
+    [panel.fastHistory performClick:nil];
+    require(read_lossy_grid().fastHistory && panel.fastHistory.state == NSControlStateValueOn, "fast history click failed");
+    panel.skipRules.selectedSegment = 1;
+    [panel changed:panel.skipRules];
+    require(read_lossy_grid().skipRules == 1, "skip quality segment change failed");
+    panel.frameSkip.selectedSegment = 0;
+    [panel changed:panel.frameSkip];
+    require(read_lossy_grid().frameSkip == 0 && panel.skipRules.hidden && !panel.skipRules.enabled,
+            "turning off frame skip did not hide skip quality");
+    panel.frameSkip.selectedSegment = 1;
+    [panel changed:panel.frameSkip];
+    require(read_lossy_grid().frameSkip == 4 && !panel.skipRules.hidden && panel.skipRules.enabled,
+            "re-enabling frame skip did not restore skip quality");
+    [panel.lossyGrid performClick:nil];
+    require(panel.fastHistory.hidden && panel.frameSkip.hidden && panel.skipRules.hidden
+            && !panel.fastHistory.enabled && !panel.frameSkip.enabled && !panel.skipRules.enabled,
+            "beta 2 controls stayed visible/enabled");
+    require(!panel.newLook.hidden && panel.newLook.enabled && panel.newLook.state == NSControlStateValueOn, "Beta discarded fine details preference");
+    setenv("FSR4_LOSSY_GRID", "1", 1);
+    [panel refresh];
+    require(!panel.lossyGrid.hidden && !panel.lossyGrid.enabled && panel.lossyGrid.state == NSControlStateValueOn
+            && panel.newLook.hidden && !panel.newLook.enabled && [panel.lossyGrid.toolTip containsString:@"FSR4_LOSSY_GRID=1"], "Beta pin ignored");
+    unsetenv("FSR4_LOSSY_GRID");
+    setenv("FSR4_NEW_LOOK", "0", 1);
+    [panel refresh];
+    require(!panel.newLook.hidden && !panel.newLook.enabled && panel.newLook.state == NSControlStateValueOff, "new-look pin ignored");
     panel.slider.doubleValue = .8;
     [panel changed:panel.slider];
     auto keys = read_kv(dist_path("panel.conf"));
-    require(keys["lossy_grid"] == "1" && keys["lossy_grid_div"] == "2.875"
-            && keys["lossy_filter_width"] == "1.350" && keys["lossy_frame_skip"] == "4",
-            "sharpness discarded manual reduced-grid overrides");
+    require(keys["new_look"] == "1" && keys["lossy_grid"] == "0" && keys["lossy_grid_div"] == "2.875"
+            && keys["lossy_filter_width"] == "1.350" && keys["lossy_frame_skip"] == "4"
+            && keys["lossy_fast_history"] == "1" && keys["lossy_skip_rules"] == "1",
+            "Beta toggle or unrelated edit discarded the saved preferences");
+    unsetenv("FSR4_NEW_LOOK");
     check_layout(panel.panel.contentView);
     for (NSView *view in panel.panel.contentView.subviews)
         require(NSContainsRect(panel.panel.contentView.bounds,view.frame), "panel control clipped");

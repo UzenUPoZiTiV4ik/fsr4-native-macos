@@ -355,8 +355,10 @@ inline void write_frame_outputs(id<MTLDevice> device, id<MTLCommandQueue> queue,
     if(dumpState) {
         dump_buffer(dst+"scratch.bin",device,queue,view.scratch);
         // encode() has already flipped parity to the just-written RG history and features.
+        id<MTLTexture> historyTex = view.rgActive && view.rgParity ? view.reprojected : view.history;
+        const size_t historyBytes = historyTex.pixelFormat == MTLPixelFormatRGB10A2Unorm ? 4 : 8;
         const struct {const char *name; id<MTLTexture> texture; size_t bytes;} states[]={
-            {"history", view.rgActive && view.rgParity ? view.reprojected : view.history, 8},
+            {"history", historyTex, historyBytes},
             {"reprojected", view.rgActive ? view.rgPreReproj : view.reprojected, 8},
             {"recurrent", view.rgActive ? view.rgRecurrent[view.rgParity] : view.recurrent, 4},
             {"auto_exposure", view.autoExposure, 4}};
@@ -410,6 +412,11 @@ inline void set_frame_skip(const char *value, fsr41x_rg::Config &grid) {
         fail("--frame-skip / FSR4_LOSSY_FRAME_SKIP must be 0, 2, 3, or 4");
 }
 
+inline void set_skip_rules(const char *value, fsr41x_rg::Config &grid) {
+    if (!fsr41x_rg::parse_skip_rules(value, grid.skipRules))
+        fail("--skip-rules / FSR4_LOSSY_SKIP_RULES must be auto/0, full/1, or light/2");
+}
+
 inline void read_grid_env(fsr41x_rg::Config &grid) {
     auto flag = [](const char *key, bool &out) {
         const char *value = std::getenv(key);
@@ -419,6 +426,7 @@ inline void read_grid_env(fsr41x_rg::Config &grid) {
         out = value[0] == '1';
     };
     flag("FSR4_LOSSY_GRID", grid.enabled);
+    flag("FSR4_LOSSY_FAST_HISTORY", grid.fastHistory);
     flag("FSR4_RG_H5", grid.history5Tap);
     flag("FSR4_RG_D5", grid.depth5Tap);
     flag("FSR4_RG_COLOR_TILE", grid.useColorTile);
@@ -426,6 +434,7 @@ inline void read_grid_env(fsr41x_rg::Config &grid) {
     if (const char *div = std::getenv("FSR4_LOSSY_GRID_DIV"); div && *div) set_grid_div(div, grid);
     if (const char *width = std::getenv("FSR4_LOSSY_FILTER_WIDTH"); width && *width) set_filter_width(width, grid);
     if (const char *skip = std::getenv("FSR4_LOSSY_FRAME_SKIP"); skip && *skip) set_frame_skip(skip, grid);
+    if (const char *rules = std::getenv("FSR4_LOSSY_SKIP_RULES"); rules && *rules) set_skip_rules(rules, grid);
 }
 
 inline void print_backend_info(id<MTLDevice> device, fsr411::Backend requested,
@@ -512,6 +521,9 @@ int run(int argc, char **argv) {
             else if (arg == "--grid-div") set_grid_div(value(), options.reducedGrid);
             else if (arg == "--filter-width") set_filter_width(value(), options.reducedGrid);
             else if (arg == "--frame-skip") set_frame_skip(value(), options.reducedGrid);
+            else if (arg == "--skip-rules") set_skip_rules(value(), options.reducedGrid);
+            else if (arg == "--rg-fast-history" || arg == "--rg-no-fast-history")
+                options.reducedGrid.fastHistory = arg == "--rg-fast-history";
             else if (arg == "--rg-h5" || arg == "--rg-h9") options.reducedGrid.history5Tap = arg == "--rg-h5";
             else if (arg == "--rg-d5" || arg == "--rg-d9") options.reducedGrid.depth5Tap = arg == "--rg-d5";
             else if (arg == "--rg-tile" || arg == "--rg-no-tile") options.reducedGrid.useColorTile = arg == "--rg-tile";
@@ -633,6 +645,10 @@ int run(int argc, char **argv) {
                         @"scratch_layout":scratchMetadata,
                         @"skipped_inference":@(view.skippedInference),
                         @"rg_active": @(view.rgActive),
+                        @"rg_fast_history": @(view.rgFastHistory),
+                        @"rg_native_aa": @(view.rgNativeAA),
+                        @"rg_coarsened_above_4k": @(view.rgCoarsenedAbove4K),
+                        @"rg_skip_rule_mask": @(view.rgSkipRuleMask),
                         @"rg_grid": @[@(view.rgIW), @(view.rgIH)],
                         @"sequence_neural_runs":@(view.neuralRuns),@"sequence_reused_frames":@(view.reusedFrames),
                         @"captured_stages":scratchMetadata[@"captured_stages"],
@@ -669,6 +685,11 @@ int run(int argc, char **argv) {
             @"profile":ns(profile),
             @"reduced_grid": @(options.reducedGrid.enabled),
             @"rg_active": measurements.lastObject[@"rg_active"],
+            @"rg_fast_history": measurements.lastObject[@"rg_fast_history"],
+            @"rg_native_aa": measurements.lastObject[@"rg_native_aa"],
+            @"rg_coarsened_above_4k": measurements.lastObject[@"rg_coarsened_above_4k"],
+            @"rg_skip_rules": @(options.reducedGrid.skipRules),
+            @"rg_skip_rule_mask": measurements.lastObject[@"rg_skip_rule_mask"],
             @"rg_grid": measurements.lastObject[@"rg_grid"],
             @"rg_full_frames": @(rgFullFrames),
             @"rg_skipped_frames": @(rgSkippedFrames),

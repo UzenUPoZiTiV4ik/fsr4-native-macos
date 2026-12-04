@@ -89,7 +89,7 @@ REDUCED_GRID_PROFILES = ("int8-lite-lossy", "lossy2")
 
 def uses_reduced_grid(profile: str, env=None) -> bool:
     source = os.environ if env is None else env
-    return profile in REDUCED_GRID_PROFILES and source.get("FSR4_LOSSY_GRID", "1") != "0"
+    return profile in REDUCED_GRID_PROFILES and source.get("FSR4_LOSSY_GRID") == "1"
 LITE_PROFILES = ("int8-lite", "int8-lite-pixfix", "int8-lite-hair", *LITE_LOSSY_PROFILES)
 LEGACY_PROFILES = ("exact", "exact-fast", "lossy", "lossy2", "fsr4")
 PROFILES = (*LITE_PROFILES, *LEGACY_PROFILES, "netal")

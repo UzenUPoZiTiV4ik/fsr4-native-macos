@@ -192,7 +192,10 @@ struct Settings {
     // selected, and the fix strength 0..1 (fsr412::pixel_fix_floor).
     bool pixelFix = false;
     float pixelStrength = 0.5f;
-    bool newLook = false;
+    bool newLook = true;
+    // Keep pins separate so an unrelated settings write saves the preference.
+    int newLookOverride = -1;
+    int lossyGridOverride = -1;
     fsr4_settings::LossyGrid lossyGrid;
     std::string path;
     time_t mtime = 0;
@@ -235,7 +238,9 @@ static void settings_load_locked() {
         if (profile >= 0) g_set.profile = profile;
         else if (*e) flog("FSR4_PROFILE must be int8-lite, int8-lite-pixfix, int8-lite-lossy, int8-lite-lossy-tiled, netal/dlss, exact, exact-fast, lossy, lossy2 or fsr4; using the version default");
     }
-    g_set.lossyGrid = fsr4_settings::LossyGrid::from_environment();
+    g_set.newLookOverride = fsr4_settings::environment_flag("FSR4_NEW_LOOK");
+    g_set.lossyGridOverride = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
+    g_set.lossyGrid = fsr4_settings::LossyGrid::parameters_from_environment();
     const char *sp = getenv("FSR4_SETTINGS");
     if (sp && !strcmp(sp, "none")) return;
     if (sp && sp[0]) g_set.path = sp;
@@ -253,17 +258,16 @@ static void settings_read_file_locked() {
     if (!f) return;
     char *line = nullptr;
     size_t capacity = 0;
-    fsr4_settings::LossyGrid lossyGrid = fsr4_settings::LossyGrid::from_environment();
-    bool newLook = false; // Old writers/files without this opt-in key turn it off.
+    fsr4_settings::LossyGrid lossyGrid = fsr4_settings::LossyGrid::parameters_from_environment();
+    bool newLook = true;
     while (getline(&line, &capacity, f) >= 0) {
         float v;
-        char trailing;
         int iv;
         char profile[24];
         if (sscanf(line, "sharpness=%f", &v) == 1 && std::isfinite(v)) g_set.sharpness = v < 0.f ? 0.f : v > 1.f ? 1.f : v;
         else if (sscanf(line, "rcas=%d", &iv) == 1) g_set.rcas = iv != 0;
         else if (sscanf(line, "pixelization_fix=%d", &iv) == 1) g_set.pixelFix = iv != 0;
-        else if (sscanf(line, "new_look=%d %c", &iv, &trailing) == 1 && (iv == 0 || iv == 1)) newLook = iv == 1;
+        else if (!strncmp(line, "new_look=", 9)) newLook = fsr4_settings::LossyGrid::read_digit(line + 9, "01", 1) == 1;
         else if (sscanf(line, "pixelization_strength=%f", &v) == 1 && std::isfinite(v))
             g_set.pixelStrength = v < 0.f ? 0.f : v > 1.f ? 1.f : v;
         else if (sscanf(line, "profile=%23s", profile) == 1) {
@@ -297,10 +301,12 @@ static void settings_write_file_locked() {
     FILE *f = fopen(temporary.c_str(), "w");
     if (!f) { flog("cannot write panel settings"); return; }
     bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n"
-                      "lossy_grid=%d\nlossy_grid_div=%.3f\nlossy_filter_width=%.3f\nlossy_frame_skip=%d\n",
+                      "lossy_grid=%d\nlossy_grid_div=%.3f\nlossy_filter_width=%.3f\nlossy_frame_skip=%d\n"
+                      "lossy_fast_history=%d\nlossy_skip_rules=%d\n",
                       g_set.sharpness, g_set.rcas ? 1 : 0, fsr4_live_profile_name(g_set.profile),
                       g_set.pixelFix || g_set.profile == 6 ? 1 : 0, g_set.pixelStrength, g_set.newLook ? 1 : 0,
-                      g_set.lossyGrid.enabled, g_set.lossyGrid.gridDiv, g_set.lossyGrid.filterWidth, g_set.lossyGrid.frameSkip) > 0;
+                      g_set.lossyGrid.enabled, g_set.lossyGrid.gridDiv, g_set.lossyGrid.filterWidth, g_set.lossyGrid.frameSkip,
+                      g_set.lossyGrid.fastHistory ? 1 : 0, g_set.lossyGrid.skipRules) > 0;
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(temporary.c_str(), g_set.path.c_str()) != 0) {
         unlink(temporary.c_str()); flog("cannot save panel settings"); return;
@@ -343,13 +349,13 @@ extern "C" void fsr4_live_get_pixelization_strength(float *strength) {
 extern "C" void fsr4_live_get_new_look(int *enabled) {
     std::lock_guard<std::mutex> lk(g_set_mu);
     settings_refresh_locked();
-    if (enabled) *enabled = g_set.newLook ? 1 : 0;
+    if (enabled) *enabled = g_set.newLookOverride >= 0 ? g_set.newLookOverride : g_set.newLook;
 }
 
 extern "C" void fsr4_live_get_lossy_grid(int *enabled) {
     std::lock_guard<std::mutex> lk(g_set_mu);
     settings_refresh_locked();
-    if (enabled) *enabled = g_set.lossyGrid.enabled ? 1 : 0;
+    if (enabled) *enabled = g_set.lossyGridOverride >= 0 ? g_set.lossyGridOverride : g_set.lossyGrid.enabled;
 }
 
 extern "C" void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_width, int *frame_skip) {
@@ -358,6 +364,13 @@ extern "C" void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_w
     if (grid_div) *grid_div = g_set.lossyGrid.gridDiv;
     if (filter_width) *filter_width = g_set.lossyGrid.filterWidth;
     if (frame_skip) *frame_skip = g_set.lossyGrid.frameSkip;
+}
+
+extern "C" void fsr4_live_get_lossy_grid_beta2(int *fast_history, int *skip_rules) {
+    std::lock_guard<std::mutex> lk(g_set_mu);
+    settings_refresh_locked();
+    if (fast_history) *fast_history = g_set.lossyGrid.fastHistory ? 1 : 0;
+    if (skip_rules) *skip_rules = g_set.lossyGrid.skipRules;
 }
 
 extern "C" void fsr4_live_get_profile(int *profile) {

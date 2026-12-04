@@ -216,7 +216,11 @@ inline TensorSizes tensor_sizes(uint32_t w, uint32_t h) {
     // Provider tensor constants are indexed by graph edges, not by passes.
     constexpr unsigned shifts[17] = {1,0,1,1,2,2,2,3,3,3,2,2,1,1,0,0,0};
     TensorSizes result = {};
-    for (int i = 0; i < 17; ++i) { result.v[i][0] = w >> shifts[i]; result.v[i][1] = h >> shifts[i]; }
+    // RG's virtual output is even, but its deeper levels can have a partial cell.
+    for (int i = 0; i < 17; ++i) {
+        result.v[i][0] = ceil_div(w, 1u << shifts[i]);
+        result.v[i][1] = ceil_div(h, 1u << shifts[i]);
+    }
     return result;
 }
 inline int required_tier(uint32_t w, uint32_t h) {
@@ -237,7 +241,8 @@ inline int pad_shift(int pad) {
 }
 inline uint32_t padding_groups(int tier, int pad, uint32_t uw, uint32_t uh) {
     const int shift = pad_shift(pad);
-    const uint32_t w = uw >> shift, h = uh >> shift;
+    const uint32_t w = ceil_div(uw, 1u << shift);
+    const uint32_t h = ceil_div(uh, 1u << shift);
     const uint32_t maxW = uint32_t(tier * 16 / 9) >> shift, maxH = uint32_t(tier) >> shift;
     const uint32_t c = std::min(maxW + 1u - w, 5u), d = std::min(maxH + 1u - h, 1u);
     const uint32_t f = w + 1u + c;
@@ -350,7 +355,8 @@ struct View {
     id<MTLTexture> rgRecurrent[2] = {nil, nil};
     uint32_t rgIW = 0, rgIH = 0, rgParity = 0;
     uint32_t rgFramesSinceReset = 0, rgPrevRW = 0, rgPrevRH = 0;
-    bool rgActive = false;
+    bool rgActive = false, rgFastHistory = false, rgNativeAA = false, rgCoarsenedAbove4K = false;
+    uint32_t rgSkipRuleMask = 0;
     uint64_t rgFullFrames = 0, rgSkippedFrames = 0, rgFallbackFrames = 0;
     std::map<std::string, id<MTLBuffer>> captures;
     std::vector<std::unique_ptr<FrameSlot>> slots;
@@ -370,6 +376,10 @@ struct View {
         exposureIsOne = false;
         rgFramesSinceReset = 0;
         rgActive = false;
+        rgFastHistory = false;
+        rgNativeAA = false;
+        rgCoarsenedAbove4K = false;
+        rgSkipRuleMask = 0;
         rgPrevRW = rgPrevRH = 0;
     }
 };
@@ -425,7 +435,7 @@ public:
         Fsr4InputPrepared p = {};
         auto status = fsr4_input_prepare(&frame.input, &view.inputHistory, 0, &p);
         if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
-        const auto rgGeom = fsr41x_rg::compute(p.rw, p.rh, p.alignedUW, p.alignedUH,
+        const auto rgGeom = fsr41x_rg::compute(p.rw, p.rh, p.uw, p.uh,
             requested.colorspace, requested.modelLite, requested.reducedGrid, p.lowResMV != 0);
         Options netOpts;
         if (requested.reducedGrid.enabled) {
@@ -476,7 +486,8 @@ public:
             if (!ensure_rg_library(error)) return fail(error);
             rgHeadsTable = ensure_rg_heads_table(options.modelLite, rgGeom.ultraPerformance, options.allowCompile, error);
             if (!rgHeadsTable) return fail(error);
-            rgVariant = session->key + "_rg_" + std::to_string(rgGeom.iw) + "x" + std::to_string(rgGeom.ih);
+            rgVariant = session->key + "_rg_" + std::to_string(rgGeom.iw) + "x" + std::to_string(rgGeom.ih)
+                + (rgGeom.fastHistory ? "_h10" : "_h16");
         }
         const std::string &variantKey = rgGeom.active ? rgVariant : session->key;
         if (view.variantKey != variantKey || view.rgActive != rgGeom.active) {
@@ -498,7 +509,7 @@ public:
             && p.preExposure<=p.previousPreExposure*1.25f;
         const uint32_t rgAge = p.reset ? 0u : view.rgFramesSinceReset;
         const bool rgSkip = fsr41x_rg::should_skip(options.reducedGrid, rgGeom, p.reset, p.rw, p.rh,
-            view.rgPrevRW, view.rgPrevRH, p.alignedUW, p.alignedUH, rgAge, exposureStable);
+            view.rgPrevRW, view.rgPrevRH, p.uw, p.uh, rgAge, exposureStable);
         const bool reusable = view.cacheValid && !p.reset && (!liteLossy || session->liteCacheBytesPerPixel!=0u)
             && (!(liteLossy || session->temporalQuality) || exposureStable);
         // The supplied vectors describe one frame of motion. Never apply
@@ -512,23 +523,32 @@ public:
             && (!options.newLook || new_look_should_skip(tier,p));
         Fsr4InputPrepared pNet = p;
         id<MTLComputePipelineState> rgFinal = nil, rgWarp = nil;
+        uint32_t rgSkipRuleMask = 0;
         if (rgGeom.active) {
             pNet.alignedUW = rgGeom.iw;
             pNet.alignedUH = rgGeom.ih;
-            const uint32_t mask = rg_function_mask(options.reducedGrid, p, rgSkip, rcas);
+            rgSkipRuleMask = fsr41x_rg::resolve_skip_rule_mask(options.reducedGrid.skipRules, !supportsApple10_);
+            const bool rgSkipParticle = rgSkip && (rgSkipRuleMask & fsr41x_rg::kSkipRuleParticle) != 0u;
+            const bool rgFinalPreTonemapped = rgGeom.usePreTonemapped
+                || (!rgSkip && !rgGeom.nonLinear && session->preparedColor);
+            const uint32_t mask = rg_function_mask(options.reducedGrid, p, rgSkip, rcas,
+                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle);
             rgFinal = rg_final_pso(mask, error);
             if (!rgFinal) return fail(error);
             if (rgSkip) {
                 rgWarp = rg_warp_pso(mask, error);
                 if (!rgWarp) return fail(error);
             }
-            fill_rg_constants(*slot, rgGeom, p, session->native.at(13).parameters.output);
+            fill_rg_constants(*slot, rgGeom, p, session->native.at(13).parameters.output, rgSkip, rgSkipRuleMask);
         }
         TensorSizes sizes = tensor_sizes(pNet.alignedUW, pNet.alignedUH);
         if(options.modelLite) {
             constexpr unsigned shifts[9]={1,0,1,2,2,1,0,0,0};
             sizes={};
-            for(unsigned i=0;i<9;++i) {sizes.v[i][0]=pNet.alignedUW>>shifts[i];sizes.v[i][1]=pNet.alignedUH>>shifts[i];}
+            for (unsigned i = 0; i < 9; ++i) {
+                sizes.v[i][0] = ceil_div(pNet.alignedUW, 1u << shifts[i]);
+                sizes.v[i][1] = ceil_div(pNet.alignedUH, 1u << shifts[i]);
+            }
         }
         const bool diagnostic = !options.captureStages.empty() || slot->stageProfiler;
         const bool skipPads = native_or_portable && session->nativeBordersUnused && skipNativePad_ && !diagnostic;
@@ -629,7 +649,8 @@ public:
             }
             // prepare_color depends only on color and exposure. With direct
             // color and a stable neutral exposure it can overlap depth/MV copies.
-            const bool earlyPrepare = !rgGeom.active && session->preparedColor && copied && b.color == frame.color &&
+            const bool needNetPrepare = !rgSkip && session->preparedColor;
+            const bool earlyPrepare = needNetPrepare && copied && b.color == frame.color &&
                 neutral && !updateExposure && !slot->snapshot && !slot->stageProfiler;
             if (earlyPrepare)
                 dispatch(enc,m4,*slot,*session,"prepare_color",MTLSizeMake(ceil_div(p.rw,16),ceil_div(p.rh,16),1),b,false);
@@ -658,15 +679,21 @@ public:
             // Without a reset, a manual update copies the old current texel.
             exposureIsOne = neutral && (exposureIsOne || p.reset);
             Bindings bNet = b;
+            const bool needRgPrepare = rgGeom.active && rgGeom.usePreTonemapped;
+            if (needNetPrepare && !earlyPrepare) {
+                // When rg_prepare_color runs right after, overlap both independent
+                // colour-prep passes and let rg_prepare_color's barrier publish both.
+                dispatch(enc, m4, *slot, *session, "prepare_color",
+                         MTLSizeMake(ceil_div(p.rw, 16), ceil_div(p.rh, 16), 1), b, !needRgPrepare);
+            }
             if (rgGeom.active) {
-                rg_dispatch(enc, m4, *slot, "rg_prepare_color", rgPreparePso_, {{slot->constants, kRgPrepare}},
-                            {b.color, b.exposure, view.autoExposure, view.rgPreparedColor}, p.rw, p.rh, 16);
+                if (needRgPrepare) {
+                    rg_dispatch(enc, m4, *slot, "rg_prepare_color", rgPreparePso_, {{slot->constants, kRgPrepare}},
+                                {b.color, b.exposure, view.autoExposure, view.rgPreparedColor}, p.rw, p.rh, 16);
+                }
                 bNet.history = view.rgParity ? view.reprojected : view.history;
                 bNet.reprojected = view.rgPreReproj;
                 bNet.recurrent = view.rgRecurrent[view.rgParity];
-                bNet.preparedColor = view.rgPreparedColor;
-            } else if (session->preparedColor && !earlyPrepare) {
-                dispatch(enc,m4,*slot,*session,"prepare_color",MTLSizeMake(ceil_div(p.rw,16),ceil_div(p.rh,16),1),b);
             }
             for (const auto &name : session->order) {
                 if (rgSkip) break;
@@ -692,7 +719,8 @@ public:
                     else if (session->modelLite && name.rfind("pad",0)==0) {
                         const auto &k=session->kernels.at(name);
                         const unsigned shift=(k.tensorSlot==3 || k.tensorSlot==4)?2:1;
-                        const uint32_t w=pNet.alignedUW>>shift,h=pNet.alignedUH>>shift;
+                        const uint32_t w = sizes.v[k.tensorSlot][0];
+                        const uint32_t h = sizes.v[k.tensorSlot][1];
                         const uint32_t c=std::min((uint32_t(tier*16/9)>>shift)+1u-w,5u);
                         const uint32_t d=std::min((uint32_t(tier)>>shift)+1u-h,1u);
                         const uint32_t f=w+1u+c;
@@ -703,7 +731,10 @@ public:
                         const auto &k=session->kernels.at(name);
                         groups=MTLSizeMake(ceil_div(sizes.v[k.tensorSlot][0],k.tileX),ceil_div(sizes.v[k.tensorSlot][1],k.tileY),1);
                     }
-                    else { const int shift = pass_shift(pass); groups = MTLSizeMake(ceil_div(pNet.alignedUW >> shift,64),pNet.alignedUH >> shift,1); }
+                    else {
+                        const unsigned stride = 1u << pass_shift(pass);
+                        groups = MTLSizeMake(ceil_div(pNet.alignedUW, 64u * stride), ceil_div(pNet.alignedUH, stride), 1);
+                    }
                     // Older precompiled bundles use the shared PRE/POST. New
                     // Lite Lossy bundles specialize whole-frame full and reuse
                     // kernels (with optional tiled colour taps) while partial
@@ -742,10 +773,15 @@ public:
                                 {{slot->constants, kRgHeads}, {rgHeadsTable, 0}, {view.scratch, 0}},
                                 {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16);
                 }
+                auto finalColor = rgGeom.usePreTonemapped
+                    ? view.rgPreparedColor
+                    : ((!rgSkip && !rgGeom.nonLinear && session->preparedColor) ? view.preparedColor : b.color);
                 rg_dispatch(enc, m4, *slot, "rg_final", rgFinal, {{slot->constants, kRgFinal}},
-                            {bNet.history, b.motion, b.depth, view.rgPreparedColor, b.exposure,
-                             view.rgHeads, view.autoExposure, histCur, rcas ? view.rcasTemp : b.output},
-                            p.alignedUW, p.alignedUH, options.reducedGrid.useColorTile ? 16 : 8);
+                            {bNet.history, b.motion, b.depth, finalColor, b.exposure,
+                             view.rgHeads, view.autoExposure, histCur, b.output},
+                            p.uw, p.uh, options.reducedGrid.useColorTile ? 16 : 8);
+                // RCAS removes mu-law after sharpening. Read the actual history RGB.
+                b.rcasInput = histCur;
             }
             if (rcas) dispatch(enc,m4,*slot,*session,"rcas",MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1),b);
             if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) {
@@ -779,6 +815,10 @@ public:
         view.scratchLayout = session->scratchLayout;
         view.cacheValid=session->externalPostCnb;
         view.rgActive = rgGeom.active;
+        view.rgFastHistory = rgGeom.active && rgGeom.fastHistory;
+        view.rgNativeAA = rgGeom.active && rgGeom.nativeAA;
+        view.rgCoarsenedAbove4K = rgGeom.active && rgGeom.coarsenedAbove4K;
+        view.rgSkipRuleMask = rgGeom.active ? rgSkipRuleMask : 0u;
         if (rgGeom.active) {
             view.rgParity ^= 1u;
             view.rgFramesSinceReset = rgAge + 1u;
@@ -808,7 +848,7 @@ private:
     struct Bindings {
         id<MTLTexture> color, depth, motion, output, exposure;
         View *view; bool rcas;
-        id<MTLTexture> history = nil, reprojected = nil, recurrent = nil, preparedColor = nil;
+        id<MTLTexture> history = nil, reprojected = nil, recurrent = nil, rcasInput = nil;
     };
     static constexpr NSUInteger kTensor = 256, kSpd = 768, kRcas = 1024, kLossy = 1280,
         kQuality = 1312, kLiteLossy = 1344, kNative = 2048, kNeuralTile = 16384;
@@ -1035,10 +1075,17 @@ private:
             v.scratch = [device_ newBufferWithLength:s.scratchBytes options:MTLResourceStorageModePrivate | hazards];
             v.zeroScratch = true;
         }
-        if (v.width != p.alignedUW || v.height != p.alignedUH || !v.history || !v.reprojected) {
-            v.history = texture(MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH);
-            v.reprojected = texture(MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH);
-            v.width=p.alignedUW; v.height=p.alignedUH; v.zeroTargets=true;
+        const MTLPixelFormat historyFormat = (rg.active && rg.fastHistory)
+            ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA16Float;
+        const uint32_t historyWidth = rg.active ? p.uw : p.alignedUW;
+        const uint32_t historyHeight = rg.active ? p.uh : p.alignedUH;
+        if (v.width != historyWidth || v.height != historyHeight || !v.history || !v.reprojected
+            || v.history.pixelFormat != historyFormat || v.reprojected.pixelFormat != historyFormat) {
+            v.history = texture(historyFormat, historyWidth, historyHeight);
+            v.reprojected = texture(historyFormat, historyWidth, historyHeight);
+            v.width = historyWidth;
+            v.height = historyHeight;
+            v.zeroTargets = true;
         }
         if (!v.autoExposure) {
             v.autoExposure=texture(MTLPixelFormatR32Float,2,1);
@@ -1049,7 +1096,8 @@ private:
             rgZeroTargets = v.rgIW != rg.iw || v.rgIH != rg.ih || !v.rgRecurrent[0] || !v.rgRecurrent[1] || !v.rgHeads;
             ok &= fit(v.rgHeads, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, false);
             ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
-            ok &= fit(v.rgPreparedColor, MTLPixelFormatRGBA16Float, p.rw, p.rh, metal4);
+            if (rg.usePreTonemapped) ok &= fit(v.rgPreparedColor, MTLPixelFormatRGBA16Float, p.rw, p.rh, metal4);
+            else v.rgPreparedColor = nil;
             for (auto &recurrent : v.rgRecurrent)
                 ok &= fit(recurrent, MTLPixelFormatRGBA8Unorm, rg.iw, rg.ih, false);
             v.rgIW = rg.iw;
@@ -1059,7 +1107,7 @@ private:
                 v.zeroTargets = true;
             ok &= fit(v.recurrent, MTLPixelFormatRGBA8Unorm, p.alignedUW, p.alignedUH, false);
         }
-        if (!rg.active && s.preparedColor) {
+        if (s.preparedColor) {
             // Lite Lossy's prepared colour is consumed only by its own PRE/
             // POST pair. Half-float storage halves the bandwidth of all three
             // passes; exact Int8Lite keeps float32 for bit-exact parity.
@@ -1105,7 +1153,8 @@ private:
         if ((p.copyMask & FSR4_INPUT_COPY_DEPTH) || depth_format(f.depth.pixelFormat)) ok &= fit(v.depthCopy,MTLPixelFormatR32Float,p.rw,p.rh,metal4);
         if (p.copyMask & FSR4_INPUT_COPY_MOTION) ok &= fit(v.motionCopy,MTLPixelFormatRG32Float,p.mvW,p.mvH,metal4);
         if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) ok &= fit(v.outputCopy,MTLPixelFormatRGBA32Float,p.uw,p.uh,metal4);
-        if (o.rcas && o.sharpness > 0) ok &= fit(v.rcasTemp,MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH,metal4);
+        if (rg.active) v.rcasTemp = nil;
+        else if (o.rcas && o.sharpness > 0) ok &= fit(v.rcasTemp,MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH,metal4);
         if (p.autoExposure) {
             ok &= fit(v.luma,MTLPixelFormatR32Float,std::max(ceil_div(p.rw,64),1u),std::max(ceil_div(p.rh,64),1u),metal4);
             if (!s.splitAutoExposure && !v.spdAtomicTexture) {
@@ -1178,12 +1227,15 @@ private:
         return true;
     }
 
-    // Match function_constant(0..8) in fsr41x_reduced_grid.metal.
-    static uint32_t rg_function_mask(const fsr41x_rg::Config &config, const Fsr4InputPrepared &p, bool skip, bool rcas) {
-        const bool flags[] = {config.depth5Tap, config.history5Tap, skip, config.useColorTile,
-                              p.depthReversed != 0, p.lowResMV != 0, p.jitteredMV != 0, p.autoExposure != 0, rcas};
+    // Match function_constant(0..11) in fsr41x_reduced_grid.metal.
+    static constexpr unsigned kRgFlagCount = 12;
+    static uint32_t rg_function_mask(const fsr41x_rg::Config &config, const Fsr4InputPrepared &p,
+                                     bool skip, bool rcas, bool preTonemapped, bool nonLinear, bool skipParticle) {
+        const bool flags[kRgFlagCount] = {config.depth5Tap, config.history5Tap, skip, config.useColorTile,
+            p.depthReversed != 0, p.lowResMV != 0, p.jitteredMV != 0, p.autoExposure != 0, rcas,
+            preTonemapped, nonLinear, skipParticle};
         uint32_t mask = 0;
-        for (unsigned i = 0; i < 9; ++i) mask |= uint32_t(flags[i]) << i;
+        for (unsigned i = 0; i < kRgFlagCount; ++i) mask |= uint32_t(flags[i]) << i;
         return mask;
     }
 
@@ -1192,7 +1244,7 @@ private:
         auto found = cache.find(mask);
         if (found != cache.end()) return found->second;
         auto constants = [MTLFunctionConstantValues new];
-        for (unsigned i = 0; i < 9; ++i) {
+        for (unsigned i = 0; i < kRgFlagCount; ++i) {
             const bool enabled = (mask & (1u << i)) != 0;
             [constants setConstantValue:&enabled type:MTLDataTypeBool atIndex:i];
         }
@@ -1588,15 +1640,18 @@ private:
         memcpy((uint8_t *)slot.constants.contents+offset,&value,sizeof(T));
     }
     static void fill_rg_constants(FrameSlot &slot, const fsr41x_rg::Geometry &rg,
-                                  const Fsr4InputPrepared &p, const Tensor &postCnbOut) {
+                                  const Fsr4InputPrepared &p, const Tensor &postCnbOut,
+                                  bool skip, uint32_t skipRuleMask) {
         const fsr41x_rg::RgPrepareConstants prepare{p.rw, p.rh, p.preExposure, p.autoExposure ? 1u : 0u};
         const fsr41x_rg::RgHeadsConstants heads{rg.gw, rg.gh, postCnbOut.offset, postCnbOut.strideY};
         const fsr41x_rg::RgFinalConstants final{
-            p.alignedUW, p.alignedUH, p.rw, p.rh,
+            p.uw, p.uh, p.rw, p.rh,
             {p.jitter[0], p.jitter[1]}, {p.mvScale[0], p.mvScale[1]},
             {float(rg.iw) / float(p.rw) * rg.effectiveKu, float(rg.ih) / float(p.rh) * rg.effectiveKu},
-            p.preExposure, p.previousPreExposure, rg.ultraPerformance ? 0.f : fsr41x_rg::kDefaultMotionClampGate,
-            p.reset ? 1u : 0u, {p.jitterCancellation[0], p.jitterCancellation[1]}, p.mvW, p.mvH, {0, 0}
+            p.preExposure, p.previousPreExposure,
+            (rg.ultraPerformance && !skip) ? 0.f : fsr41x_rg::kDefaultMotionClampGate,
+            p.reset ? 1u : 0u, {p.jitterCancellation[0], p.jitterCancellation[1]}, p.mvW, p.mvH,
+            rg.fastHistory ? fsr41x_rg::kFastHistoryStoreBias : 0.f, skipRuleMask
         };
         const fsr41x_rg::RgWarpConstants warp{
             rg.iw, rg.ih, p.rw, p.rh, {p.mvScale[0], p.mvScale[1]},
@@ -1684,7 +1739,8 @@ private:
             v.qualityPrevious,v.qualityCurrent,v.litePrevious,v.liteCurrent};
         for (id resource:resources) if(resource) slot.resources.push_back(resource);
         if (rgHeadsTable) {
-            slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgPreReproj, v.rgPreparedColor,
+            if (v.rgPreparedColor) slot.resources.push_back(v.rgPreparedColor);
+            slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgPreReproj,
                                                         v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
         }
         for(const auto &k:s.kernels) if(k.second.literalTables) slot.resources.push_back(k.second.literalTables);
@@ -1836,7 +1892,7 @@ private:
     id<MTLTexture> bind_texture(KernelTextureBinding kind,const Bindings &b) {
         switch(kind) {
         case KernelTextureBinding::InputColor: return b.color;
-        case KernelTextureBinding::PreparedColor: return b.preparedColor ?: b.view->preparedColor;
+        case KernelTextureBinding::PreparedColor: return b.view->preparedColor;
         case KernelTextureBinding::Depth: return b.depth;
         case KernelTextureBinding::Motion: return b.motion;
         case KernelTextureBinding::InputExposure: return b.exposure;
@@ -1847,7 +1903,7 @@ private:
         case KernelTextureBinding::History: return b.history ?: b.view->history;
         case KernelTextureBinding::Reprojected: return b.reprojected ?: b.view->reprojected;
         case KernelTextureBinding::MlsrOutput: return b.rcas?b.view->rcasTemp:b.output;
-        case KernelTextureBinding::RcasInput: return b.view->rcasTemp;
+        case KernelTextureBinding::RcasInput: return b.rcasInput ?: b.view->rcasTemp;
         case KernelTextureBinding::RcasOutput: return b.output;
         case KernelTextureBinding::Unknown: break;
         }

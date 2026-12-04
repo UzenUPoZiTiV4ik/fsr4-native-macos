@@ -18,8 +18,37 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from fsr411 import gen_fsr411_native as native  # noqa: E402
 from fsr411 import lossy2  # noqa: E402
+from fsr411.lossy_shaders import apply_lossy_post, apply_lossy_post_cells
+from fsr411.post_optimization import apply_post_optimization
 
 WEIGHTS = ROOT / lossy2.DEFAULT_WEIGHTS
+
+
+class Lossy2Post(unittest.TestCase):
+    def test_nov22_rules_survive_post_transforms(self):
+        for family in ("shaders", "ultraperformance"):
+            for tier in (1080, 2160, 4320):
+                with self.subTest(family=family, tier=tier):
+                    folder = "reimpl411" if tier == 1080 else f"reimpl{tier}"
+                    suffix = "" if tier == 1080 else f"_{tier}"
+                    path = ROOT / "third_party/fsr411" / family / folder / f"post_rev_411{suffix}.hlsl"
+                    post = apply_lossy_post(path.read_text(), tier, speck=True)
+                    optimized = apply_lossy_post_cells(apply_post_optimization(post))
+                    for source in (post, optimized):
+                        self.assertIn("float3 lossySamples[9];", source)
+                        self.assertRegex(source, r"if \(lossySkip != 0u\)\s*\{[^}]+"
+                                         r"lossySamples\[dy \* 3u \+ dx\] = currentSample;")
+                        self.assertIn("min(samples[4], min(max(samples[3], samples[5]), max(samples[1], samples[7])))", source)
+                        self.assertIn("max(blob - history, history - samples[4]) - (2.0f * span + 0.08f)", source)
+                        self.assertIn("result = lerp(result, current, sparkShare);", source)
+                        self.assertIn("if (i == 4u) continue;", source)
+                        self.assertIn("samples[4][c] < lower[c] && neighborMin[c] >= lower[c]", source)
+                        self.assertIn("samples[4][c] > upper[c] && neighborMax[c] <= upper[c]", source)
+                        self.assertIn("mean >= 0.7f * history", source)
+                        self.assertIn("mean <= 1.7f * history", source)
+                        self.assertIn("lossySamples, lossyMaximum - lossyMinimum, lossyAtRest, lossyOtherMotion", source)
+                    self.assertIn("currentSample = Fsr411PostColor[", optimized)
+                    self.assertIn("lossyDepthEdge = (Fsr411LossyCellFlags[cellIndex] & 8u)", optimized)
 
 
 @unittest.skipUnless(WEIGHTS.is_file(), "lossy2 weights not fetched")

@@ -202,14 +202,23 @@ static void read_settings(float &sharp, bool &rcas, int &profile, bool &pixelFix
 }
 
 static bool read_new_look() {
+    const int pin = fsr4_settings::environment_flag("FSR4_NEW_LOOK");
+    if (pin >= 0) return pin == 1;
     auto kv = read_kv(dist_path("panel.conf"));
-    return kv["new_look"] == "1";
+    return fsr4_settings::LossyGrid::read_digit(kv["new_look"].c_str(), "01", 1) == 1;
 }
 
-static void read_lossy_grid_settings(bool &enabled, float &gridDiv, float &filterWidth, int &frameSkip) {
+static fsr4_settings::LossyGrid read_lossy_grid() {
     const auto kv = read_kv(dist_path("panel.conf"));
-    fsr4_settings::LossyGrid grid = fsr4_settings::LossyGrid::from_environment();
+    auto grid = fsr4_settings::LossyGrid::parameters_from_environment();
     for (const auto &entry : kv) grid.read(entry.first.c_str(), entry.second.c_str());
+    const int pin = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
+    grid.enabled = pin >= 0 ? pin == 1 : grid.enabled;
+    return grid;
+}
+
+[[maybe_unused]] static void read_lossy_grid_settings(bool &enabled, float &gridDiv, float &filterWidth, int &frameSkip) {
+    const auto grid = read_lossy_grid();
     enabled = grid.enabled;
     gridDiv = grid.gridDiv;
     filterWidth = grid.filterWidth;
@@ -217,37 +226,47 @@ static void read_lossy_grid_settings(bool &enabled, float &gridDiv, float &filte
 }
 
 static bool lossy_grid_enabled() {
-    bool enabled = true;
-    float div = 0.f, width = 0.f;
-    int skip = 0;
-    read_lossy_grid_settings(enabled, div, width, skip);
-    return enabled;
+    return read_lossy_grid().enabled;
+}
+
+static int skip_from_menu_index(NSInteger index) {
+    static const int kSkip[4] = {0, 4, 3, 2};
+    return index >= 0 && index < 4 ? kSkip[index] : 0;
+}
+
+static NSInteger menu_index_for_skip(int skip) {
+    return skip == 4 ? 1 : skip == 3 ? 2 : skip == 2 ? 3 : 0;
 }
 
 // Keep manual lossy_grid* overrides when already present in panel.conf,
 // without writing implicit keys that would shadow bottle environment flags.
 static bool write_settings(float sharp, bool rcas, int profile, bool pixelFix, float strength, int newLook = -1,
-                           int lossyGrid = -1, float gridDiv = -1.f, float filterWidth = -1.f, int frameSkip = -1) {
-    if (newLook < 0) newLook = read_new_look() ? 1 : 0;
-    const auto existing = read_kv(dist_path("panel.conf"));
-    const bool hasGridKeys = existing.count("lossy_grid") || existing.count("lossy_grid_div")
-        || existing.count("lossy_filter_width") || existing.count("lossy_frame_skip");
-    const bool explicitGrid = lossyGrid != -1 || gridDiv != -1.f || filterWidth != -1.f || frameSkip != -1;
-    fsr4_settings::LossyGrid grid;
-    read_lossy_grid_settings(grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip);
-    if (lossyGrid != -1) grid.enabled = lossyGrid == 1;
-    if (gridDiv != -1.f) grid.gridDiv = grid.in_range_or_auto(gridDiv, 2.25f, 3.5f);
-    if (filterWidth != -1.f) grid.filterWidth = grid.in_range_or_auto(filterWidth, 1.f, 1.6f);
-    if (frameSkip != -1) grid.frameSkip = frameSkip >= 2 && frameSkip <= 4 ? frameSkip : 0;
+                           int lossyGrid = -1, float gridDiv = -1.f, float filterWidth = -1.f, int frameSkip = -1,
+                           int fastHistory = -1, int skipRules = -1) {
+    auto existing = read_kv(dist_path("panel.conf"));
+    if (newLook < 0) newLook = fsr4_settings::LossyGrid::read_digit(existing["new_look"].c_str(), "01", 1);
     const std::string p = dist_path("panel.conf"), tmp = p + ".tmp." + std::to_string(getpid());
     FILE *f = fopen(tmp.c_str(), "w");
     if (!f) return false;
     bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n",
                       sharp, rcas ? 1 : 0, profile_label(profile), pixelFix ? 1 : 0, strength, newLook == 1 ? 1 : 0) > 0;
-    if (ok && (hasGridKeys || explicitGrid)) {
-        ok = fprintf(f, "lossy_grid=%d\nlossy_grid_div=%.3f\nlossy_filter_width=%.3f\nlossy_frame_skip=%d\n",
-                     grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip) > 0;
-    }
+    // Round-trip untouched keys verbatim, including custom precision. Do not
+    // persist an environment pin or create Auto keys when only the checkbox moved.
+    auto keep = [&](const char *key) {
+        auto it = existing.find(key);
+        return it == existing.end() || fprintf(f, "%s=%s\n", key, it->second.c_str()) > 0;
+    };
+    ok = ok && (lossyGrid < 0 ? keep("lossy_grid") : fprintf(f, "lossy_grid=%d\n", lossyGrid == 1) > 0);
+    ok = ok && (gridDiv == -1.f ? keep("lossy_grid_div") : fprintf(f, "lossy_grid_div=%.3f\n",
+        fsr4_settings::LossyGrid::in_range_or_auto(gridDiv, 2.25f, 3.5f)) > 0);
+    ok = ok && (filterWidth == -1.f ? keep("lossy_filter_width") : fprintf(f, "lossy_filter_width=%.3f\n",
+        fsr4_settings::LossyGrid::in_range_or_auto(filterWidth, 1.f, 1.6f)) > 0);
+    ok = ok && (frameSkip == -1 ? keep("lossy_frame_skip") : fprintf(f, "lossy_frame_skip=%d\n",
+        frameSkip >= 2 && frameSkip <= 4 ? frameSkip : 0) > 0);
+    ok = ok && (fastHistory < 0 ? keep("lossy_fast_history") : fprintf(f, "lossy_fast_history=%d\n",
+        fastHistory == 1) > 0);
+    ok = ok && (skipRules < 0 ? keep("lossy_skip_rules") : fprintf(f, "lossy_skip_rules=%d\n",
+        skipRules >= 0 && skipRules <= 2 ? skipRules : 0) > 0);
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), p.c_str()) != 0) { unlink(tmp.c_str()); return false; }
     return true;
@@ -299,7 +318,11 @@ static bool write_capture_request(NSString **reason) {
 @property(nonatomic, strong) NSSlider *slider, *fixStrength;
 @property(nonatomic, strong) NSButton *rcas, *pixelFix;
 @property(nonatomic, strong, getter=experimentalLook) NSButton *newLook;
+@property(nonatomic, strong) NSButton *lossyGrid, *fastHistory;
+@property(nonatomic, strong) NSSegmentedControl *frameSkip, *skipRules;
+@property(nonatomic, strong) NSTextField *frameSkipLabel, *skipRulesLabel;
 @property(nonatomic, strong) NSSlider *modeSlider;
+@property(nonatomic, strong) NSMutableArray<NSTextField *> *modeLabels;
 @property(nonatomic, strong) NSTextField *modeValue, *modeExplanation, *profileHint;
 @property(nonatomic) int savedProfile;
 @property(nonatomic, strong) NSString *settingsError;
@@ -328,8 +351,33 @@ static void title_color(NSButton *button, NSColor *color) {
                      NSFontAttributeName: [NSFont systemFontOfSize:12]}];
 }
 
+- (void)refreshModeStops {
+    // Beta can make an additional Lossy stop available without trained weights.
+    int modes[8];
+    int count = panel_modes(modes);
+    if (self.modeLabels.count != count) {
+        for (NSTextField *name in self.modeLabels) [name removeFromSuperview];
+        self.modeLabels = [NSMutableArray arrayWithCapacity:count];
+        self.modeSlider.maxValue = count - 1;
+        self.modeSlider.numberOfTickMarks = count;
+        NSView *view = self.modeSlider.superview;
+        CGFloat width = NSWidth(view.bounds);
+        for (int i = 0; i < count; ++i) {
+            CGFloat center = 70 + (width - 140) * i / (count - 1);
+            NSTextField *name = label(@"", center - 58, NSMinY(self.modeSlider.frame) - 20, 116, NO);
+            name.alignment = NSTextAlignmentCenter;
+            name.font = [NSFont systemFontOfSize:11];
+            name.textColor = NSColor.lightGrayColor;
+            [self.modeLabels addObject:name];
+            [view addSubview:name];
+        }
+    }
+    for (int i = 0; i < count; ++i)
+        self.modeLabels[i].stringValue = [NSString stringWithUTF8String:mode_title(modes[i], true)];
+}
+
 - (void)build {
-    const CGFloat W = 660, H = 578;
+    const CGFloat W = 660, H = 628;
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
                      | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskHUDWindow;
     NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(40, 80, W, H)
@@ -400,15 +448,6 @@ static void title_color(NSButton *button, NSColor *color) {
     self.modeSlider.toolTip = kModeExplanation;
     self.modeSlider.accessibilityLabel = @"FSR processing mode, quality to performance";
     [v addSubview:self.modeSlider];
-    for (int i = 0; i < count; ++i) {
-        const CGFloat center = 70 + (W - 140) * i / (count - 1);
-        NSTextField *name = label([NSString stringWithUTF8String:mode_title(modes[i], true)],
-                                  center - 58, y - 24, 116, NO);
-        name.alignment = NSTextAlignmentCenter;
-        name.font = [NSFont systemFontOfSize:11];
-        name.textColor = NSColor.lightGrayColor;
-        [v addSubview:name];
-    }
     y -= 50;
     self.modeExplanation = [NSTextField wrappingLabelWithString:kModeExplanation];
     self.modeExplanation.frame = NSMakeRect(12, y - 48, W - 24, 48);
@@ -423,7 +462,7 @@ static void title_color(NSButton *button, NSColor *color) {
     [v addSubview:self.slider];
     self.sharpVal = label(@"", W - 12 - 46, y, 46, NO);
     self.sharpVal.alignment = NSTextAlignmentRight;
-    [v addSubview:self.sharpVal]; y -= 26;
+    [v addSubview:self.sharpVal]; y -= 28;
     self.rcas = [NSButton checkboxWithTitle:@"RCAS (FSR sharpening)" target:self action:@selector(changed:)];
     self.rcas.frame = NSMakeRect(12, y, W / 2 - 24, 18);
     self.rcas.state = rc ? NSControlStateValueOn : NSControlStateValueOff;
@@ -433,41 +472,77 @@ static void title_color(NSButton *button, NSColor *color) {
     self.pixelFix.frame = NSMakeRect(W / 2, y, 140, 18);
     self.pixelFix.state = fix ? NSControlStateValueOn : NSControlStateValueOff;
     title_color(self.pixelFix, NSColor.whiteColor);
-    self.pixelFix.toolTip = @"FSR 4.1.2 Lite only: a wider current-frame filter where the network rejects history, "
-                            @"so moving hair and thin detail are less blocky. Switching resets history.";
+    self.pixelFix.toolTip = @"Smooths blocky hair and thin edges in FSR 4.1.2 Lite. Turning it on or off resets history.";
     [v addSubview:self.pixelFix];
     // Strength applies on the next frame; no shader rebuild or history reset.
     self.fixStrength = [NSSlider sliderWithValue:strength minValue:0.0 maxValue:1.0 target:self action:@selector(changed:)];
     self.fixStrength.frame = NSMakeRect(W / 2 + 146, y - 2, W / 2 - 146 - 12 - 50, 22);
     self.fixStrength.continuous = YES;
-    self.fixStrength.toolTip = @"Pixelization fix strength: 0 keeps AMD's filter, 0.5 is the default, 1 widens it most (softer).";
+    self.fixStrength.toolTip = @"0 = standard Lite filter, 0.5 = default smoothing, 1.0 = strongest smoothing (softer).";
     self.fixStrength.accessibilityLabel = @"Pixelization fix strength";
     [v addSubview:self.fixStrength];
     self.fixVal = label(@"", W - 12 - 46, y, 46, NO);
     self.fixVal.alignment = NSTextAlignmentRight;
-    [v addSubview:self.fixVal]; y -= 26;
-    self.newLook = [NSButton checkboxWithTitle:@"Experimental new-look" target:self action:@selector(changed:)];
-    self.newLook.frame = NSMakeRect(12, y, W - 24, 20);
-    self.newLook.state = read_new_look() ? NSControlStateValueOn : NSControlStateValueOff;
-    title_color(self.newLook, NSColor.systemOrangeColor);
-    self.newLook.accessibilityLabel = @"Experimental new-look";
-    self.newLook.toolTip = @"Lite Lossy only: experimental particle, thin-line and depth-edge history rules. "
-                           @"May change softness, flicker and GPU cost. Switching resets history and may compile shaders. "
-                           @"Other FSR modes and ANR are unchanged.";
-    [v addSubview:self.newLook]; y -= 26;
-    self.profileHint = label(@"", 12, y, W - 24, NO);
+    [v addSubview:self.fixVal]; y -= 32;
+    self.lossyGrid = [NSButton checkboxWithTitle:@"Fast Beta mode" target:self action:@selector(changed:)];
+    self.lossyGrid.frame = NSMakeRect(12, y, 180, 20);
+    title_color(self.lossyGrid, NSColor.systemOrangeColor);
+    [v addSubview:self.lossyGrid];
+    self.newLook = [NSButton checkboxWithTitle:@"Preserve fine details" target:self action:@selector(changed:)];
+    self.newLook.frame = NSMakeRect(202, y, 220, 20);
+    title_color(self.newLook, NSColor.whiteColor);
+    [v addSubview:self.newLook];
+    self.fastHistory = [NSButton checkboxWithTitle:@"Lower VRAM (10-bit)" target:self action:@selector(changed:)];
+    self.fastHistory.frame = NSMakeRect(202, y, 220, 20);
+    title_color(self.fastHistory, NSColor.whiteColor);
+    self.fastHistory.toolTip = @"Recommended default: uses half the memory for frame history and runs a bit faster. "
+                               @"Uncheck only if you notice subtle color banding in dark scenes.";
+    [v addSubview:self.fastHistory];
+    y -= 36;
+    self.frameSkipLabel = label(@"Frame skip", 12, y + 4, 72, NO);
+    [v addSubview:self.frameSkipLabel];
+    self.frameSkip = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(86, y, 272, 26)];
+    self.frameSkip.segmentCount = 4;
+    self.frameSkip.segmentDistribution = NSSegmentDistributionFillEqually;
+    [self.frameSkip setLabel:@"Off" forSegment:0];
+    [self.frameSkip setLabel:@"1 of 4" forSegment:1];
+    [self.frameSkip setLabel:@"1 of 3" forSegment:2];
+    [self.frameSkip setLabel:@"1 of 2" forSegment:3];
+    self.frameSkip.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    self.frameSkip.target = self; self.frameSkip.action = @selector(changed:);
+    self.frameSkip.accessibilityLabel = @"Frame skip";
+    self.frameSkip.toolTip = @"Skips neural upscaling on some frames for extra FPS. "
+                             @"1 of 4 = subtle boost, 1 of 3 = balanced, 1 of 2 = maximum FPS.";
+    [v addSubview:self.frameSkip];
+    self.skipRulesLabel = label(@"Skip quality", 374, y + 4, 76, NO);
+    [v addSubview:self.skipRulesLabel];
+    self.skipRules = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(452, y, W - 464, 26)];
+    self.skipRules.segmentCount = 3;
+    self.skipRules.segmentDistribution = NSSegmentDistributionFillEqually;
+    [self.skipRules setLabel:@"Auto" forSegment:0];
+    [self.skipRules setLabel:@"High" forSegment:1];
+    [self.skipRules setLabel:@"Fast" forSegment:2];
+    self.skipRules.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    self.skipRules.target = self; self.skipRules.action = @selector(changed:);
+    self.skipRules.accessibilityLabel = @"Skipped-frame quality";
+    self.skipRules.toolTip = @"Cleanup on skipped frames. Auto picks High on M5 and Fast on M1-M4. "
+                             @"High cleans both motion trails and bright sparks; Fast cleans motion trails with less GPU work.";
+    [v addSubview:self.skipRules];
+    self.profileHint = [NSTextField wrappingLabelWithString:@""];
+    self.profileHint.frame = NSMakeRect(12, 106, W - 24, 32);
     self.profileHint.font = [NSFont systemFontOfSize:11];
     self.profileHint.textColor = NSColor.lightGrayColor;
-    [v addSubview:self.profileHint]; y -= 34;
+    self.profileHint.maximumNumberOfLines = 2;
+    [v addSubview:self.profileHint];
 
     self.captureButton = [NSButton buttonWithTitle:@"Record diagnostics"
         target:self action:@selector(requestCapture:)];
     self.captureButton.bezelStyle = NSBezelStyleRounded;
-    self.captureButton.frame = NSMakeRect(12, y - 4, W - 24, 30);
+    self.captureButton.frame = NSMakeRect(12, 64, W - 24, 30);
     self.captureButton.toolTip = @"Record 8 frames 1.5 seconds after clicking.";
     [v addSubview:self.captureButton];
     self.captureMessage = [NSTextField wrappingLabelWithString:@"In 1.5 s: move the camera"];
-    self.captureMessage.frame = NSMakeRect(12, 12, W - 24, 54);
+    self.captureMessage.frame = NSMakeRect(12, 12, W - 24, 44);
     self.captureMessage.font = [NSFont systemFontOfSize:11];
     self.captureMessage.textColor = NSColor.lightGrayColor;
     self.captureMessage.maximumNumberOfLines = 3;
@@ -486,8 +561,13 @@ static void title_color(NSButton *button, NSColor *color) {
     const int profile = profile_after_change(self.savedProfile, (NSInteger)llround(self.modeSlider.doubleValue),
                                               sender == self.modeSlider, fix);
     const int newLook = sender == self.newLook ? (self.newLook.state == NSControlStateValueOn) : -1;
+    const int lossyGrid = sender == self.lossyGrid ? (self.lossyGrid.state == NSControlStateValueOn) : -1;
+    const int frameSkip = sender == self.frameSkip ? skip_from_menu_index(self.frameSkip.selectedSegment) : -1;
+    const int fastHistory = sender == self.fastHistory ? (self.fastHistory.state == NSControlStateValueOn) : -1;
+    const int skipRules = sender == self.skipRules ? (int)self.skipRules.selectedSegment : -1;
     const bool saved = write_settings((float)self.slider.doubleValue, self.rcas.state == NSControlStateValueOn,
-                                     profile, fix, (float)self.fixStrength.doubleValue, newLook);
+                                     profile, fix, (float)self.fixStrength.doubleValue, newLook, lossyGrid,
+                                     -1.f, -1.f, frameSkip, fastHistory, skipRules);
     self.settingsError = saved ? nil : @"Could not save panel settings.";
     [self refresh];
 }
@@ -606,17 +686,22 @@ static void title_color(NSButton *button, NSColor *color) {
     float s, strength; bool rc, fix; int profile;
     read_settings(s, rc, profile, fix, strength, st.ok && age <= 3.0 ? st.profile : -1);
     self.savedProfile = profile;
+    [self refreshModeStops];
     const NSInteger stop = stop_for_profile(profile);
     if (!self.modeSlider.highlighted)
         self.modeSlider.doubleValue = stop >= 0 ? stop : stop_for_profile(5);
     const bool newLook = read_new_look();
-    fsr4_settings::LossyGrid grid;
-    read_lossy_grid_settings(grid.enabled, grid.gridDiv, grid.filterWidth, grid.frameSkip);
+    const auto grid = read_lossy_grid();
     const bool lossyProfile = profile == 4 || profile == 7;
     const bool reducedGrid = lossyProfile && grid.enabled;
-    NSString *suffix = profile == 7 && !reducedGrid && newLook ? @" + new-look" : @"";
-    if (reducedGrid && grid.frameSkip)
-        suffix = [NSString stringWithFormat:@" (skip 1/%d)", grid.frameSkip];
+    NSString *suffix = @"";
+    if (reducedGrid) {
+        suffix = grid.frameSkip
+            ? [NSString stringWithFormat:@" (Fast Beta, skip 1/%d)", grid.frameSkip]
+            : @" (Fast Beta)";
+    } else if (profile == 7 && newLook) {
+        suffix = @" + fine details";
+    }
     self.modeValue.stringValue = [NSString stringWithFormat:@"%s%@%@", mode_title(profile),
                                   suffix,
                                   stop < 0 ? @" - not selectable" : @""];
@@ -625,8 +710,45 @@ static void title_color(NSButton *button, NSColor *color) {
     // FSR4_VERSION=4.0.2 in the bottle pins the old model; the modes then do nothing.
     const bool pinned = st.ok && st.active && age <= 3.0 && st.version == "4.0.2" && profile != 3;
     self.modeSlider.enabled = !pinned;
-    self.newLook.state = newLook ? NSControlStateValueOn : NSControlStateValueOff;
-    self.newLook.enabled = profile == 7 && g_has_lite_lossy && !pinned && !reducedGrid;
+    const int gridPin = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
+    const int lookPin = fsr4_settings::environment_flag("FSR4_NEW_LOOK");
+    NSString *betaTip = @"Faster Lossy engine (Beta 2): higher FPS and half the history memory, with slightly softer fine details. "
+                         @"Unlocks Frame skip, Lite Ultra Performance, non-linear SDR games, and up to 5K.";
+    const bool showBeta = lossyProfile && !pinned;
+    const bool showBetaControls = showBeta && reducedGrid;
+    const bool showNewLook = profile == 7 && g_has_lite_lossy && !pinned && !reducedGrid;
+    const bool showSkipQuality = showBetaControls && grid.frameSkip > 0;
+
+    self.lossyGrid.hidden = !showBeta;
+    self.lossyGrid.enabled = showBeta && gridPin < 0;
+    self.lossyGrid.state = reducedGrid ? NSControlStateValueOn : NSControlStateValueOff;
+    title_color(self.lossyGrid, self.lossyGrid.enabled ? NSColor.systemOrangeColor : NSColor.grayColor);
+    self.lossyGrid.toolTip = gridPin < 0 ? betaTip : [NSString stringWithFormat:@"Set by FSR4_LOSSY_GRID=%d. %@", gridPin, betaTip];
+
+    self.newLook.hidden = !showNewLook;
+    self.newLook.state = showNewLook && newLook ? NSControlStateValueOn : NSControlStateValueOff;
+    self.newLook.enabled = showNewLook && lookPin < 0;
+    title_color(self.newLook, self.newLook.enabled ? NSColor.whiteColor : NSColor.grayColor);
+    self.newLook.toolTip = lookPin >= 0 ? [NSString stringWithFormat:@"Set by FSR4_NEW_LOOK=%d.", lookPin]
+        : @"Default for Lite Lossy: keeps thin lines, wires, and small particles sharper.";
+
+    self.fastHistory.hidden = !showBetaControls;
+    self.fastHistory.state = grid.fastHistory ? NSControlStateValueOn : NSControlStateValueOff;
+    self.fastHistory.enabled = showBetaControls;
+    title_color(self.fastHistory, self.fastHistory.enabled ? NSColor.whiteColor : NSColor.grayColor);
+
+    self.frameSkipLabel.hidden = !showBetaControls;
+    self.frameSkip.hidden = !showBetaControls;
+    self.frameSkip.selectedSegment = menu_index_for_skip(grid.frameSkip);
+    self.frameSkip.enabled = showBetaControls;
+    self.frameSkipLabel.textColor = self.frameSkip.enabled ? NSColor.whiteColor : NSColor.grayColor;
+
+    self.skipRulesLabel.hidden = !showSkipQuality;
+    self.skipRules.hidden = !showSkipQuality;
+    self.skipRules.selectedSegment = (grid.skipRules >= 0 && grid.skipRules <= 2 ? grid.skipRules : 0);
+    self.skipRules.enabled = showSkipQuality;
+    self.skipRulesLabel.textColor = self.skipRules.enabled ? NSColor.whiteColor : NSColor.grayColor;
+
     const bool lite = profile == 5 || profile == 6;
     self.pixelFix.hidden = !lite || pinned;
     NSControlStateValue wantFix = profile == 6 || (!lite && fix) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -637,21 +759,46 @@ static void title_color(NSButton *button, NSColor *color) {
     self.fixVal.stringValue = [NSString stringWithFormat:@"%.2f", strength];
     if (!self.fixStrength.highlighted && fabs(self.fixStrength.doubleValue - strength) > 1e-3)
         self.fixStrength.doubleValue = strength;
+
+    const CGFloat hintY = showBetaControls ? 106 : showBeta ? 142 : 174;
+    NSRect hintFrame = self.profileHint.frame;
+    if (fabs(hintFrame.origin.y - hintY) > 0.5) {
+        hintFrame.origin.y = hintY;
+        self.profileHint.frame = hintFrame;
+    }
+
+    NSString *rgHint = nil;
+    if (reducedGrid) {
+        if (grid.frameSkip > 0) {
+            NSString *cleanup = grid.skipRules == 2 ? @"fast motion cleanup" : @"motion and spark cleanup";
+            rgHint = [NSString stringWithFormat:@"Fast Beta + Frame skip (1 of %d): skips upscaling every %d%s frame for extra FPS, with %@.",
+                      grid.frameSkip, grid.frameSkip, grid.frameSkip == 2 ? "nd" : grid.frameSkip == 3 ? "rd" : "th", cleanup];
+        } else if (profile == 4) {
+            rgHint = @"Fast Beta (Full): higher FPS and half history memory, with slightly softer details. Pick Frame skip for more FPS.";
+        } else {
+            rgHint = @"Fast Beta (Lite): highest FPS and half history memory, with slightly softer details. Pick Frame skip for more FPS.";
+        }
+    }
     self.profileHint.stringValue = self.settingsError ?: (pinned
         ? @"The bottle pins FSR 4.0.2 (FSR4_VERSION)."
-        : reducedGrid ? @"Reduced-grid lossy: smaller network grid, full-size Metal final pass."
+        : reducedGrid ? rgHint
         : (profile == 7 || profile == 8) && !g_has_lite_lossy
-            ? @"Lite Lossy weights/import.json missing or invalid. Run make lite-lossy-weights; saved mode is unchanged."
-        : profile == 7 && newLook ? @"new-look: experimental visual rules; linear input up to 4K. Turn off to restore the previous look."
-        : profile == 7 ? @"FSR 4.1.2 Lite Lossy: trained INT8 weights, no fallback to ordinary Lite."
+            ? @"Lite Lossy weights are missing. Run make lite-lossy-weights, or switch to another mode."
+        : profile == 7 && newLook
+            ? @"High FPS with crisp thin lines and particles (default). Turn on Fast Beta mode for extra FPS and Frame skip."
+        : profile == 4 && !g_has_lossy2
+            ? @"Full Lossy weights are missing. Install them or turn on Fast Beta mode."
+        : profile == 7
+            ? @"High FPS mode without extra detail preservation. Turn on Fast Beta mode for extra FPS and Frame skip."
         : profile == 8 ? @"Tiled is no longer offered in the panel. Choose another mode; your saved setting is kept until then."
-        : profile == 5 ? @"FSR 4.1.2 INT8 Lite: AMD's smaller model, evaluated every frame."
-        : profile == 6 ? @"FSR 4.1.2 Lite with pixelization fix: wider filter where history is rejected."
-        : profile == 3 ? @"FSR 4: previous model (4.0.2)."
-        : profile == 2 ? @"FSR 4.1.2 Exact: the full network every frame, fast PRE/POST math."
-        : profile == 4 ? @"FSR 4.1.2 Lossy: six retrained layers, fewer specks in foliage."
+        : profile == 5 ? @"Balanced speed and quality. Runs AMD's lighter FSR 4.1.2 model on every frame."
+        : profile == 6 ? @"Lighter FSR 4.1.2 model with extra smoothing for blocky hair and thin edges."
+        : profile == 3 ? @"Previous FSR 4.0.2 model."
+        : profile == 2 ? @"Best image quality. Runs the full FSR 4.1.2 model on every frame."
+        : profile == 4
+            ? @"Faster full-size model. Turn on Fast Beta mode for extra FPS and Frame skip."
         : profile == 1 ? @"This saved mode was removed. Select FSR 4.1.2 Lossy or FSR 4.1.2 Lite."
-        : @"FSR 4.1.1 Exact (bit-exact reference), set by FSR4_PROFILE.");
+        : @"FSR 4.1.1 reference mode, set by FSR4_PROFILE.");
     self.sharpVal.stringValue = [NSString stringWithFormat:@"%.2f", s];
     if (!self.slider.highlighted && fabs(self.slider.doubleValue - s) > 1e-3) self.slider.doubleValue = s;
     NSControlStateValue want = rc ? NSControlStateValueOn : NSControlStateValueOff;

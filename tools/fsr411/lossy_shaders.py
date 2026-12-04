@@ -7,7 +7,8 @@ included or executed. These transformations require the native POST-CNB
 cache; they preserve the exact imported files and a separate exact profile.
 The network's October 7 folding/rounding policy stays in lossy.py. The
 history rules below incorporate motion-boundary clamping and at-rest content
-tests documented through dll-2026-10-14; this is not whole-release parity.
+tests documented through dll-2026-10-14. The lossy2 path also adapts the
+dll-2026-11-22 spark and depth-edge rules; this is not whole-release parity.
 
 Host contract: b2 is four uints (skip, block width, block height, reserved).
 u12 is a dense uint4 per 4x4 output block (signed motion x/y, signed-depth
@@ -122,7 +123,7 @@ void Fsr411LossyRecord(uint2 pixel, float2 velocity, int2 selectedDepth, bool in
 """
 
 
-POST_HELPERS = r"""
+POST_COMMON = r"""
 uint4 Fsr411LossyReadMotion(int2 cell)
 {
     int2 clampedCell = clamp(cell, int2(0, 0), int2(width / 2u, height / 2u) - 1);
@@ -235,7 +236,10 @@ bool Fsr411LossyDepthEdge(int2 cell, uint4 own)
     return edge != 0u;
 }
 
-// At a depth edge in motion, keep a skipped frame's result within 0.9x..1.5x
+"""
+
+# Preserve the legacy lossy POST source, including its inactive speck helper.
+POST_HELPERS = POST_COMMON + r"""// At a depth edge in motion, keep a skipped frame's result within 0.9x..1.5x
 // of the history unless the nine current samples moved that far themselves.
 // This removes dark and bright specks that the reused weights leave in
 // foliage against a distant background.
@@ -251,6 +255,58 @@ float3 Fsr411LossySpeck(float3 result, float3 current, float3 history, float3 me
             result[channel] = max(result[channel], history[channel] * 0.9f);
         if (mean[channel] <= history[channel] * 1.7f)
             result[channel] = min(result[channel], history[channel] * 1.5f);
+    }
+    return result;
+}
+"""
+
+
+NOV22_SPECK = r"""// Full POST has one reprojected color, not Lite's history neighborhood.
+// Use the current footprint's span as a conservative contrast threshold.
+float3 Fsr411LossySpeck(float3 result, float3 current, float3 history, float3 mean,
+                        float3 samples[9], float3 span, bool atRest, bool otherMotion,
+                        bool uncovered, bool depthEdge)
+{
+    bool darkEdge = !atRest && all(history <= max(current * 0.1f, 0.0f));
+    if (uncovered || darkEdge)
+        return current;
+
+    // Require support on both axes: a wire or isolated glint is not a blob.
+    float3 blob = min(samples[4], min(max(samples[3], samples[5]), max(samples[1], samples[7])));
+    // Full's linear-input mu-law is 0.1174 * ln(1 + 150 * exposedColor).
+    // A 0.08 difference is almost a doubling in its bright log range.
+    float3 spark = saturate((max(blob - history, history - samples[4]) - (2.0f * span + 0.08f)) / (span + 0.08f));
+    float sparkShare = max(spark.x, max(spark.y, spark.z));
+    result = lerp(result, current, sparkShare);
+    if (atRest || !depthEdge)
+        return result;
+
+    float3 lower = 0.9f * history;
+    float3 upper = 1.5f * history;
+    bool3 applyFloor = mean >= 0.7f * history;
+    bool3 applyCeiling = mean <= 1.7f * history;
+    if (otherMotion)
+    {
+        // A newly revealed surface is not a speck: clamp only an isolated
+        // center whose eight neighbors all support the history bound.
+        float3 neighborMin = samples[0];
+        float3 neighborMax = samples[0];
+        [unroll] for (uint i = 1u; i < 9u; ++i)
+        {
+            if (i == 4u) continue;
+            neighborMin = min(neighborMin, samples[i]);
+            neighborMax = max(neighborMax, samples[i]);
+        }
+        [unroll] for (uint c = 0u; c < 3u; ++c)
+        {
+            applyFloor[c] = applyFloor[c] && samples[4][c] < lower[c] && neighborMin[c] >= lower[c];
+            applyCeiling[c] = applyCeiling[c] && samples[4][c] > upper[c] && neighborMax[c] <= upper[c];
+        }
+    }
+    [unroll] for (uint channel = 0u; channel < 3u; ++channel)
+    {
+        if (applyFloor[channel]) result[channel] = max(result[channel], lower[channel]);
+        if (applyCeiling[channel]) result[channel] = min(result[channel], upper[channel]);
     }
     return result;
 }
@@ -301,7 +357,7 @@ def apply_lossy_post(source, tier, speck=False):
     Per destination pixel p, select CNB cell floor((p + D) / 2) and the CT2D
     coefficients for parity(p + D). Clamping applies to the cell, preserving
     parity for odd motion at the viewport edge as in the reference policy.
-    speck adds the FSR 4.1.2 Lossy depth-edge speck clamp (lossy2 profile).
+    speck adds the Nov 22 spark and depth-edge rules (lossy2 profile).
     """
     _tier(tier)
     marker = "// fsr411-generated-lossy-post: tier=%d speck=%d\n" % (tier, int(speck))
@@ -335,7 +391,7 @@ def apply_lossy_post(source, tier, speck=False):
     source = source[:start] + initial + source[end:]
     source = _replace(source, "[numthreads(256, 1, 1)]",
                       _declarations(tier) + "static const bool FSR411_LOSSY_SPECK = %s;\n" % ("true" if speck else "false")
-                      + POST_HELPERS + "\n[numthreads(256, 1, 1)]")
+                      + (POST_COMMON + NOV22_SPECK if speck else POST_HELPERS) + "\n[numthreads(256, 1, 1)]")
     coords = "        uint2 tid = uint2((uint)(ix * 2) + (uint)off.x, (uint)(iy * 2) + (uint)off.y);"
     displaced = """
         uint4 pixelCnb = uint4(packedVss[0], packedVss[1], packedVss[2], packedVss[3]);
@@ -354,24 +410,28 @@ def apply_lossy_post(source, tier, speck=False):
     for word in range(4):
         old = "packedVss[%d], ct[ch2]);" % word
         source = _replace(source, old, "pixelCnb[%d], ct[ch2]);" % word)
+    sample_array = "\n        float3 lossySamples[9];" if speck else ""
+    capture = "\n                    lossySamples[dy * 3u + dx] = currentSample;" if speck else ""
     source = _replace(source, "        float3 up = 0.0f;", "        float3 up = 0.0f;\n"
-                      "        float3 lossyMinimum = 3.402823466e+38f, lossyMaximum = -3.402823466e+38f, lossySum = 0.0f;")
+                      "        float3 lossyMinimum = 3.402823466e+38f, lossyMaximum = -3.402823466e+38f, lossySum = 0.0f;" + sample_array)
     source = _replace(source, "                up += ApplyMuLaw411(r_input_color[pc], exposure) * g;", """                float3 currentSample = ApplyMuLaw411(r_input_color[pc], exposure);
                 up += currentSample * g;
                 if (lossySkip != 0u)
                 {
                     lossyMinimum = min(lossyMinimum, currentSample);
                     lossyMaximum = max(lossyMaximum, currentSample);
-                    lossySum += currentSample;
+                    lossySum += currentSample;""" + capture + """
                 }""")
     mix = "        float3 res = up * (1.0f - bf) + reproj * bf;"
+    speck_args = ("lossySamples, lossyMaximum - lossyMinimum, lossyAtRest, lossyOtherMotion, "
+                  if speck else "lossyAtRest, ")
     source = _replace(source, mix, mix + "\n" + r"""        if (lossySkip != 0u)
         {
             res = Fsr411LossyResolve(up, reproj, lossyMinimum, lossyMaximum, 1.0f - bf,
                                     lossyAtRest, lossyOtherMotion, lossyUncovered);
             if (FSR411_LOSSY_SPECK)
                 res = Fsr411LossySpeck(res, up, reproj, lossySum * (1.0f / 9.0f),
-                                       lossyAtRest, lossyUncovered, lossyDepthEdge);
+                                       """ + speck_args + """lossyUncovered, lossyDepthEdge);
         }
 """)
     return marker + source

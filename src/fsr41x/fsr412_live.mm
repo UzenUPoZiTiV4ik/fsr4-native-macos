@@ -13,9 +13,6 @@ bool options_for(const Fsr4LiveFrameV2 &f,fsr412::Frame &frame,fsr412::Options &
     int panelProfile=5;fsr4_live_get_profile(&panelProfile);
     o.profile=fsr412::profile_from_int(panelProfile);
     o.neuralTileSize=panelProfile==8?512u:0u;
-    int newLook=0;
-    if (panelProfile==7) fsr4_live_get_new_look(&newLook);
-    o.newLook=panelProfile==7 && newLook!=0;
     if(auto tile=env("FSR4_NEURAL_TILE_SIZE")) {
         if(o.profile!=fsr412::Profile::Int8LiteLossy) {
             error="FSR4_NEURAL_TILE_SIZE is supported only by FSR 4.1.2 Lite Lossy";return false;
@@ -28,6 +25,12 @@ bool options_for(const Fsr4LiveFrameV2 &f,fsr412::Frame &frame,fsr412::Options &
     if (panelProfile==6) fsr4_live_get_pixelization_strength(&strength);
     fsr412::apply_pixel_fix(o,panelProfile==6,strength);
     if(!env_options(f,frame,o,"FSR 4.1.2",error))return false;
+    // new-look is a preference for supported live frames. A tiled, nonlinear
+    // or >4K input must still run its ordinary Lite Lossy path by default.
+    int newLook = 0;
+    if (panelProfile == 7 && !o.neuralTileSize && o.colorspace == 0 && f.frame.uw <= 3840 && f.frame.uh <= 2160)
+        fsr4_live_get_new_look(&newLook);
+    o.newLook = newLook != 0;
     if (!apply_live_lossy_grid(o, panelProfile == 7, error)) return false;
     {
         std::string optionError;

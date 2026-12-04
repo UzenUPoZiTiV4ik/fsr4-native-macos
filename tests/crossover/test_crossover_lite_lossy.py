@@ -70,11 +70,10 @@ class LiteLossyInstallerTest(unittest.TestCase):
                 for name in present:
                     (base / name).write_bytes(b"fixture")
                 for profile in installer.LITE_LOSSY_PROFILES:
-                    # Reduced-grid Lite Lossy uses base AMD weights; legacy full-grid
-                    # (FSR4_LOSSY_GRID=0) and tiled still require external weights.
-                    env = {"FSR4_LOSSY_GRID": "0"} if profile == "int8-lite-lossy" else {}
+                    # Full-grid Lite Lossy (default) and tiled require external weights;
+                    # Reduced-Grid Beta (FSR4_LOSSY_GRID=1) uses base AMD weights.
                     with self.subTest(present=present, profile=profile), \
-                         patch.dict(installer.os.environ, env, clear=True), \
+                         patch.dict(installer.os.environ, {}, clear=True), \
                          patch.object(installer, "ROOT", root), \
                          patch("sys.argv", ["crossover_fsr4.py", "install", "--no-bottle",
                                             "--profile", profile]), \
@@ -135,46 +134,49 @@ class LiteLossyInstallerTest(unittest.TestCase):
                 self.assertEqual((root / "backups/panel.conf").read_text(), previous)
 
     def test_reference_verifies_each_actual_profile_and_queries_it(self):
-        for profile in installer.LITE_LOSSY_PROFILES:
-            for alias in (profile, profile.removeprefix("int8-")):
-                with self.subTest(profile=profile, alias=alias), tempfile.TemporaryDirectory() as directory:
-                    root = Path(directory)
-                    testcase = root / "testcases/testcase_quality_720to1080"
-                    testcase.mkdir(parents=True)
-                    (testcase / "meta.json").write_text("{}")
-                    info = {"device": "fixture CPU", "backend": "int8-scalar", "reason": "mocked"}
+        cases = [(profile, alias, False)
+                 for profile in installer.LITE_LOSSY_PROFILES
+                 for alias in (profile, profile.removeprefix("int8-"))]
+        cases.append(("int8-lite-lossy", "lite-lossy", True))
+        for profile, alias, expect_rg in cases:
+            with self.subTest(profile=profile, alias=alias, rg=expect_rg), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                testcase = root / "testcases/testcase_quality_720to1080"
+                testcase.mkdir(parents=True)
+                (testcase / "meta.json").write_text("{}")
+                info = {"device": "fixture CPU", "backend": "int8-scalar", "reason": "mocked"}
 
-                    expect_rg = profile == "int8-lite-lossy"
-
-                    def run(command, **kwargs):
-                        if command[0] == str(root / "tools/bin/fsr4mac"):
-                            expected = ["--fsr-version", "4.1.2", "--profile", profile]
-                            if expect_rg:
-                                expected.append("--reduced-grid")
-                            expected.append("--scalar")
-                            self.assertEqual(command[-len(expected):], expected)
-                            destination = Path(command[2])
-                            self.assertIn(profile, destination.name)
-                            destination.mkdir(parents=True)
-                            (destination / "f00_out.bin").write_bytes(profile.encode())
-                            (destination / "run.json").write_text(json.dumps(
-                                {"fsr_version": "4.1.2", "profile": profile, "backend": "int8-scalar",
-                                 "rg_active": expect_rg}))
-
-                    with patch.object(installer, "ROOT", root), \
-                         patch.object(installer, "DIST", root / "dist/crossover"), \
-                         patch.object(installer, "require_lite_lossy_weights") as require, \
-                         patch.object(installer, "run", side_effect=run), \
-                         patch.object(installer.subprocess, "check_output", return_value=json.dumps(info)) as query:
-                        reference = installer.build_reference(
-                            {"FSR4_VERSION": "4.1.2", "FSR4_PROFILE": alias, "FSR4_MODEL": "scalar"})
-                        self.assertEqual(reference.read_bytes(), profile.encode())
+                def run(command, **kwargs):
+                    if command[0] == str(root / "tools/bin/fsr4mac"):
+                        expected = ["--fsr-version", "4.1.2", "--profile", profile]
                         if expect_rg:
-                            require.assert_not_called()
-                        else:
-                            require.assert_called_once_with()
-                        self.assertEqual(query.call_args.args[0][-6:],
-                                         ["--fsr-version", "4.1.2", "--profile", profile, "--backend-info", "scalar"])
+                            expected.append("--reduced-grid")
+                        expected.append("--scalar")
+                        self.assertEqual(command[-len(expected):], expected)
+                        destination = Path(command[2])
+                        self.assertIn(profile, destination.name)
+                        destination.mkdir(parents=True)
+                        (destination / "f00_out.bin").write_bytes(profile.encode())
+                        (destination / "run.json").write_text(json.dumps(
+                            {"fsr_version": "4.1.2", "profile": profile, "backend": "int8-scalar",
+                             "rg_active": expect_rg}))
+
+                env = {"FSR4_VERSION": "4.1.2", "FSR4_PROFILE": alias, "FSR4_MODEL": "scalar"}
+                if expect_rg:
+                    env["FSR4_LOSSY_GRID"] = "1"
+                with patch.object(installer, "ROOT", root), \
+                     patch.object(installer, "DIST", root / "dist/crossover"), \
+                     patch.object(installer, "require_lite_lossy_weights") as require, \
+                     patch.object(installer, "run", side_effect=run), \
+                     patch.object(installer.subprocess, "check_output", return_value=json.dumps(info)) as query:
+                    reference = installer.build_reference(env)
+                    self.assertEqual(reference.read_bytes(), profile.encode())
+                    if expect_rg:
+                        require.assert_not_called()
+                    else:
+                        require.assert_called_once_with()
+                    self.assertEqual(query.call_args.args[0][-6:],
+                                     ["--fsr-version", "4.1.2", "--profile", profile, "--backend-info", "scalar"])
 
     def test_reference_backend_rejected_before_build_or_install(self):
         for profile in installer.LITE_LOSSY_PROFILES:
@@ -205,12 +207,11 @@ class LiteLossyInstallerTest(unittest.TestCase):
                     testcase = root / "testcases/testcase_quality_720to1080"
                     testcase.mkdir(parents=True)
                     (testcase / "meta.json").write_text("{}")
-                    suffix = "-rg-auto" if profile == "int8-lite-lossy" else "-auto"
-                    refdir = root / "dist/crossover" / ("reference-4.1.2-" + profile + suffix)
+                    refdir = root / "dist/crossover" / ("reference-4.1.2-" + profile + "-auto")
                     refdir.mkdir(parents=True)
                     (refdir / "run.json").write_text(json.dumps(
                         {"fsr_version": "4.1.2", "profile": actual, "backend": actual_backend,
-                         "rg_active": profile == "int8-lite-lossy"}))
+                         "rg_active": False}))
                     info = {"device": "fixture CPU", "backend": "int8-mpp", "reason": "mocked"}
                     with patch.object(installer, "ROOT", root), \
                          patch.object(installer, "DIST", root / "dist/crossover"), \

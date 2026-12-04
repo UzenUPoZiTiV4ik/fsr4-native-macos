@@ -46,17 +46,39 @@ int main() { @autoreleasepool { try {
     require(mkdir((g_root + "/build").c_str(), 0700) == 0, "cannot create build fixture");
     const std::string base = g_root + "/build/fsr412_lossy";
     require(mkdir(base.c_str(), 0700) == 0, "cannot create weights fixture");
-    // Legacy full-grid lossy requires external weights when FSR4_LOSSY_GRID=0.
-    setenv("FSR4_LOSSY_GRID", "0", 1);
+    require(mkdir((g_root + "/dist").c_str(), 0700) == 0, "cannot create dist fixture");
+    require(mkdir((g_root + "/dist/crossover").c_str(), 0700) == 0, "cannot create panel fixture");
+    for (const char *key : {"FSR4_PROFILE", "FSR4_NEW_LOOK", "FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV",
+                            "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP",
+                            "FSR4_LOSSY_FAST_HISTORY", "FSR4_LOSSY_SKIP_RULES"}) unsetenv(key);
     g_has402 = g_has_lossy2 = false;
     g_has_lite_lossy = has_lite_lossy();
     require(!g_has_lite_lossy, "missing weights offered legacy Lite Lossy");
-    require(stop_for_profile(7) == -1 && stop_for_profile(8) == -1, "missing legacy modes are shown");
-    // With default reduced-grid enabled, Lossy and Lite Lossy need only base AMD weights.
-    unsetenv("FSR4_LOSSY_GRID");
-    require(stop_for_profile(4) >= 0 && stop_for_profile(7) >= 0 && stop_for_profile(8) == -1,
-            "default reduced-grid did not unlock Lossy and Lite Lossy");
-    setenv("FSR4_LOSSY_GRID", "0", 1);
+    check_grid(false, 0, 0, 0);
+    require(read_new_look(), "missing settings did not enable new-look");
+    require(stop_for_profile(4) == -1 && stop_for_profile(7) == -1 && stop_for_profile(8) == -1,
+            "full-grid Lossy stops offered without weights");
+
+    // Without weights, only opting into Beta (saved or pinned) unlocks both Lossy stops.
+    for (bool savedGrid : {false, true}) {
+        const bool savedLook = !savedGrid;
+        require(write_settings(.5f, true, 7, false, .5f, savedLook, savedGrid), "cannot save Lossy preferences");
+        require((stop_for_profile(4) >= 0) == savedGrid && (stop_for_profile(7) >= 0) == savedGrid,
+                "saved Beta preference did not control Lossy stops");
+        require(read_new_look() == savedLook, "saved new-look preference ignored");
+        setenv("FSR4_LOSSY_GRID", savedGrid ? "0" : "1", 1);
+        setenv("FSR4_NEW_LOOK", savedLook ? "0" : "1", 1);
+        require((stop_for_profile(4) >= 0) == !savedGrid && (stop_for_profile(7) >= 0) == !savedGrid
+                && stop_for_profile(8) == -1, "grid pin did not control Lossy stops");
+        require(read_new_look() == !savedLook, "new-look pin ignored");
+        require(write_settings(.6f, true, 7, false, .5f), "cannot save sharpness while pinned");
+        auto saved = read_kv(dist_path("panel.conf"));
+        require(saved["lossy_grid"] == (savedGrid ? "1" : "0") && saved["new_look"] == (savedLook ? "1" : "0"),
+                "unrelated panel save overwrote preferences with environment pins");
+        unsetenv("FSR4_LOSSY_GRID");
+        unsetenv("FSR4_NEW_LOOK");
+    }
+    require(unlink(dist_path("panel.conf").c_str()) == 0, "cannot restore settings defaults");
     require(mode_profile(-1) == 5, "documented unselected fallback changed");
     fixture(base + "/initializers-lite-lossy.bin", "weights");
     require(!has_lite_lossy(), "initializer without receipt offered Lite Lossy");
@@ -91,6 +113,7 @@ int main() { @autoreleasepool { try {
         for (int optional = 0; optional < 4; ++optional) {
             g_has402 = (optional & 1) != 0; g_has_lossy2 = (optional & 2) != 0;
             const int available = panel_modes(modes);
+            require((stop_for_profile(4) >= 0) == g_has_lossy2, "full-grid Lossy stop did not follow its weights");
             require(modes[0] == 2 && modes[available - 1] == 7, "slider endpoints changed");
             for (int i = 0; i < available; ++i) {
                 require(modes[i] != 8, "tiled is selectable");
@@ -110,27 +133,21 @@ int main() { @autoreleasepool { try {
     }
     require(profile_from_name("lite-lossy", -1) == 7 && profile_from_name("7", -1) == 7, "Lossy aliases rejected");
     require(profile_from_name("lite-lossy-tiled", -1) == 8 && profile_from_name("8", -1) == 8, "tiled aliases rejected");
-    require(mkdir((g_root + "/dist").c_str(), 0700) == 0, "cannot create dist fixture");
-    require(mkdir((g_root + "/dist/crossover").c_str(), 0700) == 0, "cannot create panel fixture");
-    unsetenv("FSR4_PROFILE");
-    for (const char *key : {"FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"})
-        unsetenv(key);
-    check_grid(true, 0, 0, 0);
-    setenv("FSR4_LOSSY_GRID", "0", 1);
+    setenv("FSR4_LOSSY_GRID", "1", 1);
     setenv("FSR4_LOSSY_GRID_DIV", "3.25", 1);
     setenv("FSR4_LOSSY_FILTER_WIDTH", "1.35", 1);
     setenv("FSR4_LOSSY_FRAME_SKIP", "4", 1);
-    check_grid(false, 3.25f, 1.35f, 4);
-    // Regular panel saves do not materialize implicit lossy_grid keys that would shadow bottle env.
+    check_grid(true, 3.25f, 1.35f, 4);
+    // An ordinary panel save must not make the temporary Beta pin permanent.
     require(write_settings(.5f, true, 7, false, .5f), "first panel save failed");
     auto keys = read_kv(dist_path("panel.conf"));
-    require(!keys.count("lossy_grid"), "implicit panel save shadowed bottle environment");
+    require(!keys.count("lossy_grid") && keys["new_look"] == "1", "first save did not preserve defaults");
     for (const char *key : {"FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV", "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP"})
         unsetenv(key);
     fixture(dist_path("panel.conf"), "profile=lossy2\n");
-    check_grid(true, 0, 0, 0);
+    check_grid(false, 0, 0, 0);
     fixture(dist_path("panel.conf"), "lossy_grid=1oops\nlossy_grid_div=3.0junk\nlossy_filter_width=1.2x\nlossy_frame_skip=4!\n");
-    check_grid(true, 0, 0, 0);
+    check_grid(false, 0, 0, 0);
     fixture(dist_path("panel.conf"), "lossy_grid=0\nlossy_grid_div=2.875\nlossy_filter_width=1.138\nlossy_frame_skip=3\n");
     for (int id : {7, 8}) {
         require(write_settings(.6f, false, id, false, .5f), "cannot save Lossy settings");
@@ -160,7 +177,7 @@ int main() { @autoreleasepool { try {
     require(fsr4_fg::parse_settings("# mode\nschema=fsr4.fg.settings.v1\nmode=metalfx\n").valid,"valid FG file rejected");
     require(fsr4_fg::parse_settings("schema=fsr4.fg.settings.v1\nmode=anr3x\n").valid,"valid ANR 3x FG file rejected");
     require(!write_frame_generation(static_cast<fsr4_fg::Mode>(99)),"unknown FG mode saved");
-    require(!read_new_look(),"new-look became a default");
+    require(read_new_look(), "SR/FG changes discarded default new-look");
     require(write_settings(.3f,true,7,false,.6f,1) && read_new_look(),"new-look setting not saved");
     require(write_settings(.4f,false,5,true,.7f) && read_new_look(),"SR settings discarded new-look preference");
     require(write_frame_generation(fsr4_fg::Mode::MetalFX) && read_new_look(),"FG switch discarded new-look preference");
@@ -168,11 +185,13 @@ int main() { @autoreleasepool { try {
     check_grid(true, 2.875f, 1.138f, 3);
     require(write_settings(.4f, false, 5, true, .7f, 1, 0), "cannot disable reduced-grid");
     check_grid(false, 2.875f, 1.138f, 3);
-    require(write_settings(.4f, false, 7, true, .7f, -1, 1, 3.f, 1.6f, 2), "cannot save grid overrides");
+    require(write_settings(.4f, false, 7, true, .7f, -1, 1, 3.f, 1.6f, 2, 0, 2), "cannot save grid overrides");
     check_grid(true, 3.f, 1.6f, 2);
+    require(!read_lossy_grid().fastHistory && read_lossy_grid().skipRules == 2, "beta 2 panel settings not saved");
     require(read_new_look(), "grid edit discarded saved new-look");
-    require(write_settings(.4f, false, 7, true, .7f, -1, 0, 0, 0, 0), "cannot restore Auto/Off");
+    require(write_settings(.4f, false, 7, true, .7f, -1, 0, 0, 0, 0, 1, 0), "cannot restore Auto/Off");
     check_grid(false, 0, 0, 0);
+    require(read_lossy_grid().fastHistory && read_lossy_grid().skipRules == 0, "beta 2 defaults not restored");
     unlink(dist_path("fg-settings.conf").c_str());
     unlink(dist_path("panel.conf").c_str());
     rmdir((g_root + "/dist/crossover").c_str()); rmdir((g_root + "/dist").c_str());

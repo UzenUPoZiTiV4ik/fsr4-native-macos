@@ -70,6 +70,10 @@ inline bool validate_options(const Options &o,std::string &error) {
             error = "reduced-grid frame skip must be 0, 2, 3, or 4";
             return false;
         }
+        if (!fsr41x_rg::valid_skip_rules(o.reducedGrid.skipRules)) {
+            error = "reduced-grid skip rules must be 0 (auto), 1 (full), or 2 (light)";
+            return false;
+        }
         if (o.backend == Backend::Reference) {
             error = "reduced-grid does not support the AMD reference backend; use auto, native/i8mpp, scalar, or simd";
             return false;

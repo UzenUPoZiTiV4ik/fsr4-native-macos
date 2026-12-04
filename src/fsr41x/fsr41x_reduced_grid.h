@@ -13,19 +13,31 @@ constexpr float kMinGridDiv = 2.25f;
 constexpr float kMaxGridDiv = 3.5f;
 constexpr float kDefaultGridDiv = 3.0f;
 constexpr float kDefaultLite1080GridDiv = 2.75f;
+constexpr float kDefaultNativeAAGridDiv = 2.5f;
 constexpr float kMinFilterWidth = 1.0f;
 constexpr float kMaxFilterWidth = 1.6f;
 constexpr float kDefaultFilterWidth = 1.2f;
 constexpr float kCoarseFilterWidth = 1.35f;
 constexpr float kDefaultMotionClampGate = 0.08f;
+constexpr float kFastHistoryStoreBias = 0.00034f;
+constexpr uint32_t kMaxOutputWidth = 5760u;
+constexpr uint32_t kMaxOutputHeight = 3240u;
+constexpr uint32_t kMaxGridWidth = 1916u;
+constexpr uint32_t kMaxGridHeight = 1080u;
+constexpr uint32_t kSkipRuleGhost = 1u;
+constexpr uint32_t kSkipRuleParticle = 2u;
+constexpr uint32_t kSkipRuleLightMask = kSkipRuleGhost;
+constexpr uint32_t kSkipRuleFullMask = kSkipRuleGhost | kSkipRuleParticle;
 
 struct Config {
     bool enabled = false;
     float gridDiv = 0.0f;      // 0 = auto
     float filterWidth = 0.0f;  // 0 = auto
     uint32_t frameSkip = 0;    // 0 = off; 2, 3 or 4 = skip one in N
+    bool fastHistory = true;   // 10-bit RGB10A2 history (beta 2 default)
+    uint32_t skipRules = 0;    // 0 = auto, 1 = full (ghost+particle), 2 = light (ghost only)
     bool depth5Tap = true;     // Center + 4 corners instead of 3x3
-    bool history5Tap = true;   // Catmull-Rom cross instead of 9 taps
+    bool history5Tap = false;  // Opt in to the cross instead of the shipping 9 taps
     bool useColorTile = false; // Threadgroup color cache in the final pass
 };
 
@@ -41,6 +53,10 @@ inline bool valid_frame_skip(uint32_t value) {
     return value == 0 || (value >= 2 && value <= 4);
 }
 
+inline bool valid_skip_rules(uint32_t value) {
+    return value <= 2u;
+}
+
 inline float clamp_grid_div(float value) {
     if (value == 0.0f || !std::isfinite(value)) return 0.0f;
     return std::clamp(value, kMinGridDiv, kMaxGridDiv);
@@ -53,6 +69,15 @@ inline float clamp_filter_width(float value) {
 
 inline uint32_t sanitize_frame_skip(int value) {
     return value >= 2 && value <= 4 ? uint32_t(value) : 0u;
+}
+
+inline uint32_t sanitize_skip_rules(int value) {
+    return value >= 0 && value <= 2 ? uint32_t(value) : 0u;
+}
+
+inline uint32_t resolve_skip_rule_mask(uint32_t skipRules, bool preferLight) {
+    const bool light = skipRules == 2u || (skipRules == 0u && preferLight);
+    return light ? kSkipRuleLightMask : kSkipRuleFullMask;
 }
 
 namespace detail {
@@ -80,10 +105,22 @@ inline bool parse_frame_skip(const std::string &text, uint32_t &out) {
     return detail::parse_setting(text, out, valid_frame_skip);
 }
 
+inline bool parse_skip_rules(const std::string &text, uint32_t &out) {
+    if (text == "auto") { out = 0u; return true; }
+    if (text == "full") { out = 1u; return true; }
+    if (text == "light") { out = 2u; return true; }
+    return detail::parse_setting(text, out, valid_skip_rules);
+}
+
 struct Geometry {
     bool active = false;
     bool ultraPerformance = false;
-    uint32_t gw = 0, gh = 0; // Neural half-resolution cells, in groups of four
+    bool nativeAA = false;
+    bool coarsenedAbove4K = false;
+    bool nonLinear = false;
+    bool fastHistory = false;
+    bool usePreTonemapped = false;
+    uint32_t gw = 0, gh = 0; // Logical neural cells, including partial deep-level tiles
     uint32_t iw = 0, ih = 0; // Virtual PRE/network output, 2x the cell dimensions
     int netTier = 0;
     float effectiveDiv = 0.0f;
@@ -92,21 +129,27 @@ struct Geometry {
 };
 
 inline bool eligible(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
-                     int colorspace, bool modelLite, const char **reason = nullptr, bool lowResMV = true) {
+                     int colorspace, bool modelLite, const char **reason = nullptr,
+                     bool lowResMV = true, uint32_t frameSkip = 0u) {
     const char *failure = nullptr;
+    const bool nativeAA = rw == ow && rh == oh;
+    const bool ultraPerformance = rw > 0u && float(ow) >= 2.986f * float(rw);
     if (!rw || !rh || ow < 8 || oh < 8) {
         failure = "invalid render or output dimensions";
     } else if (!lowResMV) {
         // Stock PRE would index the output-resolution vectors with its virtual grid coordinates.
         failure = "output-resolution motion vectors";
-    } else if (colorspace != 0) {
-        failure = "non-linear colorspace";
-    } else if (ow > 3840 || oh > 2160) {
-        failure = "output above 3840x2160";
+    } else if (colorspace != 0 && colorspace != 1) {
+        failure = "non-linear color input (sRGB / PQ)";
+    } else if (ow > kMaxOutputWidth || oh > kMaxOutputHeight) {
+        failure = "output above 5760x3240";
+    } else if (ultraPerformance && (rw > kMaxGridWidth || rh > kMaxGridHeight)) {
+        failure = "Ultra Performance render above 1916x1080";
+    } else if (nativeAA) {
+        if (!modelLite) failure = "native AA with Full model (Lite only)";
+        else if (frameSkip < 2u || frameSkip > 4u) failure = "native AA without frame skip";
     } else if (float(ow) < 1.499f * float(rw) || float(oh) < 1.499f * float(rh)) {
-        failure = "render size above two thirds of output (native AA)";
-    } else if (modelLite && float(ow) >= 2.986f * float(rw)) {
-        failure = "Ultra Performance with Lite model";
+        failure = "render size between native and two thirds of output";
     }
     if (reason) *reason = failure ? failure : "";
     return !failure;
@@ -116,37 +159,53 @@ inline uint32_t round_to_4(float value) {
     return uint32_t(std::max<long>(4L, std::lround(value / 4.0f) * 4L));
 }
 
+inline bool use_pretonemapped(uint32_t uw, uint32_t uh, uint32_t rw, uint32_t rh, int colorspace = 0) {
+    if (colorspace != 0 || (uw == rw && uh == rh)) return false;
+    return uw <= 2560u && !(uw > 2ull * rw && uh > 2ull * rh);
+}
+
 inline Geometry compute(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
                         int colorspace, bool modelLite, const Config &cfg, bool lowResMV = true) {
     Geometry geom;
-    if (!cfg.enabled || !eligible(rw, rh, ow, oh, colorspace, modelLite, &geom.fallbackReason, lowResMV)) {
+    if (!cfg.enabled || !eligible(rw, rh, ow, oh, colorspace, modelLite, &geom.fallbackReason, lowResMV, cfg.frameSkip)) {
         return geom;
     }
 
+    const bool nativeAA = rw == ow && rh == oh;
     const bool lite1080 = modelLite && ow <= 1920;
-    const float autoDiv = lite1080 ? kDefaultLite1080GridDiv : kDefaultGridDiv;
+    const float autoDiv = nativeAA ? kDefaultNativeAAGridDiv : lite1080 ? kDefaultLite1080GridDiv : kDefaultGridDiv;
     const bool manualDiv = cfg.gridDiv >= kMinGridDiv && cfg.gridDiv <= kMaxGridDiv;
     const float div = manualDiv ? cfg.gridDiv : autoDiv;
     geom.active = true;
-    geom.ultraPerformance = !modelLite && float(ow) >= 2.986f * float(rw);
+    geom.ultraPerformance = float(ow) >= 2.986f * float(rw);
+    geom.nativeAA = nativeAA;
+    geom.nonLinear = colorspace == 1;
+    geom.fastHistory = cfg.fastHistory;
+    geom.usePreTonemapped = use_pretonemapped(ow, oh, rw, rh, colorspace);
     geom.effectiveDiv = div;
 
     if (geom.ultraPerformance) {
-        geom.gw = std::max(4u, (rw + 2u) & ~3u);
-        geom.gh = std::max(4u, (rh + 2u) & ~3u);
+        geom.gw = rw;
+        geom.gh = rh;
         geom.effectiveKu = 1.0f;
     } else {
-        geom.gw = round_to_4(float(ow) / div);
-        geom.gh = round_to_4(float(oh) / div);
+        geom.gw = div == 3.0f ? (ow + 1u) / 3u : round_to_4(float(ow) / div);
+        geom.gh = div == 3.0f ? (oh + 1u) / 3u : round_to_4(float(oh) / div);
+        if (geom.gw > kMaxGridWidth || geom.gh > kMaxGridHeight) {
+            // Above 4K (or fine manual grid): coarsen until it fits the 4K tier scratch buffers.
+            const float dd = std::max(float(ow) / float(kMaxGridWidth), float(oh) / float(kMaxGridHeight));
+            geom.gw = std::max(4u, uint32_t(float(ow) / dd / 4.0f) * 4u);
+            geom.gh = std::max(4u, uint32_t(float(oh) / dd / 4.0f) * 4u);
+            geom.coarsenedAbove4K = true;
+            geom.effectiveDiv = float(ow) / float(geom.gw);
+        }
         const bool wide = div > 3.01f || (lite1080 && div >= 2.95f);
         const bool manualKu = cfg.filterWidth >= kMinFilterWidth && cfg.filterWidth <= kMaxFilterWidth;
         const float autoKu = wide ? kCoarseFilterWidth : kDefaultFilterWidth;
         geom.effectiveKu = manualKu ? cfg.filterWidth : autoKu;
     }
 
-    // Bound the cells before doubling. The eligible output already fits the 2160 tier.
-    geom.gw = std::min(geom.gw, std::max(4u, (ow / 2u) & ~3u));
-    geom.gh = std::min(geom.gh, std::max(4u, (oh / 2u) & ~3u));
+    // PRE works in 2x2 quads; deeper tensor levels round up independently.
     geom.iw = 2u * geom.gw;
     geom.ih = 2u * geom.gh;
     geom.netTier = geom.iw <= 1920 && geom.ih <= 1080 ? 1080 : 2160;
@@ -156,9 +215,10 @@ inline Geometry compute(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
 inline bool should_skip(const Config &cfg, const Geometry &geom, bool reset,
                         uint32_t rw, uint32_t rh, uint32_t prevRw, uint32_t prevRh,
                         uint32_t ow, uint32_t oh, uint32_t framesSinceReset, bool exposureStable) {
-    if (!geom.active || geom.ultraPerformance || cfg.frameSkip < 2 || cfg.frameSkip > 4) return false;
+    (void)ow;
+    (void)oh;
+    if (!geom.active || cfg.frameSkip < 2 || cfg.frameSkip > 4) return false;
     if (reset || !exposureStable || rw != prevRw || rh != prevRh) return false;
-    if (ow > 2ull * rw && oh > 2ull * rh) return false;
     return framesSinceReset % cfg.frameSkip == cfg.frameSkip - 1u;
 }
 
@@ -188,7 +248,9 @@ struct alignas(8) RgFinalConstants {
     float preExposure, previousPreExposure, motionClampGate;
     uint32_t reset;
     float jitterCancel[2];
-    uint32_t mvWidth, mvHeight, pad[2];
+    uint32_t mvWidth, mvHeight;
+    float historyStoreBias;
+    uint32_t skipRuleMask;
 };
 
 struct alignas(8) RgWarpConstants {

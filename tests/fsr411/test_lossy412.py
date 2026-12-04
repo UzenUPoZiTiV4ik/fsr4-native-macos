@@ -108,8 +108,16 @@ class SpeckRule(unittest.TestCase):
         speck = apply_lossy_post(source, 1080, speck=True)
         self.assertIn("static const bool FSR411_LOSSY_SPECK = false;", plain)
         self.assertIn("static const bool FSR411_LOSSY_SPECK = true;", speck)
-        self.assertEqual(plain.replace("speck=0", "speck=1").replace("SPECK = false", "SPECK = true"), speck)
         self.assertIn("res = Fsr411LossySpeck(", speck)
+        # The dll-2026-11-22 rules use the current footprint to distinguish
+        # a spark/ember from history and an isolated dark speck from an edge.
+        for rule in ("lossySamples[dy * 3u + dx] = currentSample;",
+                     "max(blob - history, history - samples[4])",
+                     "result = lerp(result, current, sparkShare);",
+                     "samples[4][c] < lower[c] && neighborMin[c] >= lower[c]"):
+            with self.subTest(rule=rule):
+                self.assertNotIn(rule, plain)
+                self.assertIn(rule, speck)
         self.assertEqual(apply_lossy_post(speck, 1080, speck=True), speck)
         with self.assertRaises(ValueError):
             apply_lossy_post(plain, 1080, speck=True)

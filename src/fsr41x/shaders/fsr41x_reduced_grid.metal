@@ -11,6 +11,9 @@ constant bool kLowResMV [[function_constant(5)]];
 constant bool kJitteredMV [[function_constant(6)]];
 constant bool kAutoExposure [[function_constant(7)]];
 constant bool kRcas [[function_constant(8)]];
+constant bool kUsePreTonemapped [[function_constant(9)]];
+constant bool kNonLinear [[function_constant(10)]];
+constant bool kSkipParticleRule [[function_constant(11)]];
 
 struct RgPrepareConstants {
     uint renderWidth;
@@ -48,7 +51,8 @@ struct RgFinalConstants {
     float2 jitterCancel;
     uint mvWidth;
     uint mvHeight;
-    uint pad[2];
+    float historyStoreBias;
+    uint skipRuleMask;
 };
 
 struct RgWarpConstants {
@@ -97,7 +101,7 @@ kernel void fsr41x_rg_prepare_color(
     float exposure = loadExposure(c.autoExposure != 0, r_input_exposure, r_auto_exposure);
     float gain = (exposure / c.preExposure) * 150.0f;
     float3 color = tm(r_input_color.read(gid).rgb, gain);
-    // Stock PRE also consumes this RGBA16F texture. Preserve its rounding on store.
+    // Only the pre-tonemapped final variant uses this RGBA16F cache.
     rw_prepared_color.write(float4(color, 1.0f), gid);
 }
 
@@ -136,30 +140,32 @@ kernel void fsr41x_rg_heads(
     rw_heads.write(heads * tbl.scaleLog2E, gid);
 }
 
-static int2 renderPixel(float2 pos, float2 scale, int2 renderMax) {
-    return clamp(int2(rint((scale * 0.5f - 0.5f) + scale * pos)), int2(0), renderMax);
+static int2 renderPixel(float2 pos, float2 scale) {
+    return int2(rint((scale * 0.5f - 0.5f) + scale * pos));
 }
 
-static float loadDepth(texture2d<float, access::read> depth, int2 pos,
+static float loadDepth(texture2d<float, access::read> depth, int2 pos, int2 renderMax,
                        threadgroup const float (*tile)[16], int2 origin) {
+    // HLSL Texture2D.Load returns zero outside, also for a tiled depth lookup.
+    if (any(pos < 0) || any(pos > renderMax)) return 0.0f;
     int2 offset = pos - origin;
     return tile ? tile[offset.y][offset.x] : depth.read(uint2(pos)).x;
 }
 
 static int2 dilatedPixel(texture2d<float, access::read> depth, float2 pos,
                          float2 scale, int2 renderMax, threadgroup const float (*tile)[16], int2 origin) {
-    int2 center = renderPixel(pos, scale, renderMax);
-    int2 lo = renderPixel(pos - 1.0f, scale, renderMax);
-    int2 hi = renderPixel(pos + 1.0f, scale, renderMax);
+    int2 center = renderPixel(pos, scale);
+    int2 lo = renderPixel(pos - 1.0f, scale);
+    int2 hi = renderPixel(pos + 1.0f, scale);
     int2 best = center;
-    float nearest = loadDepth(depth, center, tile, origin);
+    float nearest = loadDepth(depth, center, renderMax, tile, origin);
     int3 xs = int3(lo.x, center.x, hi.x);
     int3 ys = int3(lo.y, center.y, hi.y);
     for (int x = 0; x < 3; ++x) {
         for (int y = 0; y < 3; ++y) {
             if ((x == 1 && y == 1) || (kDepth5Tap && (x == 1 || y == 1))) continue;
             int2 samplePos = int2(xs[x], ys[y]);
-            float value = loadDepth(depth, samplePos, tile, origin);
+            float value = loadDepth(depth, samplePos, renderMax, tile, origin);
             if (kInvertedDepth ? value > nearest : value < nearest) {
                 best = samplePos;
                 nearest = value;
@@ -172,11 +178,21 @@ static int2 dilatedPixel(texture2d<float, access::read> depth, float2 pos,
 struct Reprojection {
     float2 mv;
     float2 pos;
+    int2 pixel;
     bool valid;
     bool inside;
     bool zeroMotion;
 };
 
+static float2 sampleMotion(texture2d<float, access::read> vectors, int2 pixel, int2 mvSize,
+                           float2 mvScale, float2 jitterCancel) {
+    bool inVectors = all(pixel >= 0) && all(pixel < mvSize);
+    float2 mv = inVectors ? vectors.read(uint2(pixel)).xy * mvScale : float2(0.0f);
+    if (kJitteredMV) mv -= jitterCancel;
+    return mv;
+}
+
+template<bool applyDeadzone>
 static Reprojection reproject(texture2d<float, access::read> vectors,
                               texture2d<float, access::read> depth, float2 pos,
                               float2 outSize, int2 renderSize, int2 mvSize,
@@ -184,82 +200,152 @@ static Reprojection reproject(texture2d<float, access::read> vectors,
                               threadgroup const float (*tile)[16] = nullptr, int2 origin = int2(0)) {
     int2 pixel = highResPixel;
     if (kLowResMV) pixel = dilatedPixel(depth, pos, float2(renderSize) / outSize, renderSize - 1, tile, origin);
-    float2 mv = vectors.read(uint2(clamp(pixel, int2(0), mvSize - 1))).xy * mvScale;
-    if (kJitteredMV) mv -= jitterCancel;
-    // IEEE bit comparison also rejects both infinities and all NaNs under fast math.
-    bool valid = all((as_type<uint2>(mv) & 0x7fffffffu) <= as_type<uint>(1e6f));
+    float2 mv = sampleMotion(vectors, pixel, mvSize, mvScale, jitterCancel);
+    // Bit-level finite test stays intact under MTLMathModeFast.
+    bool finiteMv = all((as_type<uint2>(mv) & 0x7f800000u) != 0x7f800000u);
+    bool valid = finiteMv && all(mv <= 1e6f);
     if (!valid) mv = float2(0.0f);
-    float2 clean = select(mv, float2(0.0f), abs(mv) <= 0.03125f / outSize);
+    float2 clean = applyDeadzone ? select(mv, float2(0.0f), abs(mv) <= 0.03125f / outSize) : mv;
     float2 historyPos = clean * outSize + pos;
     bool inside = valid && all(historyPos >= 0.0f) && all(historyPos <= outSize - 1.0f);
-    return {mv, historyPos, valid, inside, all(clean == 0.0f)};
+    return {mv, historyPos, pixel, valid, inside, all(clean == 0.0f)};
 }
 
 kernel void fsr41x_rg_warp_features(
     constant RgWarpConstants &c [[buffer(0)]],
     texture2d<float, access::read> r_mv [[texture(0)]],
     texture2d<float, access::read> r_depth [[texture(1)]],
-    texture2d<half, access::sample> r_recurrent [[texture(2)]],
+    texture2d<float, access::sample> r_recurrent [[texture(2)]],
     texture2d<float, access::write> rw_recurrent [[texture(3)]],
     uint2 gid [[thread_position_in_grid]]) {
     uint2 size = uint2(c.gridOutWidth, c.gridOutHeight);
     if (any(gid >= size)) return;
+    float2 outSize = float2(size);
     float2 pos = float2(gid);
+    int2 renderSize = int2(c.renderWidth, c.renderHeight);
+    int2 renderMax = renderSize - 1;
     int2 mvSize = int2(c.mvWidth, c.mvHeight);
-    int2 mvPixel = int2((pos + 0.5f) * float2(mvSize) / float2(size));
-    Reprojection hp = reproject(r_mv, r_depth, pos, float2(size), int2(c.renderWidth, c.renderHeight),
-                                mvSize, mvPixel, c.mvScale, c.jitterCancel);
-    half4 value = half4(0.0h);
-    if (hp.inside) value = r_recurrent.sample(linClamp, (hp.pos + 0.5f) / float2(size), level(0.0f));
-    rw_recurrent.write(float4(value), gid);
+    float2 scale = float2(renderSize) / outSize;
+    int2 mvPixel = int2((pos + 0.5f) * float2(mvSize) / outSize);
+    Reprojection hp = reproject<false>(r_mv, r_depth, pos, outSize, renderSize,
+                                       mvSize, mvPixel, c.mvScale, c.jitterCancel);
+
+    // Beta 2 UF + UFF: detect cells uncovered by a nearer moving occluder and
+    // fill recurrent features from just past the uncovered strip when possible.
+    bool cov = false;
+    float2 hm = float2(0.0f);
+    float2 fp = hp.pos;
+    bool fok = false;
+    if (hp.inside) {
+        float dX = loadDepth(r_depth, hp.pixel, renderMax, nullptr, int2(0));
+        float R = max(8.0f * outSize.x / 3840.0f, 2.0f);
+        float mvThresh = 0.5f * outSize.x / 3840.0f;
+        #pragma clang loop unroll(full)
+        for (int ci = 0; ci < 5; ++ci) {
+            float2 o = ci == 0 ? float2(0.0f)
+                     : ci == 1 ? float2(R, 0.0f)
+                     : ci == 2 ? float2(-R, 0.0f)
+                     : ci == 3 ? float2(0.0f, R)
+                               : float2(0.0f, -R);
+            float2 src = ci == 0 ? hp.pos : pos + o;
+            int2 mt = clamp(renderPixel(src, scale), int2(0), renderMax);
+            float2 m2 = sampleMotion(r_mv, mt, mvSize, c.mvScale, c.jitterCancel);
+            if (any(abs((m2 - hp.mv) * outSize) > mvThresh)) {
+                int2 qt = renderPixel(hp.pos - m2 * outSize, scale);
+                if (all(qt >= 0) && all(qt <= renderMax)) {
+                    float2 m3 = sampleMotion(r_mv, qt, mvSize, c.mvScale, c.jitterCancel);
+                    float dq = r_depth.read(uint2(qt)).x;
+                    bool nr = kInvertedDepth ? (dq > dX * 1.02f) : ((1.0f - dq) > (1.0f - dX) * 1.02f);
+                    bool hit = nr && all(abs((m3 - m2) * outSize) <= mvThresh);
+                    if (hit && !cov) hm = m2;
+                    cov = cov || hit;
+                }
+            }
+        }
+        if (cov) {
+            constexpr float kUffMargin = 1.5f;
+            float2 rel = (hm - hp.mv) * outSize;
+            float L = length(rel);
+            float2 st = rel * ((L + kUffMargin) / max(L, 1e-3f));
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 2; ++k) {
+                float2 p = hp.pos + (k == 0 ? st : -st);
+                if (!fok && all(p >= 0.0f) && all(p <= outSize - 1.0f)) {
+                    int2 qt = renderPixel(p - hm * outSize, scale);
+                    bool occ = false;
+                    if (all(qt >= 0) && all(qt <= renderMax)) {
+                        float2 m3 = sampleMotion(r_mv, qt, mvSize, c.mvScale, c.jitterCancel);
+                        float dq = r_depth.read(uint2(qt)).x;
+                        bool nr = kInvertedDepth ? (dq > dX * 1.02f) : ((1.0f - dq) > (1.0f - dX) * 1.02f);
+                        occ = nr && all(abs((m3 - hm) * outSize) <= mvThresh);
+                    }
+                    if (!occ) {
+                        fp = p;
+                        fok = true;
+                    }
+                }
+            }
+        }
+    }
+    float4 value = (hp.inside && (!cov || fok))
+        ? r_recurrent.sample(linClamp, (fp + 0.5f) / outSize, level(0.0f))
+        : float4(0.0f);
+    rw_recurrent.write(value, gid);
 }
 
-static float3 sampleHistory(texture2d<half, access::sample> history, float2 pos, float2 size) {
+static float3 historyTap(texture2d<float, access::sample> history, float x, float y) {
+    return history.sample(linClamp, float2(x, y), level(0.0f)).rgb;
+}
+
+static float3 historyRow(texture2d<float, access::sample> history, float3 x, float y, float3 weights) {
+    return historyTap(history, x.y, y) * weights.y + historyTap(history, x.x, y) * weights.x +
+           historyTap(history, x.z, y) * weights.z;
+}
+
+static float3 sampleHistory(texture2d<float, access::sample> history, float2 pos, float2 size) {
     float2 base = floor(pos) + 0.5f;
     float2 f = fract(pos);
     float2 w0 = -0.5f * f * (1.0f - f) * (1.0f - f);
     float2 w3 = -0.5f * f * f * (1.0f - f);
     float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
     float2 w12 = 1.0f - w0 - w3;
-    float2 uv[3] = {(base - 1.0f) / size, (base + w2 / w12) / size, (base + 2.0f) / size};
-    float2 weights[3] = {w0, w12, w3};
-    // Accumulate only the correction in half: repeatedly rounding the much
-    // larger DC component here leaves a visible bias in reprojected history.
-    half3 center = history.sample(linClamp, uv[1], level(0.0f)).rgb;
-    half3 correction = 0.0h;
-    float weightSum = 0.0f;
-    for (int y = 0; y < 3; ++y) {
-        for (int x = 0; x < 3; ++x) {
-            if (kHistory5Tap && x != 1 && y != 1) continue;
-            float weight = weights[x].x * weights[y].y;
-            if (x != 1 || y != 1) {
-                float2 tap = float2(uv[x].x, uv[y].y);
-                correction += half(weight) * (history.sample(linClamp, tap, level(0.0f)).rgb - center);
-            }
-            weightSum += weight;
-        }
+    float2 invSize = 1.0f / size;
+    float2 lowUV = (base - 1.0f) * invSize;
+    float2 midUV = (base + w2 / w12) * invSize;
+    float2 highUV = (base + 2.0f) * invSize;
+    if (kHistory5Tap) {
+        float center = w12.x * w12.y;
+        float left = w0.x * w12.y;
+        float right = w3.x * w12.y;
+        float top = w12.x * w0.y;
+        float bottom = w12.x * w3.y;
+        return (historyTap(history, midUV.x, midUV.y) * center + historyTap(history, lowUV.x, midUV.y) * left +
+                historyTap(history, highUV.x, midUV.y) * right + historyTap(history, midUV.x, lowUV.y) * top +
+                historyTap(history, midUV.x, highUV.y) * bottom) / (center + left + right + top + bottom);
     }
-    return float3(center) + (kHistory5Tap ? float3(correction) / weightSum : float3(correction));
+    float3 x = float3(lowUV.x, midUV.x, highUV.x);
+    float3 weights = float3(w0.x, w12.x, w3.x);
+    return historyRow(history, x, midUV.y, weights) * w12.y + historyRow(history, x, lowUV.y, weights) * w0.y +
+           historyRow(history, x, highUV.y, weights) * w3.y;
 }
 
 static float2 jitteredPosition(uint2 pixel, float2 scale, float2 jitter) {
     return (scale * 0.5f - 0.5f) + scale * float2(pixel) + jitter;
 }
 
-static half3 loadColor(texture2d<half, access::read> color, int2 pos,
-                       threadgroup const half3 (*tile)[16], int2 origin) {
-    int2 offset = pos - origin;
-    return tile ? tile[offset.y][offset.x] : color.read(uint2(pos)).rgb;
+static float3 loadColor(texture2d<float, access::read> color, uint2 pos, float gain) {
+    float3 sample = color.read(pos).rgb;
+    return (kNonLinear || kUsePreTonemapped) ? sample : tm(sample, gain);
 }
 
 kernel void fsr41x_rg_final(
     constant RgFinalConstants &c [[buffer(0)]],
-    texture2d<half, access::sample> r_history [[texture(0)]],
+    texture2d<float, access::sample> r_history [[texture(0)]],
     texture2d<float, access::read> r_mv [[texture(1)]],
     texture2d<float, access::read> r_depth [[texture(2)]],
-    texture2d<half, access::read> r_prepared_color [[texture(3)]],
+    texture2d<float, access::read> r_color [[texture(3)]],
     texture2d<float, access::read> r_input_exposure [[texture(4)]],
-    texture2d<half, access::sample> r_heads [[texture(5)]],
+    texture2d<float, access::sample> r_heads [[texture(5)]],
     texture2d<float, access::read> r_auto_exposure [[texture(6)]],
     texture2d<float, access::write> rw_history [[texture(7)]],
     texture2d<float, access::write> rw_output [[texture(8)]],
@@ -267,14 +353,18 @@ kernel void fsr41x_rg_final(
     uint2 lid [[thread_position_in_threadgroup]],
     uint2 groupSize [[threads_per_threadgroup]]) {
     uint2 size = uint2(c.outputWidth, c.outputHeight);
+    if (!kUseColorTile && any(gid >= size)) return;
     float2 outSize = float2(size);
     int2 renderSize = int2(c.renderWidth, c.renderHeight);
     int2 renderMax = renderSize - 1;
     float2 scale = float2(renderSize) / outSize;
     float2 invScale = outSize / float2(renderSize);
+    float ex = kNonLinear ? 1.0f : loadExposure(kAutoExposure, r_input_exposure, r_auto_exposure);
+    float k = kNonLinear ? 1.0f : ex / c.preExposure;
+    float gain = k * 150.0f;
 
     // Endpoints bound every rounded centre in the group plus its one-texel halo.
-    threadgroup half3 colorTile[16][16];
+    threadgroup float3 colorTile[16][16];
     threadgroup float depthTile[16][16];
     int2 tileOrigin = 0;
     int2 depthOrigin = 0;
@@ -289,11 +379,12 @@ kernel void fsr41x_rg_final(
         int2 extent = clamp(lastCenter + 1, int2(0), renderMax) - tileOrigin + 1;
         tiled = all(extent <= 16);
         if (tiled && all(int2(lid) < extent)) {
-            colorTile[lid.y][lid.x] = r_prepared_color.read(uint2(tileOrigin) + lid).rgb;
+            colorTile[lid.y][lid.x] = loadColor(r_color, uint2(tileOrigin) + lid, gain);
         }
         if (kLowResMV) {
-            depthOrigin = renderPixel(float2(first) - 1.0f, scale, renderMax);
-            int2 depthExtent = renderPixel(float2(last) + 1.0f, scale, renderMax) - depthOrigin + 1;
+            depthOrigin = clamp(renderPixel(float2(first) - 1.0f, scale), int2(0), renderMax);
+            int2 depthEnd = clamp(renderPixel(float2(last) + 1.0f, scale), int2(0), renderMax);
+            int2 depthExtent = depthEnd - depthOrigin + 1;
             depthTiled = all(depthExtent <= 16);
             if (depthTiled && all(int2(lid) < depthExtent)) {
                 depthTile[lid.y][lid.x] = r_depth.read(uint2(depthOrigin) + lid).x;
@@ -304,7 +395,7 @@ kernel void fsr41x_rg_final(
     if (any(gid >= size)) return;
 
     float2 pos = float2(gid);
-    Reprojection hp = reproject(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
+    Reprojection hp = reproject<true>(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
                                 int2(gid), c.mvScale, c.jitterCancel, depthTiled ? depthTile : nullptr, depthOrigin);
     float4 q = float4(0.0f, 0.0f, 0.0f, -30.0f);
     if (!kSkippedFrame || hp.inside) {
@@ -324,6 +415,8 @@ kernel void fsr41x_rg_final(
     float2 j = jitteredPosition(gid, scale, c.jitter);
     int2 center = int2(rint(j));
     int2 topLeft = int2(floor(j));
+
+    // Factorized 3x3 elliptical Gaussian (algebraically identical to per-tap ellipse).
     float3 dx = float3(center.x - 1, center.x, center.x + 1) - j.x;
     float3 dy = float3(center.y - 1, center.y, center.y + 1) - j.y;
     float3 scaledX = dx * c.kuScale.x;
@@ -337,67 +430,157 @@ kernel void fsr41x_rg_final(
         filterRows[y] = exp2(gx + gy[y] + dx * (dy[y] * gxy));
     }
 
-    // Align the two current-frame taps on each axis with the rounded 3x3 stencil.
+    // Factorized 2x2 current-frame Gaussian aligned with the rounded 3x3 stencil.
     float2 f = j - float2(topLeft);
     float2 gInv = gaussian * invScale * invScale;
     float2 w0 = exp2(gInv * f * f);
     float2 w1 = exp2(gInv * (1.0f - f) * (1.0f - f));
-    float3 wx = center.x == topLeft.x ? float3(0, w0.x, w1.x) : float3(w0.x, w1.x, 0);
-    float3 wy = center.y == topLeft.y ? float3(0, w0.y, w1.y) : float3(w0.y, w1.y, 0);
-    float curWeight = (w0.x + w1.x) * (w0.y + w1.y);
+    float3 wx = center.x == topLeft.x ? float3(0.0f, w0.x, w1.x) : float3(w0.x, w1.x, 0.0f);
+    float3 wy = center.y == topLeft.y ? float3(0.0f, w0.y, w1.y) : float3(w0.y, w1.y, 0.0f);
+    float curNorm = (w0.x + w1.x) * (w0.y + w1.y);
     float2 peak1D = max(w0, w1);
     float peak = peak1D.x * peak1D.y;
 
-    half3 filtSum = 0.0h;
-    float filtWeight = 0.0f;
-    half3 curSum = 0.0h;
-    half3 lower = half(INFINITY);
-    half3 upper = half(-INFINITY);
-    threadgroup const half3 (*cachedColor)[16] = tiled ? colorTile : nullptr;
-    half3 nearestColor = loadColor(r_prepared_color, clamp(center, int2(0), renderMax), cachedColor, tileOrigin);
+    float3 filtSum = 0.0f;
+    float filtNorm = 0.0f;
+    float3 curSum = 0.0f;
+    float3 boxMin = INFINITY;
+    float3 boxMax = -INFINITY;
+    float3 smpMid = 0.0f;
+    float3 smpRow = -INFINITY;
+    float3 smpCol = -INFINITY;
     #pragma clang loop unroll(full)
     for (int y = 0; y < 3; ++y) {
         #pragma clang loop unroll(full)
         for (int x = 0; x < 3; ++x) {
             int2 tap = center + int2(x, y) - 1;
             int2 source = clamp(tap, int2(0), renderMax);
-            half3 color = x == 1 && y == 1 ? nearestColor : loadColor(r_prepared_color, source, cachedColor, tileOrigin);
-            lower = min(lower, color);
-            upper = max(upper, color);
-            float weight = all(tap == source) ? filterRows[y][x] : 0.0f;
-            half3 delta = color - nearestColor;
-            filtSum += half(weight) * delta;
-            filtWeight += weight;
-            curSum += half(wx[x] * wy[y]) * delta;
+            int2 offset = source - tileOrigin;
+            float3 color = tiled ? colorTile[offset.y][offset.x] : loadColor(r_color, uint2(source), gain);
+            boxMin = min(boxMin, color);
+            boxMax = max(boxMax, color);
+            if (kSkipParticleRule) {
+                if (y == 1 && x == 1) smpMid = color;
+                else if (y == 1) smpRow = max(smpRow, color);
+                else if (x == 1) smpCol = max(smpCol, color);
+            }
+
+            // Upstream discards negative taps but repeats the right/bottom edge.
+            float weight = all(tap >= 0) ? filterRows[y][x] : 0.0f;
+            filtSum += weight * color;
+            filtNorm += weight;
+            curSum += (wx[x] * wy[y]) * color;
         }
     }
-    float3 filt = float3(nearestColor) + (filtWeight > 1e-6f ? float3(filtSum) / max(filtWeight, 1e-6f) : 0.0f);
-    float3 cur = float3(nearestColor) + (curWeight > 1e-6f ? float3(curSum) / max(curWeight, 1e-6f) : 0.0f);
+    float3 smpUp = kSkipParticleRule ? min(smpMid, min(smpRow, smpCol)) : float3(0.0f);
+    // Extremely large jitter / scale can put every weighted tap outside or underflow it.
+    float3 cur = curNorm > 0.0f ? curSum / curNorm : loadColor(r_color, uint2(clamp(center, int2(0), renderMax)), gain);
+    float3 filt = filtNorm > 0.0f ? filtSum / filtNorm : cur;
     float wm = peak * 0.1f;
 
-    float ex = loadExposure(kAutoExposure, r_input_exposure, r_auto_exposure);
-    float k = ex / c.preExposure;
     float3 pre = c.reset ? cur : float3(0.0f);
     if (hp.valid && !c.reset) {
-        float3 mapped = 0.0f;
-        if (hp.inside) {
-            float3 sampled = hp.zeroMotion ? float3(r_history.sample(linClamp, (pos + 0.5f) / outSize, level(0.0f)).rgb)
-                                           : sampleHistory(r_history, hp.pos, outSize);
-            float3 hc = max(sampled, 0.0f);
-            // fsr411_exposure maintains (1,0) for manual exposure as well.
-            float prevEx = r_auto_exposure.read(uint2(1, 0)).x;
-            float pe = (prevEx > 0.0f ? prevEx : ex) /
-                       (c.previousPreExposure > 0.0f ? c.previousPreExposure : c.preExposure);
-            mapped = abs(k - pe) <= 1e-6f * max(k, 1.0f) ? hc : tm(itm(hc) / pe, k * 150.0f);
+        int2 mvSize = int2(c.mvWidth, c.mvHeight);
+        bool ghostRule = kSkippedFrame && c.motionClampGate > 0.0f && (c.skipRuleMask & 1u) != 0u;
+        bool edgeDiff = false;
+        if (ghostRule) {
+            // Beta 2 U1 ghost fix: zero history trust on areas uncovered by a nearer moving occluder.
+            // Reuse the 4 X+-8 motion comparisons for G1 below so those reads are never duplicated.
+            bool cov = false;
+            float dX = loadDepth(r_depth, hp.pixel, renderMax, depthTiled ? depthTile : nullptr, depthOrigin);
+            #pragma clang loop unroll(full)
+            for (int ci = 0; ci < 5; ++ci) {
+                float2 o = ci == 0 ? float2(0.0f)
+                         : ci == 1 ? float2(8.0f, 0.0f)
+                         : ci == 2 ? float2(-8.0f, 0.0f)
+                         : ci == 3 ? float2(0.0f, 8.0f)
+                                   : float2(0.0f, -8.0f);
+                float2 src = ci == 0 ? hp.pos : pos + o;
+                int2 mt = clamp(renderPixel(src, scale), int2(0), renderMax);
+                float2 m2 = sampleMotion(r_mv, mt, mvSize, c.mvScale, c.jitterCancel);
+                bool diff = any(abs((m2 - hp.mv) * outSize) > 0.5f);
+                if (ci > 0) edgeDiff = edgeDiff || diff;
+                if (diff) {
+                    int2 qt = renderPixel(hp.pos - m2 * outSize, scale);
+                    if (all(qt >= 0) && all(qt <= renderMax)) {
+                        float2 m3 = sampleMotion(r_mv, qt, mvSize, c.mvScale, c.jitterCancel);
+                        float dq = r_depth.read(uint2(qt)).x;
+                        bool nr = kInvertedDepth ? (dq > dX * 1.02f) : ((1.0f - dq) > (1.0f - dX) * 1.02f);
+                        cov = cov || (nr && all(abs((m3 - m2) * outSize) <= 0.5f));
+                    }
+                }
+            }
+            if (cov) alpha = 0.0f;
         }
-        pre = mapped * (1.0f - wm) + wm * cur;
-        if (c.motionClampGate > 0.0f && any(abs(hp.mv * outSize) > 0.25f)) {
-            pre = clamp(pre, float3(lower) - c.motionClampGate, float3(upper) + c.motionClampGate);
+        if (alpha > 0.0f) {
+            float3 mapped = 0.0f;
+            if (hp.inside) {
+                float3 sampled = hp.zeroMotion ? float3(r_history.sample(linClamp, (pos + 0.5f) / outSize, level(0.0f)).rgb)
+                                               : sampleHistory(r_history, hp.pos, outSize);
+                float3 hc = max(sampled, 0.0f);
+                if (kNonLinear) {
+                    mapped = hc;
+                } else {
+                    // fsr411_exposure maintains (1,0) for manual exposure as well.
+                    float prevEx = r_auto_exposure.read(uint2(1, 0)).x;
+                    float pe = (prevEx > 0.0f ? prevEx : ex) /
+                               (c.previousPreExposure > 0.0f ? c.previousPreExposure : c.preExposure);
+                    mapped = abs(k - pe) <= 1e-6f * max(k, 1.0f) ? hc : tm(itm(hc) / pe, gain);
+                }
+            }
+            pre = mapped * (1.0f - wm) + wm * cur;
+            if (ghostRule) {
+                // Beta 2 G1 + G1H plate fix: clamp history strictly to 3x3 box near motion edges at X or hp.
+                bool df = edgeDiff;
+                if (!df && !hp.zeroMotion) {
+                    #pragma clang loop unroll(full)
+                    for (int d = 0; d < 4; ++d) {
+                        float2 o = d == 0 ? float2(8.0f, 0.0f)
+                                 : d == 1 ? float2(-8.0f, 0.0f)
+                                 : d == 2 ? float2(0.0f, 8.0f)
+                                          : float2(0.0f, -8.0f);
+                        int2 mt4 = clamp(renderPixel(hp.pos + o, scale), int2(0), renderMax);
+                        float2 m4 = sampleMotion(r_mv, mt4, mvSize, c.mvScale, c.jitterCancel);
+                        df = df || any(abs((m4 - hp.mv) * outSize) > 0.5f);
+                    }
+                }
+                if (df) pre = clamp(pre, boxMin, boxMax);
+            }
+            if (c.motionClampGate > 0.0f && any(abs(hp.mv * outSize) > 0.25f)) {
+                pre = clamp(pre, boxMin - c.motionClampGate, boxMax + c.motionClampGate);
+            }
+        }
+    }
+    if (kSkipParticleRule && hp.valid && !c.reset && c.motionClampGate > 0.0f && hp.inside
+        && alpha > 0.0f && (c.skipRuleMask & 2u) != 0u) {
+        // Beta 2 SMP + SMPUP + SMPHALF: bright changed content without MVs (sparks, particles).
+        // Exact early-out: hmax >= hv_center and th >= 0.05, so if smpUp <= hv_center + 0.0499 in
+        // every channel then (smpUp - hmax) - th <= 0 is guaranteed without reading the 8 neighbors.
+        int2 outMax = int2(size) - 1;
+        int2 hq = clamp(int2(rint(hp.pos)), int2(0), outMax);
+        float3 hvCenter = r_history.read(uint2(hq)).rgb;
+        if (any(smpUp > hvCenter + 0.0499f)) {
+            float3 hmin = hvCenter;
+            float3 hmax = hvCenter;
+            for (int yy = -1; yy <= 1; ++yy) {
+                for (int xx = -1; xx <= 1; ++xx) {
+                    if (xx == 0 && yy == 0) continue;
+                    float3 hv = r_history.read(uint2(clamp(hq + int2(xx, yy), int2(0), outMax))).rgb;
+                    hmin = min(hmin, hv);
+                    hmax = max(hmax, hv);
+                }
+            }
+            float3 rg = hmax - hmin;
+            float3 th = 2.0f * rg + 0.05f;
+            float3 ov = max((smpUp - hmax) - th, 0.0f);
+            float3 frac = saturate(ov / max(rg, 1e-4f)) * 0.5f;
+            alpha *= 1.0f - max(frac.x, max(frac.y, frac.z));
         }
     }
     float3 hn = pre * alpha + (1.0f - alpha) * filt;
-    // Both temporal consumers need the texture unit's float -> RGBA16F rounding.
-    rw_history.write(float4(hn, hn.x), gid);
-    float3 outCol = kRcas ? hn : clamp(itm(hn) / k, 0.0f, 64000.0f);
-    rw_output.write(float4(outCol, 1.0f), gid);
+    rw_history.write(float4(hn * (1.0f - c.historyStoreBias), hn.x), gid);
+    if (!kRcas) {
+        float3 outColor = kNonLinear ? clamp(hn, 0.0f, 64000.0f) : clamp(itm(hn) / k, 0.0f, 64000.0f);
+        rw_output.write(float4(outColor, 1.0f), gid);
+    }
 }

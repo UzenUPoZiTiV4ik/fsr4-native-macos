@@ -116,6 +116,16 @@ def _call_span(text: str, open_paren: int) -> tuple[int, str]:
     return end + 1, text[open_paren + 1:end]
 
 
+_TRANSFER_POW_EXPONENTS = frozenset({
+    "float3(0.0126833133399486541748046875)", # RemovePQ 1/m2
+    "float3(0.1593017578125)",                # ApplyPQ m1
+    "float3(0.4166666567325592041015625)",    # ApplySRGB 1/2.4
+    "float3(2.400000095367431640625)",        # RemoveSRGB 2.4
+    "float3(6.277394771575927734375)",        # RemovePQ 1/m1
+    "float3(78.84375)",                       # ApplyPQ m2
+})
+
+
 def signed_square(text: str) -> str:
     """Replace every `powr(x, 2.0)` with a multiply.
 
@@ -125,9 +135,10 @@ def signed_square(text: str) -> str:
     so a negative base returns NaN on Metal and corrupts the temporal colour
     feature the network uses to separate current colour from stale history.
     The 4.1.1 path fixes the same expression in its HLSL sources; this is the
-    equivalent correction for the translated SPIR-V.
+    equivalent correction for the translated SPIR-V. Nonnegative sRGB/PQ
+    transfer-curve exponents are preserved verbatim.
     """
-    result, cursor, replacements = [], 0, 0
+    result, cursor = [], 0
     while True:
         found = text.find("powr(", cursor)
         if found < 0:
@@ -137,11 +148,14 @@ def signed_square(text: str) -> str:
         if len(parts) != 2:
             raise ValueError("unrecognized SPIR-V pow call")
         base, exponent = parts[0].strip(), parts[1].strip()
-        if exponent not in ("2.0", "2"):
-            raise ValueError(f"unexpected SPIR-V pow exponent {exponent!r}")
         result.append(text[cursor:found])
-        result.append(f"(({base}) * ({base}))")
-        cursor = end; replacements += 1
+        if exponent in ("2.0", "2"):
+            result.append(f"(({base}) * ({base}))")
+        elif exponent in _TRANSFER_POW_EXPONENTS:
+            result.append(text[found:end])
+        else:
+            raise ValueError(f"unexpected SPIR-V pow exponent {exponent!r}")
+        cursor = end
     return "".join(result)
 
 
@@ -156,8 +170,6 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
     text = re.sub(r"kernel\s+void\s+(\w+)(\s*\()", r"kernel void fsr412_\1\2", text, count=1)
     text = text.replace(".xyzz, uint2", ".xyzx, uint2")
     text = signed_square(text)
-    if "powr(" in text:
-        raise RuntimeError(f"unhandled SPIR-V pow in {src.name}")
     if prepared and stage in ("pre", "pre_reuse", "post", "post_full", "post_reuse"):
         text, formula = input_color_cache(text, 9 if is_post else 4)
         if stage == "pre":

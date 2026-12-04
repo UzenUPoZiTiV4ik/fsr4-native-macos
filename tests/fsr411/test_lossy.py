@@ -101,6 +101,12 @@ class FoldingTests(unittest.TestCase):
 
 
 class SourceTransformsTests(unittest.TestCase):
+    def test_nov22_keeps_legacy_post_byte_for_byte(self):
+        source = (SOURCE / "post_rev_411.hlsl").read_text()
+        generated = lossy_shaders.apply_lossy_post(source, 1080, speck=False)
+        self.assertEqual(hashlib.sha256(generated.encode()).hexdigest(),
+                         "019ffc377fed4bc1eccb0cb2401568cc2841b2df30a25e1a536fbfad51cc6afa")
+
     def test_only_common_and_shared_up_passes_change(self):
         for preset in ("normal", "ultraperformance"):
             for stage in range(1, 13):

@@ -12,6 +12,7 @@ void usage() {
         "       [--auto|--reference|--scalar|--simd|--i8mpp] [--profile exact|exact-fast|lossy|lossy2] [--dump-passes|--dump-state]\n"
         "       [--capture-stages pre,pass1,...,post] [--bench N] [--profile-stages]\n"
         "       [--reduced-grid] [--grid-div 0|2.25..3.5] [--filter-width 0|1.0..1.6] [--frame-skip 0|2|3|4]\n"
+        "       [--rg-fast-history|--rg-no-fast-history] [--skip-rules auto|full|light]\n"
         "       [--builddir dir] [--root dir] [--tier 1080|2160|4320] [--optimize 0|1] [--no-compile]\n"
         "       fsr4mac --fsr-version 4.1.1 --backend-info [auto|reference|scalar|simd|i8mpp]\n"
         "--simd (alias --fp16): M1-M4 simdgroup half matrices; INT8 model, output identical to --scalar.\n"
@@ -58,6 +59,7 @@ struct Cli411 {
             if (!fsr41x_rg::valid_grid_div(grid.gridDiv)) fail("--grid-div must be 0 (auto) or 2.25..3.5");
             if (!fsr41x_rg::valid_filter_width(grid.filterWidth)) fail("--filter-width must be 0 (auto) or 1.0..1.6");
             if (!fsr41x_rg::valid_frame_skip(grid.frameSkip)) fail("--frame-skip must be 0, 2, 3, or 4");
+            if (!fsr41x_rg::valid_skip_rules(grid.skipRules)) fail("--skip-rules must be auto/0, full/1, or light/2");
             if (options.backend == fsr411::Backend::Reference)
                 fail("reduced-grid does not support the AMD reference backend; use auto, native/i8mpp, scalar, or simd");
             if (options.temporalQuality != 0) fail("reduced-grid cannot be combined with --temporal-quality");
