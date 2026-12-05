@@ -10,7 +10,7 @@
 
 ![FSR4 Installer](images/installer.png)
 
-1. Скачайте **FSR4-Installer-v4.6.dmg** из
+1. Скачайте **FSR4-Installer-v4.7.dmg** из
    [последнего релиза](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest),
    откройте его и перетащите **FSR4 Installer** в «Программы».
 2. Первый запуск. Приложение не нотаризовано Apple, поэтому macOS его
@@ -129,6 +129,11 @@ Tiled убран из выбора в панели, но `int8-lite-lossy-tiled`
 (`srgb8`/`pq10`/`scrgb16`) и нейроускорителями M5 (MPP NAX). Веса ANR не входят
 в релиз и готовятся локально из `anr-fg-V.B20-addon.zip`; подробнее:
 [ANR_RESEARCH.md](ANR_RESEARCH.md).
+
+Ниже расположены настройки дисплея и синхронизации (применяются на лету, без сброса FSR 4 и ANR):
+- **VSync (`Game / Force On / Force Off`)**: принудительно включает или отключает вертикальную синхронизацию macOS (`displaySyncEnabled`), полезно в играх, где DLSS FG блокирует VSync.
+- **FPS limit (`Off / Auto VRR / 60 / 90 / 120`)**: точный лимитер FPS с учётом 1x/2x/3x генерации кадров. **Auto VRR** сам определяет герцовку экрана (ProMotion 120 Гц, внешний FreeSync 144+ Гц или 60 Гц), включает VSync и ставит лимит чуть ниже максимума (`116` на 120 Гц, `138` на 144 Гц, `58` на 60 Гц).
+- **Force 16x anisotropic filtering**: принудительно включает 16x анизотропную фильтрацию для 3D-текстур.
 
 ## 5. Как всё вернуть
 

@@ -1,5 +1,26 @@
 # Releases
 
+## v4.7 (2026-12-06)
+
+Adds live **Display Sync (Force VSync)**, **Auto VRR (ProMotion / FreeSync)**
+& precision **FPS Limiter**, **Force 16x Anisotropic Filtering**, and **ANR**
+smoothness & live helper GPU speedups.
+[Release notes](docs/releases/v4.7.md).
+
+- **Display Sync & Pacing hook (`hook/fsr4_display_hook.mm`, `FSR4 Panel`)**:
+  live `VSync` override (`Game | Force On | Force Off` on `CAMetalLayer`),
+  hybrid precision `FPS limit` (`Off | Auto VRR | 60 | 90 | 120` + custom) with
+  Reflex/VRR auto-target (`116` at 120 Hz ProMotion, `138` at 144 Hz FreeSync,
+  `58` at 60 Hz) that works across 1x, 2x, and 3x FG, and safe **Force 16x
+  anisotropic filtering** for 3D mipmapped samplers.
+- **ANR smoothness & helper speedups**: fixed 3x EMA pacing feedback loop with
+  9-frame trimmed median + `0.90x` headroom + closed-loop `nextDrawable` stall
+  detection; expanded in-flight ring from 4 to 8 slots; moved `fg-status.conf`
+  I/O off the render thread; cached 3x Metal 4 present residency/descriptors;
+  fused `anr_ui_history_convert`, skipped `ui` reads on non-HUD pixels in
+  `anr_export`, and added direct-to-output `anr_cut_copy` (`-0.12..-0.18 ms` on
+  1080p HUD/3x live M5 ABBA).
+
 ## v4.6 (2026-12-06)
 
 Upgrades **Reduced-Grid Lossy** (**Fast Beta mode**) to **Cyboman FSR 4 Beta 3**
