@@ -227,7 +227,7 @@ int main(int argc,char **argv) {try {
         for (const char *fixture : {
             "lossy_grid=1junk\nlossy_grid_div=3.0junk\nlossy_filter_width=1.25junk\nlossy_frame_skip=4.0\n"
             "lossy_fast_history=bad\nlossy_skip_rules=bad\n",
-            "lossy_grid=2\nlossy_grid_div=3.51\nlossy_filter_width=.99\nlossy_frame_skip=-1\n"
+            "lossy_grid=2\nlossy_grid_div=5.01\nlossy_filter_width=.99\nlossy_frame_skip=-1\n"
             "lossy_fast_history=2\nlossy_skip_rules=3\n",
             "lossy_grid=-1\nlossy_grid_div=2.24\nlossy_filter_width=1.61\nlossy_frame_skip=5\n",
             "lossy_grid_div=nan\nlossy_filter_width=inf\n", "profile=exact-fast\n"}) {
@@ -235,9 +235,9 @@ int main(int argc,char **argv) {try {
             poll();
             check_grid(0, 0, 0, 0, 1, 0);
         }
-        write(path, "lossy_grid=0\nlossy_grid_div=3.5\nlossy_filter_width=1.0\nlossy_frame_skip=2\n");
+        write(path, "lossy_grid=0\nlossy_grid_div=5.0\nlossy_filter_width=1.0\nlossy_frame_skip=2\n");
         poll();
-        check_grid(0, 3.5f, 1.f, 2);
+        check_grid(0, 5.0f, 1.f, 2);
         unlink(path.c_str());rmdir(temporary);
     } else return 2;
     std::printf("settings %s passed\n",argv[1]);return 0;

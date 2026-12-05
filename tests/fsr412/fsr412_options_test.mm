@@ -140,11 +140,12 @@ static void test_grid_live_and_cli(const Fsr4LiveFrameV2 &input) {
     cli({"--scalar"}, false);
     clear_settings_env();
 
-    cli({"--lossy-grid", "--scalar", "--grid-div", "3", "--filter-width", "1.2", "--frame-skip", "2",
+    cli({"--lossy-grid", "--scalar", "--grid-div", "5", "--filter-width", "1.2", "--frame-skip", "2",
          "--skip-rules", "full", "--rg-no-fast-history", "--rg-fast-history",
          "--rg-h5", "--rg-h9", "--rg-d5", "--rg-d9", "--rg-tile", "--rg-no-tile"}, true);
     cli({"--reduced-grid", "--reference"}, false);
     cli({"--reduced-grid", "--grid-div", "1"}, false);
+    cli({"--reduced-grid", "--grid-div", "5.1"}, false);
     cli({"--reduced-grid", "--filter-width", "3"}, false);
     cli({"--reduced-grid", "--frame-skip", "1"}, false);
     cli({"--reduced-grid", "--skip-rules", "3"}, false);

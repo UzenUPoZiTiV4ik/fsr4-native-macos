@@ -360,11 +360,15 @@ void fallback_and_recovery(GPU &gpu, bool lite) {
     auto normal = fixture(gpu.device);
     step(normal, true, true);
     step(normal, true, false);
-    step(fixture(gpu.device, 220, 140), false, true);
-    opts.colorspace = 2; // sRGB falls back cleanly; non-linear (1) is supported in beta 2.
+    opts.colorspace = 2; // sRGB falls back cleanly; non-linear (1) is supported.
+    step(normal, false, true);
+    opts.colorspace = 3; // PQ falls back cleanly.
     step(normal, false, true);
     opts.colorspace = 0;
-    step(fixture(gpu.device, 128, 80, 256, 160, true), false, true);
+    // Beta 3 supports display-res MV and jittered MV separately, but falls back when both are set.
+    auto bothMv = fixture(gpu.device, 128, 80, 256, 160, true);
+    bothMv.input.jitteredMV = 1;
+    step(bothMv, false, true);
     const auto recovered = step(normal, true, true);
     View fresh;
     const auto clean = gpu.run(fresh, normal, opts, index - 1);
@@ -430,23 +434,26 @@ void beta2_modes_and_rules(GPU &gpu, bool lite) {
                     "UP + skip failed for " + std::string(lite ? "Lite" : "Full"));
         }
     }
-    // 3. Native AA: Lite with skip runs RG; Lite without skip and Full fall back.
+    // 3. Beta 3 ANYR: Native AA (Lite & Full, with and without skip) and intermediate ratios (1.25x).
     {
-        auto frame = fixture(gpu.device, 160, 100, 160, 100);
+        auto natFrame = fixture(gpu.device, 160, 100, 160, 100);
         auto opts = options(lite);
-        opts.reducedGrid.frameSkip = 2;
-        View view;
-        for (unsigned index = 0; index < 3; ++index) {
-            gpu.run(view, frame, opts, index);
-            require(view.rgActive == lite && view.rgNativeAA == lite, "native AA routing mismatch");
-            if (lite) require(view.rgIW == 128 && view.rgIH == 80 && !view.rgPreparedColor, "native AA grid mismatch");
+        for (uint32_t skip : {0u, 2u}) {
+            opts.reducedGrid.frameSkip = skip;
+            View view;
+            for (unsigned index = 0; index < 3; ++index) {
+                gpu.run(view, natFrame, opts, index);
+                require(view.rgActive && view.rgNativeAA && view.rgIW == 128 && view.rgIH == 80 && !view.rgPreparedColor,
+                        "beta 3 native AA failed");
+            }
         }
-        if (lite) {
-            opts.reducedGrid.frameSkip = 0;
-            View noSkip;
-            gpu.run(noSkip, frame, opts, 0);
-            require(!noSkip.rgActive, "native AA without skip did not fall back");
-        }
+        auto midFrame = fixture(gpu.device, 204, 128, 256, 160); // ~1.25x ratio (was rejected in beta 2)
+        View midView;
+        opts.reducedGrid.frameSkip = 0;
+        gpu.run(midView, midFrame, opts, 0);
+        gpu.run(midView, midFrame, opts, 1);
+        require(midView.rgActive && !midView.rgNativeAA && !midView.rgFallbackFrames,
+                "beta 3 intermediate 1.25x ratio fell back");
     }
     // 4. Skipped-frame beta 2 rules (U1+G1/G1H ghost fix, SMP particle rule, UF+UFF feature warp).
     {
@@ -525,7 +532,109 @@ void beta2_modes_and_rules(GPU &gpu, bool lite) {
         require(view.rgActive && view.rgCoarsenedAbove4K && view.rgIW <= 3832 && view.rgIH <= 2160,
                 "5K coarsening failed");
     }
-    std::printf("  beta2 modes: NL+RCAS, UP+skip, NativeAA, U1+G1+SMP+UFF%s ok\n", lite ? ", 5K" : "");
+    // 6. Beta 3 EDGEH dark edge line fix: off-screen pan samples nearest edge history, not black.
+    {
+        constexpr unsigned rw = 128, rh = 80, uw = 256, uh = 160;
+        auto frame = fixture(gpu.device, rw, rh, uw, uh);
+        std::vector<_Float16> col(size_t(rw) * rh * 4, (_Float16)0.5f);
+        std::vector<float> dep(size_t(rw) * rh, 0.5f);
+        // Move history lookup 10 output pixels off the left and top edges (hp < 0).
+        std::vector<_Float16> mv(size_t(rw) * rh * 2);
+        for (size_t i = 0; i < size_t(rw) * rh; ++i) {
+            mv[i * 2 + 0] = (_Float16)(-10.0f / float(uw));
+            mv[i * 2 + 1] = (_Float16)(-10.0f / float(uh));
+        }
+        [frame.color replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:col.data() bytesPerRow:rw * 8];
+        [frame.depth replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:dep.data() bytesPerRow:rw * 4];
+        [frame.motion replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:mv.data() bytesPerRow:rw * 4];
+        frame.input.mvScaleX = float(rw);
+        frame.input.mvScaleY = float(rh);
+        auto opts = options(lite);
+        opts.reducedGrid.frameSkip = 2;
+        View view;
+        gpu.run(view, frame, opts, 0);
+        auto outFull = gpu.run(view, frame, opts, 1); // skipped frame (odd index)
+        auto outNext = gpu.run(view, frame, opts, 2); // full frame
+        for (const auto &out : {outFull, outNext}) {
+            double edgeMean = 0;
+            unsigned count = 0;
+            for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 4; ++x) {
+                edgeMean += half_at(out, (size_t(y) * uw + x) * 4);
+                ++count;
+            }
+            edgeMean /= count;
+            require(edgeMean > 0.35, "beta 3 EDGEH dark edge regression: corner mean=" + std::to_string(edgeMean));
+        }
+    }
+    // 7. Beta 3 display-resolution MV (Stellar Blade DLSS input) & jittered MV (Death Stranding 2).
+    {
+        constexpr unsigned rw = 128, rh = 80, uw = 256, uh = 160;
+        auto lowFrame = fixture(gpu.device, rw, rh, uw, uh, false);
+        auto dispFrame = fixture(gpu.device, rw, rh, uw, uh, true);
+        dispFrame.color = lowFrame.color;
+        dispFrame.depth = lowFrame.depth;
+        std::vector<_Float16> mvLow(size_t(rw) * rh * 2);
+        std::vector<_Float16> mvDisp(size_t(uw) * uh * 2);
+        for (size_t i = 0; i < size_t(rw) * rh; ++i) {
+            mvLow[i * 2 + 0] = (_Float16)(2.0f / float(rw));
+            mvLow[i * 2 + 1] = (_Float16)(-1.0f / float(rh));
+        }
+        for (size_t i = 0; i < size_t(uw) * uh; ++i) {
+            mvDisp[i * 2 + 0] = (_Float16)(4.0f / float(uw));
+            mvDisp[i * 2 + 1] = (_Float16)(-2.0f / float(uh));
+        }
+        [lowFrame.motion replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:mvLow.data() bytesPerRow:rw * 4];
+        [dispFrame.motion replaceRegion:MTLRegionMake2D(0, 0, uw, uh) mipmapLevel:0 withBytes:mvDisp.data() bytesPerRow:uw * 4];
+        lowFrame.input.mvScaleX = float(rw); lowFrame.input.mvScaleY = float(rh);
+        dispFrame.input.mvScaleX = float(uw); dispFrame.input.mvScaleY = float(uh);
+        auto opts = options(lite);
+        opts.reducedGrid.frameSkip = 2;
+        View vLow, vDisp;
+        for (unsigned index = 0; index < 4; ++index) {
+            auto a = gpu.run(vLow, lowFrame, opts, index);
+            auto b = gpu.run(vDisp, dispFrame, opts, index);
+            require(vDisp.rgActive && vDisp.rgMotionRender != nil, "display-res MV did not run RG");
+            const double db = psnr(b, a);
+            require(db > 38.0, "display-res MV diverged from equivalent render-res MV: " + std::to_string(db) + " dB");
+        }
+        // Jittered MV (flag 4): supply raw = clean + (prevJ - J) and verify parity with unjittered MV.
+        auto jitFrame = lowFrame;
+        jitFrame.input.jitteredMV = 1;
+        jitFrame.motion = bench::texture(gpu.device, MTLPixelFormatRG16Float, rw, rh);
+        View vClean, vJit;
+        float prevJx = 0.f, prevJy = 0.f;
+        for (unsigned index = 0; index < 4; ++index) {
+            float jx = 0.f, jy = 0.f;
+            bench::jitter(index, jx, jy);
+            std::vector<_Float16> mvJit(size_t(rw) * rh * 2);
+            const float dx = (2.0f + (index ? prevJx : 0.f) - jx) / float(rw);
+            const float dy = (-1.0f + (index ? prevJy : 0.f) - jy) / float(rh);
+            for (size_t i = 0; i < size_t(rw) * rh; ++i) {
+                mvJit[i * 2 + 0] = (_Float16)dx;
+                mvJit[i * 2 + 1] = (_Float16)dy;
+            }
+            [jitFrame.motion replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:mvJit.data() bytesPerRow:rw * 4];
+            auto a = gpu.run(vClean, lowFrame, opts, index);
+            auto b = gpu.run(vJit, jitFrame, opts, index);
+            require(vJit.rgActive && vJit.prepared.jitteredMV, "jittered MV did not run RG");
+            const double db = psnr(b, a);
+            require(db > 38.0, "jittered MV diverged from equivalent unjittered MV: " + std::to_string(db) + " dB");
+            prevJx = jx; prevJy = jy;
+        }
+    }
+    // 8. Beta 3 coarser grids (/3.5, /4.0, /5.0).
+    {
+        auto frame = fixture(gpu.device, 160, 100, 320, 200);
+        for (float div : {3.5f, 4.0f, 5.0f}) {
+            auto opts = options(lite);
+            opts.reducedGrid.gridDiv = div;
+            View view;
+            gpu.run(view, frame, opts, 0);
+            gpu.run(view, frame, opts, 1);
+            require(view.rgActive && view.rgIW <= 192 && view.rgIH <= 120, "beta 3 coarse grid failed");
+        }
+    }
+    std::printf("  beta2+3 modes: NL+RCAS, UP+skip, ANYR+NativeAA, U1+G1+SMP+UFF, EDGEH, DispMV, JitMV, /5%s ok\n", lite ? ", 5K" : "");
 }
 
 void tier_downshift(GPU &gpu, bool lite) {

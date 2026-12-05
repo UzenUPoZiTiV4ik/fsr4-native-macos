@@ -129,16 +129,25 @@ a guarantee that each next mode is faster.
   filter where the network rejects history, so moving hair and thin detail
   are less blocky. Off by default. Its slider sets the strength (0 = as
   without the fix, 0.5 default, 1 = widest and softest) and applies at once.
-- **FSR 4.1.2 Lossy**: six retrained layers and fewer dark specks in
-  foliage, shown once `make lossy2-weights` has fetched its weights; closer
-  to FSR 4 on thin detail, slower to follow brightness changes.
+- **FSR 4.1.2 Lossy**: six retrained layers with Nov 22 spark and depth-edge
+  rules, shown once `make lossy2-weights` has fetched its weights (or whenever
+  **Fast Beta mode** is enabled).
 - **FSR 4.1.2 Lite Lossy**: retrained compact INT8 network with inference
-  reuse; shown only with its pinned weights/receipt after `make lite-lossy-weights`.
-- **Experimental new-look** (Lite Lossy only): optional particle, thin-line
-  and depth-edge history rules. Off by default; some scenes improve and others
-  regress. Requires whole-frame processing, linear input and output up to 4K.
-  Switching resets history and may prepare shaders; other settings are preserved.
-  See [limits and measurements](../../docs/FSR412_NEW_LOOK.md).
+  reuse; shown with its pinned weights/receipt after `make lite-lossy-weights`
+  (or whenever **Fast Beta mode** is enabled).
+- **Preserve fine details** (full-grid Lite Lossy, on by default): particle,
+  thin-line, and depth-edge history rules (`new_look=1`). Requires whole-frame
+  processing, linear input, and output up to 4K. Uncheck (or set `FSR4_NEW_LOOK=0`)
+  to disable. See [limits and measurements](../../docs/FSR412_NEW_LOOK.md).
+- **Fast Beta mode** (Lossy and Lite Lossy, opt-in): Reduced-Grid Beta 3 running
+  on stock base AMD weights (no external GPL weights required). Uses 10-bit
+  **Lower VRAM** history by default (-50% history VRAM), fixes dark screen-edge
+  lines, supports any upscale ratio (including Native AA on Lite and Full),
+  display-resolution and jittered motion vectors, non-linear SDR, Lite Ultra
+  Performance, and up to 5K, and unlocks one-click **Beta grid**
+  (`Quality (/2.5) | Auto | Fast (/3.5) | Max (/5)`), **Frame skip**
+  (`Off | 1 of 4 | 1 of 3 | 1 of 2`), and **Skip quality** (`Auto | High | Fast`,
+  shown when Frame skip is active).
 - **FSR 4**: optional older 4.0.2 model, only with its separately installed weights.
 - **Sharpness** and **RCAS** apply immediately.
 

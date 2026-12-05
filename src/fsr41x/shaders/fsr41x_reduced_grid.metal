@@ -15,6 +15,13 @@ constant bool kUsePreTonemapped [[function_constant(9)]];
 constant bool kNonLinear [[function_constant(10)]];
 constant bool kSkipParticleRule [[function_constant(11)]];
 
+struct RgMotionDisplayConstants {
+    uint renderWidth;
+    uint renderHeight;
+    uint outputWidth;
+    uint outputHeight;
+};
+
 struct RgPrepareConstants {
     uint renderWidth;
     uint renderHeight;
@@ -67,6 +74,7 @@ struct RgWarpConstants {
     uint pad[2];
 };
 
+static_assert(sizeof(RgMotionDisplayConstants) == 16, "motion display ABI");
 static_assert(sizeof(RgPrepareConstants) == 16, "prepare ABI");
 static_assert(sizeof(RgHeadsConstants) == 16, "heads ABI");
 static_assert(sizeof(RgHeadsTable) == 2192, "CT2D table ABI");
@@ -88,6 +96,21 @@ static float loadExposure(bool automatic, texture2d<float, access::read> input,
                           texture2d<float, access::read> internal) {
     float exposure = automatic ? internal.read(uint2(0)).x : input.read(uint2(0)).x;
     return !automatic && exposure == 0.0f ? 1.0f : exposure;
+}
+
+// Beta 3 MVD: downsample display-resolution motion vectors to render size so stock
+// AMD PRE runs with LOW_RES_MV=1 while keeping exact UV scaling via mv_scale.
+kernel void fsr41x_rg_motion_display(
+    constant RgMotionDisplayConstants &c [[buffer(0)]],
+    texture2d<float, access::read> r_mv_display [[texture(0)]],
+    texture2d<float, access::write> rw_mv_render [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= uint2(c.renderWidth, c.renderHeight))) return;
+    float2 outSize = float2(c.outputWidth, c.outputHeight);
+    float2 renderSize = float2(c.renderWidth, c.renderHeight);
+    uint2 src = clamp(uint2((float2(gid) + 0.5f) * outSize / renderSize),
+                      uint2(0), uint2(c.outputWidth, c.outputHeight) - 1u);
+    rw_mv_render.write(float4(r_mv_display.read(src).xy, 0.0f, 0.0f), gid);
 }
 
 kernel void fsr41x_rg_prepare_color(
@@ -184,6 +207,11 @@ struct Reprojection {
     bool zeroMotion;
 };
 
+static int2 motionPixelForRender(int2 renderPx, int2 renderSize, int2 mvSize) {
+    if (kLowResMV) return renderPx;
+    return clamp(int2((float2(renderPx) + 0.5f) * float2(mvSize) / float2(renderSize)), int2(0), mvSize - 1);
+}
+
 static float2 sampleMotion(texture2d<float, access::read> vectors, int2 pixel, int2 mvSize,
                            float2 mvScale, float2 jitterCancel) {
     bool inVectors = all(pixel >= 0) && all(pixel < mvSize);
@@ -192,15 +220,19 @@ static float2 sampleMotion(texture2d<float, access::read> vectors, int2 pixel, i
     return mv;
 }
 
-template<bool applyDeadzone>
+template<bool applyDeadzone, bool useDepthDilation>
 static Reprojection reproject(texture2d<float, access::read> vectors,
                               texture2d<float, access::read> depth, float2 pos,
                               float2 outSize, int2 renderSize, int2 mvSize,
                               int2 highResPixel, float2 mvScale, float2 jitterCancel,
                               threadgroup const float (*tile)[16] = nullptr, int2 origin = int2(0)) {
     int2 pixel = highResPixel;
-    if (kLowResMV) pixel = dilatedPixel(depth, pos, float2(renderSize) / outSize, renderSize - 1, tile, origin);
-    float2 mv = sampleMotion(vectors, pixel, mvSize, mvScale, jitterCancel);
+    int2 mvCoord = highResPixel;
+    if (useDepthDilation) {
+        pixel = dilatedPixel(depth, pos, float2(renderSize) / outSize, renderSize - 1, tile, origin);
+        mvCoord = motionPixelForRender(pixel, renderSize, mvSize);
+    }
+    float2 mv = sampleMotion(vectors, mvCoord, mvSize, mvScale, jitterCancel);
     // Bit-level finite test stays intact under MTLMathModeFast.
     bool finiteMv = all((as_type<uint2>(mv) & 0x7f800000u) != 0x7f800000u);
     bool valid = finiteMv && all(mv <= 1e6f);
@@ -226,9 +258,8 @@ kernel void fsr41x_rg_warp_features(
     int2 renderMax = renderSize - 1;
     int2 mvSize = int2(c.mvWidth, c.mvHeight);
     float2 scale = float2(renderSize) / outSize;
-    int2 mvPixel = int2((pos + 0.5f) * float2(mvSize) / outSize);
-    Reprojection hp = reproject<false>(r_mv, r_depth, pos, outSize, renderSize,
-                                       mvSize, mvPixel, c.mvScale, c.jitterCancel);
+    Reprojection hp = reproject<false, true>(r_mv, r_depth, pos, outSize, renderSize,
+                                             mvSize, int2(0), c.mvScale, c.jitterCancel);
 
     // Beta 2 UF + UFF: detect cells uncovered by a nearer moving occluder and
     // fill recurrent features from just past the uncovered strip when possible.
@@ -249,11 +280,13 @@ kernel void fsr41x_rg_warp_features(
                                : float2(0.0f, -R);
             float2 src = ci == 0 ? hp.pos : pos + o;
             int2 mt = clamp(renderPixel(src, scale), int2(0), renderMax);
-            float2 m2 = sampleMotion(r_mv, mt, mvSize, c.mvScale, c.jitterCancel);
+            float2 m2 = sampleMotion(r_mv, motionPixelForRender(mt, renderSize, mvSize),
+                                     mvSize, c.mvScale, c.jitterCancel);
             if (any(abs((m2 - hp.mv) * outSize) > mvThresh)) {
                 int2 qt = renderPixel(hp.pos - m2 * outSize, scale);
                 if (all(qt >= 0) && all(qt <= renderMax)) {
-                    float2 m3 = sampleMotion(r_mv, qt, mvSize, c.mvScale, c.jitterCancel);
+                    float2 m3 = sampleMotion(r_mv, motionPixelForRender(qt, renderSize, mvSize),
+                                             mvSize, c.mvScale, c.jitterCancel);
                     float dq = r_depth.read(uint2(qt)).x;
                     bool nr = kInvertedDepth ? (dq > dX * 1.02f) : ((1.0f - dq) > (1.0f - dX) * 1.02f);
                     bool hit = nr && all(abs((m3 - m2) * outSize) <= mvThresh);
@@ -274,7 +307,8 @@ kernel void fsr41x_rg_warp_features(
                     int2 qt = renderPixel(p - hm * outSize, scale);
                     bool occ = false;
                     if (all(qt >= 0) && all(qt <= renderMax)) {
-                        float2 m3 = sampleMotion(r_mv, qt, mvSize, c.mvScale, c.jitterCancel);
+                        float2 m3 = sampleMotion(r_mv, motionPixelForRender(qt, renderSize, mvSize),
+                                                 mvSize, c.mvScale, c.jitterCancel);
                         float dq = r_depth.read(uint2(qt)).x;
                         bool nr = kInvertedDepth ? (dq > dX * 1.02f) : ((1.0f - dq) > (1.0f - dX) * 1.02f);
                         occ = nr && all(abs((m3 - hm) * outSize) <= mvThresh);
@@ -395,8 +429,11 @@ kernel void fsr41x_rg_final(
     if (any(gid >= size)) return;
 
     float2 pos = float2(gid);
-    Reprojection hp = reproject<true>(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
-                                int2(gid), c.mvScale, c.jitterCancel, depthTiled ? depthTile : nullptr, depthOrigin);
+    Reprojection hp = kLowResMV
+        ? reproject<true, true>(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
+                                int2(gid), c.mvScale, c.jitterCancel, depthTiled ? depthTile : nullptr, depthOrigin)
+        : reproject<true, false>(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
+                                 int2(gid), c.mvScale, c.jitterCancel, depthTiled ? depthTile : nullptr, depthOrigin);
     float4 q = float4(0.0f, 0.0f, 0.0f, -30.0f);
     if (!kSkippedFrame || hp.inside) {
         float2 uv = ((kSkippedFrame ? hp.pos : pos) + 0.5f) / outSize;
@@ -487,7 +524,8 @@ kernel void fsr41x_rg_final(
             // Beta 2 U1 ghost fix: zero history trust on areas uncovered by a nearer moving occluder.
             // Reuse the 4 X+-8 motion comparisons for G1 below so those reads are never duplicated.
             bool cov = false;
-            float dX = loadDepth(r_depth, hp.pixel, renderMax, depthTiled ? depthTile : nullptr, depthOrigin);
+            int2 depthPx = kLowResMV ? hp.pixel : clamp(renderPixel(pos, scale), int2(0), renderMax);
+            float dX = loadDepth(r_depth, depthPx, renderMax, depthTiled ? depthTile : nullptr, depthOrigin);
             #pragma clang loop unroll(full)
             for (int ci = 0; ci < 5; ++ci) {
                 float2 o = ci == 0 ? float2(0.0f)
@@ -497,13 +535,15 @@ kernel void fsr41x_rg_final(
                                    : float2(0.0f, -8.0f);
                 float2 src = ci == 0 ? hp.pos : pos + o;
                 int2 mt = clamp(renderPixel(src, scale), int2(0), renderMax);
-                float2 m2 = sampleMotion(r_mv, mt, mvSize, c.mvScale, c.jitterCancel);
+                float2 m2 = sampleMotion(r_mv, motionPixelForRender(mt, renderSize, mvSize),
+                                         mvSize, c.mvScale, c.jitterCancel);
                 bool diff = any(abs((m2 - hp.mv) * outSize) > 0.5f);
                 if (ci > 0) edgeDiff = edgeDiff || diff;
                 if (diff) {
                     int2 qt = renderPixel(hp.pos - m2 * outSize, scale);
                     if (all(qt >= 0) && all(qt <= renderMax)) {
-                        float2 m3 = sampleMotion(r_mv, qt, mvSize, c.mvScale, c.jitterCancel);
+                        float2 m3 = sampleMotion(r_mv, motionPixelForRender(qt, renderSize, mvSize),
+                                                 mvSize, c.mvScale, c.jitterCancel);
                         float dq = r_depth.read(uint2(qt)).x;
                         bool nr = kInvertedDepth ? (dq > dX * 1.02f) : ((1.0f - dq) > (1.0f - dX) * 1.02f);
                         cov = cov || (nr && all(abs((m3 - m2) * outSize) <= 0.5f));
@@ -513,20 +553,19 @@ kernel void fsr41x_rg_final(
             if (cov) alpha = 0.0f;
         }
         if (alpha > 0.0f) {
-            float3 mapped = 0.0f;
-            if (hp.inside) {
-                float3 sampled = hp.zeroMotion ? float3(r_history.sample(linClamp, (pos + 0.5f) / outSize, level(0.0f)).rgb)
-                                               : sampleHistory(r_history, hp.pos, outSize);
-                float3 hc = max(sampled, 0.0f);
-                if (kNonLinear) {
-                    mapped = hc;
-                } else {
-                    // fsr411_exposure maintains (1,0) for manual exposure as well.
-                    float prevEx = r_auto_exposure.read(uint2(1, 0)).x;
-                    float pe = (prevEx > 0.0f ? prevEx : ex) /
-                               (c.previousPreExposure > 0.0f ? c.previousPreExposure : c.preExposure);
-                    mapped = abs(k - pe) <= 1e-6f * max(k, 1.0f) ? hc : tm(itm(hc) / pe, gain);
-                }
+            // Beta 3 EDGEH: clamp slightly off-screen history lookups to the nearest edge
+            // instead of substituting black (eliminates dark edge lines during camera pans).
+            float2 hpS = clamp(hp.pos, 0.0f, outSize - 1.0f);
+            float3 sampled = hp.zeroMotion ? float3(r_history.sample(linClamp, (pos + 0.5f) / outSize, level(0.0f)).rgb)
+                                           : sampleHistory(r_history, hpS, outSize);
+            float3 hc = max(sampled, 0.0f);
+            float3 mapped = hc;
+            if (!kNonLinear) {
+                // fsr411_exposure maintains (1,0) for manual exposure as well.
+                float prevEx = r_auto_exposure.read(uint2(1, 0)).x;
+                float pe = (prevEx > 0.0f ? prevEx : ex) /
+                           (c.previousPreExposure > 0.0f ? c.previousPreExposure : c.preExposure);
+                mapped = abs(k - pe) <= 1e-6f * max(k, 1.0f) ? hc : tm(itm(hc) / pe, gain);
             }
             pre = mapped * (1.0f - wm) + wm * cur;
             if (ghostRule) {
@@ -540,7 +579,8 @@ kernel void fsr41x_rg_final(
                                  : d == 2 ? float2(0.0f, 8.0f)
                                           : float2(0.0f, -8.0f);
                         int2 mt4 = clamp(renderPixel(hp.pos + o, scale), int2(0), renderMax);
-                        float2 m4 = sampleMotion(r_mv, mt4, mvSize, c.mvScale, c.jitterCancel);
+                        float2 m4 = sampleMotion(r_mv, motionPixelForRender(mt4, renderSize, mvSize),
+                                                 mvSize, c.mvScale, c.jitterCancel);
                         df = df || any(abs((m4 - hp.mv) * outSize) > 0.5f);
                     }
                 }

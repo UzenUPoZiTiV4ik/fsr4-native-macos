@@ -10,7 +10,7 @@
 namespace fsr41x_rg {
 
 constexpr float kMinGridDiv = 2.25f;
-constexpr float kMaxGridDiv = 3.5f;
+constexpr float kMaxGridDiv = 5.0f;
 constexpr float kDefaultGridDiv = 3.0f;
 constexpr float kDefaultLite1080GridDiv = 2.75f;
 constexpr float kDefaultNativeAAGridDiv = 2.5f;
@@ -130,26 +130,21 @@ struct Geometry {
 
 inline bool eligible(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
                      int colorspace, bool modelLite, const char **reason = nullptr,
-                     bool lowResMV = true, uint32_t frameSkip = 0u) {
+                     bool lowResMV = true, uint32_t frameSkip = 0u, bool jitteredMV = false) {
+    (void)modelLite;
+    (void)frameSkip;
     const char *failure = nullptr;
-    const bool nativeAA = rw == ow && rh == oh;
     const bool ultraPerformance = rw > 0u && float(ow) >= 2.986f * float(rw);
-    if (!rw || !rh || ow < 8 || oh < 8) {
+    if (!rw || !rh || ow < 8 || oh < 8 || rw > ow || rh > oh) {
         failure = "invalid render or output dimensions";
-    } else if (!lowResMV) {
-        // Stock PRE would index the output-resolution vectors with its virtual grid coordinates.
-        failure = "output-resolution motion vectors";
+    } else if (!lowResMV && jitteredMV) {
+        failure = "display-resolution motion vectors with jitter cancellation";
     } else if (colorspace != 0 && colorspace != 1) {
         failure = "non-linear color input (sRGB / PQ)";
     } else if (ow > kMaxOutputWidth || oh > kMaxOutputHeight) {
         failure = "output above 5760x3240";
     } else if (ultraPerformance && (rw > kMaxGridWidth || rh > kMaxGridHeight)) {
         failure = "Ultra Performance render above 1916x1080";
-    } else if (nativeAA) {
-        if (!modelLite) failure = "native AA with Full model (Lite only)";
-        else if (frameSkip < 2u || frameSkip > 4u) failure = "native AA without frame skip";
-    } else if (float(ow) < 1.499f * float(rw) || float(oh) < 1.499f * float(rh)) {
-        failure = "render size between native and two thirds of output";
     }
     if (reason) *reason = failure ? failure : "";
     return !failure;
@@ -165,9 +160,11 @@ inline bool use_pretonemapped(uint32_t uw, uint32_t uh, uint32_t rw, uint32_t rh
 }
 
 inline Geometry compute(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
-                        int colorspace, bool modelLite, const Config &cfg, bool lowResMV = true) {
+                        int colorspace, bool modelLite, const Config &cfg,
+                        bool lowResMV = true, bool jitteredMV = false) {
     Geometry geom;
-    if (!cfg.enabled || !eligible(rw, rh, ow, oh, colorspace, modelLite, &geom.fallbackReason, lowResMV, cfg.frameSkip)) {
+    if (!cfg.enabled || !eligible(rw, rh, ow, oh, colorspace, modelLite, &geom.fallbackReason,
+                                  lowResMV, cfg.frameSkip, jitteredMV)) {
         return geom;
     }
 
@@ -221,6 +218,10 @@ inline bool should_skip(const Config &cfg, const Geometry &geom, bool reset,
     if (reset || !exposureStable || rw != prevRw || rh != prevRh) return false;
     return framesSinceReset % cfg.frameSkip == cfg.frameSkip - 1u;
 }
+
+struct RgMotionDisplayConstants {
+    uint32_t renderWidth, renderHeight, outputWidth, outputHeight;
+};
 
 struct RgPrepareConstants {
     uint32_t renderWidth, renderHeight;

@@ -1,8 +1,9 @@
 # FSR4 вместо DLSS в CrossOver
 
 Текущий вариант по умолчанию — **FSR 4.1.2 INT8 Lite**. В панели можно
-переключать **FSR 4.1.2 Lite / FSR 4.1.2 Exact / FSR 4.1.2 Lossy**; новая настройка сбрасывает историю на следующем
-кадре. Краткие команды: [GUIDE.md](GUIDE.md). Преобразование входов:
+переключать **FSR 4.1.2 Exact / FSR 4 (4.0.2) / FSR 4.1.2 Lossy / FSR 4.1.2 Lite / FSR 4.1.2 Lite Lossy**,
+а для Lossy-режимов дополнительно включать **Fast Beta mode** (Reduced-Grid Beta 3 с `Beta grid`, `Frame skip` и `Skip quality`);
+новая настройка сбрасывает историю на следующем кадре. Краткие команды: [GUIDE.md](GUIDE.md). Преобразование входов:
 [FSR411_INPUT_CONTRACT.md](FSR411_INPUT_CONTRACT.md).
 
 Сборка CLI и шейдеры описаны в [README.md](../README.md) и [STATE.md](STATE.md), пошаговая установка и откат — в [GUIDE.md](GUIDE.md). Здесь только то, как FSR4 встаёт на место DLSS внутри CrossOver Preview, и какие файлы при этом меняются.
@@ -44,7 +45,7 @@ Wine в CrossOver — x86_64 под Rosetta, с hardened runtime. Флага `al
 
 `python3 tools/crossover/crossover_fsr4.py install` делает следующее.
 
-1. Собирает `dist/crossover/libfsr4hook.dylib` из `hook/fsr4_metalfx.m` и `src/fsr4_live.mm` (x86_64, ad-hoc подпись).
+1. Собирает `dist/crossover/libfsr4hook.dylib` из `hook/fsr4_metalfx.m`, `hook/anr_metalfx.mm`, `src/live/fsr4_live.mm` и рантаймов `src/fsr41x/` / `src/anr/` (x86_64, ad-hoc подпись).
 2. Копирует `D3DMetal.framework` в `dist/crossover/D3DMetal.framework`. Если каталог уже был, он удаляется и копируется заново; в режиме `in-place` источником служит `D3DMetal.fsr4-original`, если приложение уже пропатчено.
 3. В копию бинарника `Versions/A/D3DMetal` дописывает одну load-команду `LC_LOAD_DYLIB` с именем `@loader_path/libfsr4hook.dylib`. Команда ложится в нулевой зазор заголовка Mach-O между концом load-команд и `__text`. Код `EncodeTemporallyScaleMTLFX` не патчится.
 4. Кладёт `libfsr4hook.dylib` рядом с бинарником и подписывает оба файла ad-hoc (`codesign -s -`).
@@ -94,7 +95,7 @@ dist/crossover/backups/Игры.cxbottle.conf
 | `FSR4_ROOT` | оба | корень этого репозитория |
 | `FSR4_REPLACE` | оба | `1` |
 | `FSR4_VERSION` | оба | `4.1.2` по умолчанию |
-| `FSR4_PROFILE` | оба | `int8-lite` по умолчанию, `lossy2` (FSR 4.1.2 Lossy, бывший Lite 2), `exact-fast` (FSR 4.1.2 Exact), `exact` или `fsr4` (модель 4.0.2) |
+| `FSR4_PROFILE` | оба | `int8-lite` по умолчанию, `int8-lite-pixfix`, `int8-lite-lossy`, `lossy2` (FSR 4.1.2 Lossy), `exact-fast` (FSR 4.1.2 Exact), `exact` или `fsr4` (модель 4.0.2) |
 
 Они должны остаться внутри `[EnvironmentVariables]`. Установщик дописывает их в конец файла; в бутылке «Игры» эта секция как раз последняя.
 
@@ -148,12 +149,14 @@ python3 tools/crossover/crossover_fsr4.py restore
 
 ## Живой энкодер
 
-`src/fsr4_live.mm` направляет версию 4.1.1 в `src/fsr411_live.mm`; тот
-использует общий с CLI `fsr411::Runtime` в command buffer игры. По умолчанию
-`FSR4_MODEL=auto`: M5 / family 10 выбирает native INT8 tensor operations,
-другие Apple GPU — scalar INT8 той же модели. Для проверки есть явные
-`i8mpp`, `scalar`, `reference`. При отказе FSR хук вызывает исходный MetalFX
-encode и инвалидирует историю FSR. Подробности: [HARDWARE.md](HARDWARE.md).
+`src/live/fsr4_live.mm` направляет версию 4.1.2 в `src/fsr41x/fsr412_live.mm`,
+а 4.1.1 — в `src/fsr41x/fsr411_live.mm`; оба используют общий с CLI рантайм в
+command buffer игры. По умолчанию `FSR4_MODEL=auto`: M5 / family 10 выбирает
+native INT8 tensor operations (`i8mpp`), Apple7-9 (M1-M4) — точный `simd`
+(`simdgroup_half8x8` + Winograd), остальные GPU — `scalar` INT8 той же модели.
+Для проверки есть явные `i8mpp`, `simd`, `scalar`, `reference`. При отказе FSR
+хук вызывает исходный MetalFX encode и инвалидирует историю FSR. Подробности:
+[HARDWARE.md](HARDWARE.md).
 
 После правок host-кода или `hook/` пересоберите библиотеку:
 `python3 tools/crossover/crossover_fsr4.py install --no-bottle --profile lossy`.
@@ -192,9 +195,18 @@ encode и инвалидирует историю FSR. Подробности: [
 
 ## Панель «FSR 4» (`FSR4_PANEL=1`)
 
-`dist/crossover/FSR4 Panel.app` (`tools/crossover/panel_app.mm`, arm64, собирается установщиком) — отдельное приложение со своей иконкой в Dock. Окно — плавающая неактивирующаяся HUD-панель поверх полноэкранной игры: слайдер и галочка работают мышью и не забирают у игры фокус. Показывает: активен ли FSR 4 и если нет, почему (нет текстур, заглушка motion, шейдер не собрался, `FSR4_REPLACE=0`, игра закрыта), модель и пресет, разрешение вход → выход, счётчики кадров и заглушек, среднее время кадра игры (интервал между апскейлами, EMA). Слайдер резкости и галочка RCAS действуют в игре сразу.
+`dist/crossover/FSR4 Panel.app` (`tools/crossover/panel_app.mm`, arm64, собирается установщиком) — отдельное приложение со своей иконкой в Dock. Окно — плавающая неактивирующаяся HUD-панель поверх полноэкранной игры: элементы управления работают мышью и не забирают у игры фокус.
 
-Связь с хуком — два маленьких файла в `dist/crossover/`: `status.conf` пишет хук (не чаще 2 раз в секунду, через атомарный rename), `panel.conf` (`sharpness=`, `rcas=`) пишет панель, а энкодер перечитывает его по mtime не чаще двух раз в секунду. Значение переживает перезапуск и имеет приоритет над `FSR4_SHARPNESS`/`FSR4_RCAS`; `FSR4_SETTINGS=none` игнорирует файл (так гоняется `live_test`), `FSR4_SETTINGS=<путь>` переносит его. Нагрузка на игру: запись 20 строк дважды в секунду и один `stat` дважды в секунду.
+Показывает: активен ли FSR 4 (и если нет — причину), модель и пресет, разрешение вход → выход, счётчики кадров и заглушек, среднее время кадра игры (EMA) и статус генерации кадров (`FG`).
+
+Управление в панели (v4.5):
+- **Frame generation**: `MetalFX | ANR 2x | ANR 3x` (живое переключение, сохраняется в `fg-settings.conf`).
+- **FSR mode** (`Quality → Performance`): выбор режима обработки без смены разрешения, применяется при отпускании ползунка.
+- **Sharpness** и **RCAS (FSR sharpening)**: действуют сразу.
+- Контекстные опции появляются только для подходящего режима: **Pixelization fix** + ползунок силы (для `Lite`), **Preserve fine details** (по умолчанию включена для full-grid `Lite Lossy`), **Fast Beta mode** (Reduced-Grid Beta 3 для `Lossy` / `Lite Lossy`) с переключателями **Lower VRAM (10-bit)**, **Beta grid** (`Quality (/2.5) | Auto | Fast (/3.5) | Max (/5)`), **Frame skip** (`Off | 1 of 4 | 1 of 3 | 1 of 2`) и **Skip quality** (`Auto | High | Fast`, показывается только при активном пропуске кадров).
+- **Record diagnostics**: записывает 8 диагностических кадров через 1.5 с в `dist/crossover/captures/`.
+
+Связь с хуком — маленькие файлы в `dist/crossover/`: `status.conf` и `fg-status.conf` пишет хук (до 2 раз в секунду через атомарный rename), `panel.conf` (`sharpness`, `rcas`, `profile`, `pixelization_fix`, `pixelization_strength`, `new_look`, `lossy_grid`, `lossy_frame_skip`, `lossy_fast_history`, `lossy_skip_rules`) и `fg-settings.conf` пишет панель, а энкодер перечитывает их по mtime. Значения переживают перезапуск; `FSR4_SETTINGS=none` игнорирует `panel.conf` (так гоняется `live_test`), `FSR4_SETTINGS=<путь>` переносит его.
 
 Запуск: с `FSR4_PANEL=1` в `[EnvironmentVariables]` бутылки (`install --panel` пишет ключ, `restore` убирает) хук на первом кадре сам запускает приложение через `open -g` (без перехвата фокуса); можно открыть и вручную — `open "dist/crossover/FSR4 Panel.app"`. Клик по иконке в Dock возвращает закрытое окно. Проверка без игры: `"dist/crossover/FSR4 Panel.app/Contents/MacOS/FSR4 Panel" --snapshot /tmp/panel.png`.
 
@@ -202,13 +214,15 @@ encode и инвалидирует историю FSR. Подробности: [
 
 | Путь | Роль |
 | --- | --- |
-| `hook/fsr4_metalfx.m` | конструктор и свизл временного скейлера |
-| `src/fsr4_live.h`, `src/fsr4_live.mm` | fp16 encode в command buffer игры |
+| `hook/fsr4_metalfx.m`, `hook/anr_metalfx.mm` | конструктор и свизлы временного скейлера и FG-интерполятора |
+| `src/live/fsr4_live.h`, `src/live/fsr4_live.mm` | маршрутизация живого encode в command buffer игры |
+| `src/fsr41x/fsr411_live.mm`, `src/fsr41x/fsr412_live.mm` | живые мосты FSR 4.1.1 / 4.1.2 и Reduced-Grid |
+| `src/anr/anr_live.mm`, `src/anr/anr_helpers.metal` | живой мост ANR FG-V.B20 и шейдеры импорта/UI |
 | `tools/crossover/crossover_fsr4.py` | копия D3DMetal, load-команда, бутылка, smoke |
 | `tools/crossover/smoke.m` | свизл есть, `FSR4_REPLACE=0` |
 | `tools/crossover/dlopen_test.c` | `dlopen` копии бинарника |
 | `tools/crossover/live_test.mm` | кадр testcase через хук или напрямую, сравнение с эталоном выбранного режима |
-| `src/fsr4_panel.mm` | сторона хука: публикация `status.conf`, запуск панели при `FSR4_PANEL=1` |
-| `tools/crossover/panel_app.mm` | `FSR4 Panel.app`: Dock-приложение статуса/резкости |
+| `src/live/fsr4_panel.mm` | сторона хука: публикация `status.conf`, запуск панели при `FSR4_PANEL=1` |
+| `tools/crossover/panel_app.mm` | `FSR4 Panel.app`: Dock-приложение статуса и настроек |
 
 `make` и `tools/bin/fsr4mac` этот путь не собирают. Игровой dylib появляется только из `crossover_fsr4.py install`.

@@ -229,6 +229,19 @@ static bool lossy_grid_enabled() {
     return read_lossy_grid().enabled;
 }
 
+static float grid_from_segment(NSInteger index) {
+    static const float kGrid[4] = {2.5f, 0.0f, 3.5f, 5.0f};
+    return index >= 0 && index < 4 ? kGrid[index] : -1.0f;
+}
+
+static NSInteger segment_for_grid(float div) {
+    if (div == 0.0f) return 1;
+    if (fabsf(div - 2.5f) < 0.01f) return 0;
+    if (fabsf(div - 3.5f) < 0.01f) return 2;
+    if (fabsf(div - 5.0f) < 0.01f) return 3;
+    return -1;
+}
+
 static int skip_from_menu_index(NSInteger index) {
     static const int kSkip[4] = {0, 4, 3, 2};
     return index >= 0 && index < 4 ? kSkip[index] : 0;
@@ -258,7 +271,7 @@ static bool write_settings(float sharp, bool rcas, int profile, bool pixelFix, f
     };
     ok = ok && (lossyGrid < 0 ? keep("lossy_grid") : fprintf(f, "lossy_grid=%d\n", lossyGrid == 1) > 0);
     ok = ok && (gridDiv == -1.f ? keep("lossy_grid_div") : fprintf(f, "lossy_grid_div=%.3f\n",
-        fsr4_settings::LossyGrid::in_range_or_auto(gridDiv, 2.25f, 3.5f)) > 0);
+        fsr4_settings::LossyGrid::in_range_or_auto(gridDiv, 2.25f, 5.f)) > 0);
     ok = ok && (filterWidth == -1.f ? keep("lossy_filter_width") : fprintf(f, "lossy_filter_width=%.3f\n",
         fsr4_settings::LossyGrid::in_range_or_auto(filterWidth, 1.f, 1.6f)) > 0);
     ok = ok && (frameSkip == -1 ? keep("lossy_frame_skip") : fprintf(f, "lossy_frame_skip=%d\n",
@@ -319,8 +332,8 @@ static bool write_capture_request(NSString **reason) {
 @property(nonatomic, strong) NSButton *rcas, *pixelFix;
 @property(nonatomic, strong, getter=experimentalLook) NSButton *newLook;
 @property(nonatomic, strong) NSButton *lossyGrid, *fastHistory;
-@property(nonatomic, strong) NSSegmentedControl *frameSkip, *skipRules;
-@property(nonatomic, strong) NSTextField *frameSkipLabel, *skipRulesLabel;
+@property(nonatomic, strong) NSSegmentedControl *gridPreset, *frameSkip, *skipRules;
+@property(nonatomic, strong) NSTextField *gridLabel, *frameSkipLabel, *skipRulesLabel;
 @property(nonatomic, strong) NSSlider *modeSlider;
 @property(nonatomic, strong) NSMutableArray<NSTextField *> *modeLabels;
 @property(nonatomic, strong) NSTextField *modeValue, *modeExplanation, *profileHint;
@@ -377,7 +390,7 @@ static void title_color(NSButton *button, NSColor *color) {
 }
 
 - (void)build {
-    const CGFloat W = 660, H = 628;
+    const CGFloat W = 660, H = 662;
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
                      | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskHUDWindow;
     NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(40, 80, W, H)
@@ -499,6 +512,22 @@ static void title_color(NSButton *button, NSColor *color) {
                                @"Uncheck only if you notice subtle color banding in dark scenes.";
     [v addSubview:self.fastHistory];
     y -= 36;
+    self.gridLabel = label(@"Beta grid", 12, y + 4, 180, NO);
+    [v addSubview:self.gridLabel];
+    self.gridPreset = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(202, y, W - 214, 26)];
+    self.gridPreset.segmentCount = 4;
+    self.gridPreset.segmentDistribution = NSSegmentDistributionFillEqually;
+    [self.gridPreset setLabel:@"Quality (/2.5)" forSegment:0];
+    [self.gridPreset setLabel:@"Auto" forSegment:1];
+    [self.gridPreset setLabel:@"Fast (/3.5)" forSegment:2];
+    [self.gridPreset setLabel:@"Max (/5)" forSegment:3];
+    self.gridPreset.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    self.gridPreset.target = self; self.gridPreset.action = @selector(changed:);
+    self.gridPreset.accessibilityLabel = @"Beta network grid";
+    self.gridPreset.toolTip = @"Controls how fine the neural grid is in Fast Beta (Beta 3). "
+                              @"Auto uses /2.75 at 1080p Lite and /3 elsewhere. Fast (/3.5) and Max (/5) give more FPS with softer detail.";
+    [v addSubview:self.gridPreset];
+    y -= 36;
     self.frameSkipLabel = label(@"Frame skip", 12, y + 4, 72, NO);
     [v addSubview:self.frameSkipLabel];
     self.frameSkip = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(86, y, 272, 26)];
@@ -529,7 +558,7 @@ static void title_color(NSButton *button, NSColor *color) {
                              @"High cleans both motion trails and bright sparks; Fast cleans motion trails with less GPU work.";
     [v addSubview:self.skipRules];
     self.profileHint = [NSTextField wrappingLabelWithString:@""];
-    self.profileHint.frame = NSMakeRect(12, 106, W - 24, 32);
+    self.profileHint.frame = NSMakeRect(12, 104, W - 24, 32);
     self.profileHint.font = [NSFont systemFontOfSize:11];
     self.profileHint.textColor = NSColor.lightGrayColor;
     self.profileHint.maximumNumberOfLines = 2;
@@ -562,12 +591,13 @@ static void title_color(NSButton *button, NSColor *color) {
                                               sender == self.modeSlider, fix);
     const int newLook = sender == self.newLook ? (self.newLook.state == NSControlStateValueOn) : -1;
     const int lossyGrid = sender == self.lossyGrid ? (self.lossyGrid.state == NSControlStateValueOn) : -1;
+    const float gridDiv = sender == self.gridPreset ? grid_from_segment(self.gridPreset.selectedSegment) : -1.f;
     const int frameSkip = sender == self.frameSkip ? skip_from_menu_index(self.frameSkip.selectedSegment) : -1;
     const int fastHistory = sender == self.fastHistory ? (self.fastHistory.state == NSControlStateValueOn) : -1;
     const int skipRules = sender == self.skipRules ? (int)self.skipRules.selectedSegment : -1;
     const bool saved = write_settings((float)self.slider.doubleValue, self.rcas.state == NSControlStateValueOn,
                                      profile, fix, (float)self.fixStrength.doubleValue, newLook, lossyGrid,
-                                     -1.f, -1.f, frameSkip, fastHistory, skipRules);
+                                     gridDiv, -1.f, frameSkip, fastHistory, skipRules);
     self.settingsError = saved ? nil : @"Could not save panel settings.";
     [self refresh];
 }
@@ -696,9 +726,13 @@ static void title_color(NSButton *button, NSColor *color) {
     const bool reducedGrid = lossyProfile && grid.enabled;
     NSString *suffix = @"";
     if (reducedGrid) {
-        suffix = grid.frameSkip
-            ? [NSString stringWithFormat:@" (Fast Beta, skip 1/%d)", grid.frameSkip]
-            : @" (Fast Beta)";
+        NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:@"Fast Beta"];
+        if (grid.gridDiv >= 2.25f) {
+            [parts addObject:[NSString stringWithFormat:@"/%.3g", grid.gridDiv]];
+        }
+        if (grid.frameSkip)
+            [parts addObject:[NSString stringWithFormat:@"skip 1/%d", grid.frameSkip]];
+        suffix = [NSString stringWithFormat:@" (%@)", [parts componentsJoinedByString:@", "]];
     } else if (profile == 7 && newLook) {
         suffix = @" + fine details";
     }
@@ -712,8 +746,9 @@ static void title_color(NSButton *button, NSColor *color) {
     self.modeSlider.enabled = !pinned;
     const int gridPin = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
     const int lookPin = fsr4_settings::environment_flag("FSR4_NEW_LOOK");
-    NSString *betaTip = @"Faster Lossy engine (Beta 2): higher FPS and half the history memory, with slightly softer fine details. "
-                         @"Unlocks Frame skip, Lite Ultra Performance, non-linear SDR games, and up to 5K.";
+    NSString *betaTip = @"Faster Lossy engine (Beta 3): higher FPS, half history memory, and fixed dark screen edges. "
+                         @"Supports any upscale ratio (including Native AA), display-res & jittered motion vectors, "
+                         @"non-linear SDR, Lite Ultra Performance, coarser grids up to /5, and up to 5K.";
     const bool showBeta = lossyProfile && !pinned;
     const bool showBetaControls = showBeta && reducedGrid;
     const bool showNewLook = profile == 7 && g_has_lite_lossy && !pinned && !reducedGrid;
@@ -736,6 +771,12 @@ static void title_color(NSButton *button, NSColor *color) {
     self.fastHistory.state = grid.fastHistory ? NSControlStateValueOn : NSControlStateValueOff;
     self.fastHistory.enabled = showBetaControls;
     title_color(self.fastHistory, self.fastHistory.enabled ? NSColor.whiteColor : NSColor.grayColor);
+
+    self.gridLabel.hidden = !showBetaControls;
+    self.gridPreset.hidden = !showBetaControls;
+    self.gridPreset.selectedSegment = segment_for_grid(grid.gridDiv);
+    self.gridPreset.enabled = showBetaControls;
+    self.gridLabel.textColor = self.gridPreset.enabled ? NSColor.whiteColor : NSColor.grayColor;
 
     self.frameSkipLabel.hidden = !showBetaControls;
     self.frameSkip.hidden = !showBetaControls;
@@ -760,7 +801,7 @@ static void title_color(NSButton *button, NSColor *color) {
     if (!self.fixStrength.highlighted && fabs(self.fixStrength.doubleValue - strength) > 1e-3)
         self.fixStrength.doubleValue = strength;
 
-    const CGFloat hintY = showBetaControls ? 106 : showBeta ? 142 : 174;
+    const CGFloat hintY = showBetaControls ? 104 : showBeta ? 176 : 208;
     NSRect hintFrame = self.profileHint.frame;
     if (fabs(hintFrame.origin.y - hintY) > 0.5) {
         hintFrame.origin.y = hintY;

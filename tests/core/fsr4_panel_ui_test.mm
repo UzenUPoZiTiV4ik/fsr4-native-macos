@@ -49,8 +49,8 @@ int main() { @autoreleasepool { try {
             && panel.lossyGrid.state==NSControlStateValueOff, "Beta visible/available on ordinary Lite");
     require([panel.newLook.title isEqual:@"Preserve fine details"] && panel.newLook.hidden && !panel.newLook.enabled
             && panel.newLook.state==NSControlStateValueOff, "fine-details button/default wrong");
-    require(panel.fastHistory.hidden && panel.frameSkip.hidden && panel.skipRules.hidden,
-            "Beta 2 controls visible on ordinary Lite");
+    require(panel.fastHistory.hidden && panel.gridPreset.hidden && panel.frameSkip.hidden && panel.skipRules.hidden,
+            "Beta controls visible on ordinary Lite");
     choose_stop(panel, 2);
     float sharp,strength; bool rcas,fix; int profile;
     read_settings(sharp,rcas,profile,fix,strength); require(profile==2, "Quality endpoint did not select Exact");
@@ -67,18 +67,29 @@ int main() { @autoreleasepool { try {
     require(profile == 7 && !panel.newLook.hidden && panel.newLook.enabled && panel.newLook.state == NSControlStateValueOn,
             "stable Lite Lossy did not enable fine details");
     require(!panel.lossyGrid.hidden && panel.lossyGrid.enabled && panel.lossyGrid.state == NSControlStateValueOff, "Beta not opt-in");
-    require(panel.fastHistory.hidden && panel.frameSkip.hidden && panel.skipRules.hidden,
+    require(panel.fastHistory.hidden && panel.gridPreset.hidden && panel.frameSkip.hidden && panel.skipRules.hidden,
             "Beta controls visible while Beta is off");
     check_layout(panel.panel.contentView);
     require(!read_kv(dist_path("panel.conf")).count("lossy_grid"), "panel save wrote implicit lossy_grid key");
     [panel.lossyGrid performClick:nil];
     require(read_kv(dist_path("panel.conf"))["lossy_grid"] == "1" && panel.newLook.hidden && !panel.newLook.enabled
             && panel.newLook.state == NSControlStateValueOff && read_new_look(), "Beta discarded or showed fine details");
-    require(!panel.fastHistory.hidden && !panel.frameSkip.hidden && panel.skipRules.hidden,
-            "Beta on with skip off did not hide skip quality");
+    require(!panel.fastHistory.hidden && !panel.gridPreset.hidden && panel.gridPreset.selectedSegment == 1
+            && !panel.frameSkip.hidden && panel.skipRules.hidden,
+            "Beta on with skip off did not show Auto grid or hide skip quality");
     require([panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta)"], "Fast Beta label missing");
-    require([panel.lossyGrid.toolTip containsString:@"Beta 2"], "Beta tooltip missing explanation");
+    require([panel.lossyGrid.toolTip containsString:@"Beta 3"], "Beta tooltip missing explanation");
     check_layout(panel.panel.contentView);
+    panel.gridPreset.selectedSegment = 3; // Max (/5)
+    [panel changed:panel.gridPreset];
+    require(fabsf(read_lossy_grid().gridDiv - 5.0f) < 0.01f
+            && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta, /5)"],
+            "Beta 3 /5 grid preset click failed");
+    panel.gridPreset.selectedSegment = 1; // Back to Auto
+    [panel changed:panel.gridPreset];
+    require(read_lossy_grid().gridDiv == 0.0f
+            && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta)"],
+            "Beta 3 Auto grid restore failed");
     require(panel.modeSlider.numberOfTickMarks == 4 && stop_for_profile(4) >= 0, "Beta did not unlock Full Lossy");
     choose_stop(panel, 4);
     read_settings(sharp,rcas,profile,fix,strength);
@@ -112,7 +123,8 @@ int main() { @autoreleasepool { try {
     // Manual custom divisor/skip in panel.conf survive unrelated panel edits.
     require(write_settings(.4f, false, 7, false, .7f, 1, 1, 2.875f, 1.35f, 4, 0, 2), "cannot save manual grid overrides");
     [panel refresh];
-    require(panel.newLook.hidden && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta, skip 1/4)"], "skip label missing");
+    require(panel.newLook.hidden && [panel.modeValue.stringValue isEqual:@"FSR 4.1.2 Lite Lossy (Fast Beta, /2.88, skip 1/4)"], "skip/grid label missing");
+    require(!panel.gridPreset.hidden && panel.gridPreset.enabled && panel.gridPreset.selectedSegment == -1, "custom grid should not force preset highlight");
     require(!panel.fastHistory.hidden && panel.fastHistory.enabled && panel.fastHistory.state == NSControlStateValueOff, "fast history toggle state wrong");
     require(!panel.frameSkip.hidden && panel.frameSkip.enabled && panel.frameSkip.selectedSegment == 1, "frame skip segment state wrong");
     require(!panel.skipRules.hidden && panel.skipRules.enabled && panel.skipRules.selectedSegment == 2, "skip quality segment state wrong");
@@ -131,9 +143,9 @@ int main() { @autoreleasepool { try {
     require(read_lossy_grid().frameSkip == 4 && !panel.skipRules.hidden && panel.skipRules.enabled,
             "re-enabling frame skip did not restore skip quality");
     [panel.lossyGrid performClick:nil];
-    require(panel.fastHistory.hidden && panel.frameSkip.hidden && panel.skipRules.hidden
-            && !panel.fastHistory.enabled && !panel.frameSkip.enabled && !panel.skipRules.enabled,
-            "beta 2 controls stayed visible/enabled");
+    require(panel.fastHistory.hidden && panel.gridPreset.hidden && panel.frameSkip.hidden && panel.skipRules.hidden
+            && !panel.fastHistory.enabled && !panel.gridPreset.enabled && !panel.frameSkip.enabled && !panel.skipRules.enabled,
+            "beta controls stayed visible/enabled");
     require(!panel.newLook.hidden && panel.newLook.enabled && panel.newLook.state == NSControlStateValueOn, "Beta discarded fine details preference");
     setenv("FSR4_LOSSY_GRID", "1", 1);
     [panel refresh];

@@ -399,7 +399,7 @@ inline bool capture_stage(const std::string &name, int passes, bool pad1b) {
 
 inline void set_grid_div(const char *value, fsr41x_rg::Config &grid) {
     if (!fsr41x_rg::parse_grid_div(value, grid.gridDiv))
-        fail("--grid-div / FSR4_LOSSY_GRID_DIV must be 0 (auto) or 2.25..3.5");
+        fail("--grid-div / FSR4_LOSSY_GRID_DIV must be 0 (auto) or 2.25..5.0");
 }
 
 inline void set_filter_width(const char *value, fsr41x_rg::Config &grid) {

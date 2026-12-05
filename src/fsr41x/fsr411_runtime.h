@@ -351,7 +351,7 @@ struct View {
     id<MTLTexture> spdAtomicTexture = nil, luma = nil;
     id<MTLTexture> colorCopy = nil, depthCopy = nil, motionCopy = nil, outputCopy = nil, rcasTemp = nil;
     id<MTLTexture> preparedColor = nil;
-    id<MTLTexture> rgHeads = nil, rgPreReproj = nil, rgPreparedColor = nil;
+    id<MTLTexture> rgHeads = nil, rgPreReproj = nil, rgPreparedColor = nil, rgMotionRender = nil;
     id<MTLTexture> rgRecurrent[2] = {nil, nil};
     uint32_t rgIW = 0, rgIH = 0, rgParity = 0;
     uint32_t rgFramesSinceReset = 0, rgPrevRW = 0, rgPrevRH = 0;
@@ -436,7 +436,8 @@ public:
         auto status = fsr4_input_prepare(&frame.input, &view.inputHistory, 0, &p);
         if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         const auto rgGeom = fsr41x_rg::compute(p.rw, p.rh, p.uw, p.uh,
-            requested.colorspace, requested.modelLite, requested.reducedGrid, p.lowResMV != 0);
+            requested.colorspace, requested.modelLite, requested.reducedGrid,
+            p.lowResMV != 0, p.jitteredMV != 0);
         Options netOpts;
         if (requested.reducedGrid.enabled) {
             netOpts = requested;
@@ -466,16 +467,18 @@ public:
             : options.backend==Backend::Scalar ? Kernels::Scalar
             : (options.backend==Backend::Simd || (simd_family() && !simdFailed_)) ? Kernels::Simd : Kernels::Scalar;
         if (!ensure_helpers(error)) return fail(error);
-        Session *session = options.modelLite ? ensure_lite_session(tier,p,options,kind,error)
-                                             : ensure_session(tier,p,options,kind,error);
+        Fsr4InputPrepared pSession = p;
+        if (rgGeom.active && !p.lowResMV) pSession.lowResMV = 1;
+        Session *session = options.modelLite ? ensure_lite_session(tier,pSession,options,kind,error)
+                                             : ensure_session(tier,pSession,options,kind,error);
         if (!session && kind==Kernels::Simd && options.backend==Backend::Auto) {
             // Missing shaders or other variant-specific failures do not prove
             // that SIMD is broken for every resolution on this device.
             fsr4_logf("FSR 4.1.1 simd backend unavailable (%s); using scalar", error.c_str());
             if (simdVerified_ == 0) simdFailed_ = true;
             kind = Kernels::Scalar; error.clear();
-            session = options.modelLite ? ensure_lite_session(tier,p,options,kind,error)
-                                        : ensure_session(tier,p,options,kind,error);
+            session = options.modelLite ? ensure_lite_session(tier,pSession,options,kind,error)
+                                        : ensure_session(tier,pSession,options,kind,error);
         }
         if (!session) return fail(error);
         const bool native_or_portable = kind != Kernels::Reference;
@@ -487,6 +490,7 @@ public:
             rgHeadsTable = ensure_rg_heads_table(options.modelLite, rgGeom.ultraPerformance, options.allowCompile, error);
             if (!rgHeadsTable) return fail(error);
             rgVariant = session->key + "_rg_" + std::to_string(rgGeom.iw) + "x" + std::to_string(rgGeom.ih)
+                + (p.lowResMV ? "" : "_dmv")
                 + (rgGeom.fastHistory ? "_h10" : "_h16");
         }
         const std::string &variantKey = rgGeom.active ? rgVariant : session->key;
@@ -687,6 +691,12 @@ public:
                          MTLSizeMake(ceil_div(p.rw, 16), ceil_div(p.rh, 16), 1), b, !needRgPrepare);
             }
             if (rgGeom.active) {
+                if (!rgSkip && !p.lowResMV) {
+                    rg_dispatch(enc, m4, *slot, "rg_motion_display", rgMotionDisplayPso_,
+                                {{slot->constants, kRgMotionDisplay}},
+                                {b.motion, view.rgMotionRender}, p.rw, p.rh, 8);
+                    bNet.motion = view.rgMotionRender;
+                }
                 if (needRgPrepare) {
                     rg_dispatch(enc, m4, *slot, "rg_prepare_color", rgPreparePso_, {{slot->constants, kRgPrepare}},
                                 {b.color, b.exposure, view.autoExposure, view.rgPreparedColor}, p.rw, p.rh, 16);
@@ -854,15 +864,15 @@ private:
         kQuality = 1312, kLiteLossy = 1344, kNative = 2048, kNeuralTile = 16384;
     static constexpr NSUInteger kSnapshot = 12288;
     static constexpr NSUInteger kCapture = 9728;
-    static constexpr NSUInteger kRgPrepare = 24576, kRgHeads = 24832, kRgFinal = 25088, kRgWarp = 25344;
-    static_assert(kRgWarp + 256 < FrameSlot::kDone, "reduced-grid constant region overflow");
+    static constexpr NSUInteger kRgPrepare = 24576, kRgHeads = 24832, kRgFinal = 25088, kRgWarp = 25344, kRgMotionDisplay = 25600;
+    static_assert(kRgMotionDisplay + 256 < FrameSlot::kDone, "reduced-grid constant region overflow");
     static_assert(kSnapshot + 768 + sizeof(RegionConstants) < FrameSlot::kDone, "snapshot constant region overflow");
     id<MTLDevice> device_;
     std::string root_, buildDir_;
     std::map<std::string,std::unique_ptr<Session>> sessions_;
     std::map<std::string,id<MTLComputePipelineState>> helpers_;
     id<MTLLibrary> rgLib_ = nil;
-    id<MTLComputePipelineState> rgPreparePso_ = nil, rgHeadsPso_ = nil;
+    id<MTLComputePipelineState> rgPreparePso_ = nil, rgHeadsPso_ = nil, rgMotionDisplayPso_ = nil;
     std::map<uint32_t, id<MTLComputePipelineState>> rgFinalPsos_, rgWarpPsos_;
     id<MTLBuffer> rgHeadsTables_[4] = {};
     id<MTLSamplerState> sampler_ = nil;
@@ -1065,7 +1075,8 @@ private:
         if (!metal4 && v.usedMetal4Intermediates) {
             if (v.scratch.hazardTrackingMode == MTLHazardTrackingModeUntracked) v.scratch = nil;
             for (auto *target : {&v.preparedColor, &v.colorCopy, &v.depthCopy, &v.motionCopy,
-                                 &v.outputCopy, &v.rcasTemp, &v.luma, &v.rgPreparedColor, &v.rgPreReproj}) {
+                                 &v.outputCopy, &v.rcasTemp, &v.luma, &v.rgPreparedColor,
+                                 &v.rgPreReproj, &v.rgMotionRender}) {
                 if ((*target).hazardTrackingMode == MTLHazardTrackingModeUntracked) *target = nil;
             }
         }
@@ -1098,6 +1109,8 @@ private:
             ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
             if (rg.usePreTonemapped) ok &= fit(v.rgPreparedColor, MTLPixelFormatRGBA16Float, p.rw, p.rh, metal4);
             else v.rgPreparedColor = nil;
+            if (!p.lowResMV) ok &= fit(v.rgMotionRender, MTLPixelFormatRG16Float, p.rw, p.rh, metal4);
+            else v.rgMotionRender = nil;
             for (auto &recurrent : v.rgRecurrent)
                 ok &= fit(recurrent, MTLPixelFormatRGBA8Unorm, rg.iw, rg.ih, false);
             v.rgIW = rg.iw;
@@ -1212,14 +1225,16 @@ private:
         auto library = source ? [device_ newLibraryWithSource:source options:compile error:&detail] : nil;
         auto prepare = [library newFunctionWithName:@"fsr41x_rg_prepare_color"];
         auto heads = [library newFunctionWithName:@"fsr41x_rg_heads"];
+        auto motionDisplay = [library newFunctionWithName:@"fsr41x_rg_motion_display"];
         rgPreparePso_ = prepare ? [device_ newComputePipelineStateWithFunction:prepare error:&detail] : nil;
+        rgMotionDisplayPso_ = motionDisplay ? [device_ newComputePipelineStateWithFunction:motionDisplay error:&detail] : nil;
         auto descriptor = [MTLComputePipelineDescriptor new];
         descriptor.computeFunction = heads;
         descriptor.maxTotalThreadsPerThreadgroup = 256;
         descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         rgHeadsPso_ = heads ? [device_ newComputePipelineStateWithDescriptor:descriptor
             options:MTLPipelineOptionNone reflection:nil error:&detail] : nil;
-        if (!rgPreparePso_ || !rgHeadsPso_) {
+        if (!rgPreparePso_ || !rgHeadsPso_ || !rgMotionDisplayPso_) {
             error = "cannot load reduced-grid kernels: " + metal_error(detail);
             return false;
         }
@@ -1642,6 +1657,7 @@ private:
     static void fill_rg_constants(FrameSlot &slot, const fsr41x_rg::Geometry &rg,
                                   const Fsr4InputPrepared &p, const Tensor &postCnbOut,
                                   bool skip, uint32_t skipRuleMask) {
+        const fsr41x_rg::RgMotionDisplayConstants motionDisplay{p.rw, p.rh, p.uw, p.uh};
         const fsr41x_rg::RgPrepareConstants prepare{p.rw, p.rh, p.preExposure, p.autoExposure ? 1u : 0u};
         const fsr41x_rg::RgHeadsConstants heads{rg.gw, rg.gh, postCnbOut.offset, postCnbOut.strideY};
         const fsr41x_rg::RgFinalConstants final{
@@ -1657,6 +1673,7 @@ private:
             rg.iw, rg.ih, p.rw, p.rh, {p.mvScale[0], p.mvScale[1]},
             {p.jitterCancellation[0], p.jitterCancellation[1]}, p.mvW, p.mvH, {0, 0}
         };
+        put(slot, kRgMotionDisplay, motionDisplay);
         put(slot, kRgPrepare, prepare);
         put(slot, kRgHeads, heads);
         put(slot, kRgFinal, final);
@@ -1718,8 +1735,8 @@ private:
             "copyDepth","copyMotion","copyOutput","clearAtomic","clearLuma","clearLossyPlane","updateExposure","retire"};
         for (auto n:names) if(!table(slot,n,error)) return false;
         if (reducedGrid) {
-            for (const char *name : {"rg_prepare_color", "rg_heads", "rg_warp_features", "rg_final",
-                                     "clearRgRec0", "clearRgRec1", "clearRgHeads"}) {
+            for (const char *name : {"rg_motion_display", "rg_prepare_color", "rg_heads", "rg_warp_features",
+                                     "rg_final", "clearRgRec0", "clearRgRec1", "clearRgHeads"}) {
                 if (!table(slot, name, error)) return false;
             }
         }
@@ -1740,6 +1757,7 @@ private:
         for (id resource:resources) if(resource) slot.resources.push_back(resource);
         if (rgHeadsTable) {
             if (v.rgPreparedColor) slot.resources.push_back(v.rgPreparedColor);
+            if (v.rgMotionRender) slot.resources.push_back(v.rgMotionRender);
             slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgPreReproj,
                                                         v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
         }

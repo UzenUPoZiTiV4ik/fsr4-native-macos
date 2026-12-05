@@ -146,6 +146,22 @@ variations. These checks establish scoped inference/format regression,
 not perceptual quality in arbitrary games. ANR itself labels the checkpoint
 as trained, with quality not validated.
 
+### Pure V.B20 SPIR-V GPU oracle (`tools/anr/verify_oracle.py`)
+
+For `FG-V.B20`, `tools/anr/verify_oracle.py` builds an unoptimized reference
+runtime from the same V.B20 SPIR-V graph and compares it directly against the
+optimized `build/anr_runtime_v20` on the same GPU across all three phases
+(`0.5`, `1/3`, `2/3`) in both Portable and MPP NAX modes (gate: `>= 82.0 dB`
+RGB10 PSNR and `max_abs_q10 <= 8`):
+
+```sh
+python3 tools/anr/verify_oracle.py --addon /path/to/anr-fg-V.B20-addon.zip \
+  --runtime build/anr_runtime_v20
+```
+
+Verified on Apple M5 (`v4.5`): **6/6 PASS** - Portable **87.90 / 89.81 / 89.69 dB**
+(max `2/1023`), MPP NAX **85.86 / 87.20 / 87.27 dB** (max `2/1023`).
+
 ## Optimizations and timings
 
 - Grouped compute encoders reduce encoder creation and global barrier cost;
@@ -165,30 +181,34 @@ as trained, with quality not validated.
 - Failure initialization is briefly cached to avoid recompiling or hashing
   a broken runtime on every encode.
 
-- **V.B20 shader & Metal 4 MPP optimizations (M5+)**:
+- **V.B20 shader & Metal 4 MPP optimizations (M5+, v4.1-v4.5)**:
   - `strip_optnone_msl()` in `tools/anr/prepare.py` strips SPIR-V Cross
-    `[[clang::optnone]]` barriers around `spvFMul`/`spvFAdd`/`spvFSub` across all
-    33 kernels, allowing Metal's compiler to fuse FMA chains and eliminate dead
-    temporaries without hurting numerical parity.
+    `[[clang::optnone]]` barriers while keeping depth-tie/scatter kernels
+    (`phase_gather_sil_pd`, `bin_blocks`, `logdepth_final`) in strict IEEE math
+    (`STRICT_MATH_KERNELS`), and `opt_gather.py` fixes `phase_gather_sil_pd` tap
+    ordering, padding masking, and scoped `#pragma clang fp contract(off)` to
+    match SPIR-V rounding.
   - Gather kernels (`*gather*`) use plain threadgroup loads/stores outside atomic
-    phases (separated by `threadgroup_barrier`), reserving CAS loops strictly for
-    `atomic_fetch_add`.
-  - On Apple M5+ (`MTLGPUFamilyApple10`), `conv_packed_m1` automatically dispatches
-    the native Metal 4 `mpp::tensor_ops::matmul2d` NAX kernel (`kernels_mpp.metallib`)
-    with register `cooperative_tensor` accumulators and 15.5 KB `threadgroup union`
-    aliasing (toggleable via `FSR4_ANR_MPP=0`).
-  - Runtime DAG barrier elision (`FSR4_ANR_DAG_BARRIER=0` to disable),
-    `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES`, cached per-slot
-    `MTLResidencySet`s, and zero-conversion native `srgb8`/`pq10`/`scrgb16`
-    bridge fast paths (`anr_import_dm` when only depth/motion need conversion).
-- **V.B20 measured M5 interleaved A/B results (1080p)**:
-  - **V.B20 optimized vs unoptimized V.B20**: **+17.6% to +21.1% faster** in 2x
-    (`B/A = 0.7888..0.8244`) and **+14.4% to +19.6% faster** in 3x (`B/A = 0.8044..0.8558`),
-    reaching **~3.85 ms** standalone boost-clock GPU time (`pair=1.91 ms`, `phase=1.89 ms`).
-  - **V.B20 optimized vs legacy V.B14 packed (`anr_runtime_fast`)**: **+11.7% faster**
-    at 1080p 2x (`B/A = 0.8828`).
-  - **V.B20 reference verification (`verify.py`, 1080p)**: `73.10 dB` at `t=0.5`
-    (gate `72.0 dB`) and `72.30 dB` at `t=0.75` (gate `71.0 dB`), both passed.
+    phases (separated by `threadgroup_barrier`), single-atomic cell binning, and
+    shared middle-row traversal; `opt_msl.py` replaces emulated ULP division loops
+    with `precise::divide`, collapses `TRUST_TAIL` global atomics via `simd_max`,
+    hoists loop-invariant math in `trust_half`, and shrinks `occl_flags` /
+    `reverse_gather` / `pair_inputs` threadgroup work.
+  - On Apple M5+ (`MTLGPUFamilyApple10`), `conv_packed_m1` and `conv_fuse_packed_m1`
+    automatically dispatch native Metal 4 `mpp::tensor_ops::matmul2d` NAX kernels
+    (`kernels_mpp.metallib`, toggleable via `FSR4_ANR_MPP=0`).
+  - Live runtime fuses the frame (`import + decision + pair + phase + export + retire`)
+    into **1 compute encoder** with DAG barrier elision (`FSR4_ANR_DAG_BARRIER=0`),
+    cached per-slot `MTLResidencySet`s, lazy depth/motion scratch allocation,
+    render-sized `anr_import_dm` on exact 1:1/2:1 axes (`FSR4_ANR_NATIVE_DM=1` opt-in),
+    and zero-conversion native `srgb8`/`pq10`/`scrgb16` bridge fast paths.
+- **V.B20 measured M5 interleaved A/B results**:
+  - **1080p 2x (v4.4 cool ABBA)**: **2.82 ms** (**-31%** vs first V.B14 native at
+    4.07 ms); **1080p 3x**: **4.22 ms** (**-16.8%** vs v4.1 at 5.07 ms).
+  - **1440p 2x (v4.3 ABBA)**: **4.931 ms** (**-29.4%** after `TRUST_TAIL` atomic collapse).
+  - **V.B20 pure SPIR-V oracle (`verify_oracle.py`, v4.5)**: **6/6 PASS**,
+    Portable **87.90 / 89.81 / 89.69 dB** and MPP NAX **85.86 / 87.20 / 87.27 dB**
+    (max **2/1023** across all three phases).
 - **V.B14 baseline timings (M5)**:
   - Grouped encoders measured ~4.07 ms (native) / ~3.83 ms (packed) at 1080p,
     6.91 ms at 1440p, and 14.78 ms at 4K.
@@ -320,30 +340,33 @@ from the midpoint to the current real frame. High-contrast UI is boosted
 continuously; there is no binary changed-pixel phase switch. Alpha of a
 precomposited texture is not an opacity mask and is ignored.
 
-The noise floor is 2.5 code steps for 8-bit/PQ10 resources and a relative
-1e-4 for floating-point inputs. A 1/32-grid opacity sample is collected at
-most twice per second. `ui_raw_changed`, `ui_soft`, `ui_opaque` and
-`ui_opacity_mean` distinguish the old mask footprint from the new estimated
-opacity without a heavy video capture. Only completed GPU slots are read.
+The noise floor is `2.5 / 255` for 8-bit, `2.5 / 1023` for PQ10, and
+`2.5 / 1024` for `RGBA16Float` HDR (matching FP16 1-ULP precision around `1.0`
+so FP32->FP16 rounding does not mark clean backgrounds as HUD). Precomposited
+float hudless inputs with sRGB/PQ10 backbuffers are matched via `anr_hudless_match`,
+and `_sRGB` hardware texture views are decoded/encoded consistently. A 1/32-grid
+opacity sample is collected at most twice per second. `ui_raw_changed`, `ui_soft`,
+`ui_opaque` and `ui_opacity_mean` distinguish the old mask footprint from the
+new estimated opacity without a heavy video capture. Only completed GPU slots
+are read.
 
 Two opaque RGB images cannot uniquely determine the original UI opacity.
 This is approximate recomposition, not a claim to match internal MetalFX
 decomposition or every translucent/low-contrast UI case.
 
-The comparison requires matching formats/read-space, with BGRA/RGBA
-8-bit twins accepted. Unsupported formats, extents, devices, unreadable UI
-or UI/output aliasing still use MetalFX. The direct PQ10 fast path is used
-only without UI; recomposition has its own generated input texture and
-retains UI in each of the four in-flight frame slots. The helper binary
-uses a versioned name so an old running hook cannot load the new ABI.
+Unsupported formats, extents, devices, unreadable UI or UI/output aliasing still
+use MetalFX. The direct PQ10 fast path is used only without UI; recomposition
+has its own generated input texture and retains UI in each of the four in-flight
+frame slots. The helper binary uses a versioned name (`anr_helpers_ui_v2.metallib`)
+so an old running hook cannot load the new ABI.
 
-`make test-anr-ui` validates Metal3/4 export over PQ10, linear HDR,
-hardware sRGB and 8-bit SDR (32 cases total). Its generated scene deliberately
-differs from both real inputs. Clean/noisy composites, near-black one-bit
-dither, alpha/NaN controls, immutable inputs, sampled statistics and
-out-of-range dispatch canaries are checked. The real MetalFX seam
-test also checks 8,192 exact HUD pixels, flag-only input, both UI modes,
-three queued changing modes and rejection of unsafe UI resources.
+`make test-anr-ui` validates Metal 3/4 export over PQ10, linear HDR (`RGBA16Float`),
+hardware `_sRGB` and 8-bit SDR (**25 scenarios** per backend, including 50% HUD,
+exposure shift, transfer mismatch, clean/noisy composites, near-black one-bit
+dither, alpha/NaN controls, immutable inputs, sampled statistics and out-of-range
+dispatch canaries). The real MetalFX seam test also checks exact HUD pixels,
+flag-only input, both UI modes, three queued changing modes, DRS, scene cuts,
+infinite far planes, and rejection of unsafe UI resources.
 These are synthetic checks, not Spider-Man gameplay/visual acceptance.
 
 ## Camera-shake investigation, 2026-11-12
@@ -373,23 +396,26 @@ motion settings. Native static evidence is retained locally in
 
 ## Remaining game limitations
 
-- Only the three prepared exact output sizes are supported. A different size
-  goes to original MetalFX, not an unsafe reinterpretation of the graph.
-- No distortion or nonzero input/output offsets. UI recomposition is
-  supported as documented above; unsupported UI resource layouts still
-  fall back rather than dropping the HUD.
-- Different input/output color formats are conservatively rejected.
-- Raw RGB10A2 defaults to PQ10; 8-bit unorm defaults to SDR code values;
-  float and sRGB hardware textures use a linear route. Metal does not report
+- Legacy `FG-V.B14` runtimes only support their prepared fixed output sizes;
+  `FG-V.B20` (`fsr4_anr_runtime_v2`) supports any dynamic size from `640x360`
+  to `7680x4320` as well as color/depth/motion/output subrect offsets (ABI v2).
+- Distortion textures are unsupported and fall back to original MetalFX.
+  UI recomposition is supported as documented above; unsupported UI resource
+  layouts still fall back rather than dropping the HUD.
+- Mismatched input/output formats are accepted for 8-bit BGRA/RGBA/`_sRGB` twins
+  and precomposited `RGBA16Float` hudless + 8-bit/PQ10 backbuffers; other
+  ambiguous mixtures fall back to MetalFX.
+- Raw RGB10A2 defaults to PQ10; 8-bit unorm and `_sRGB` views use SDR code
+  values; linear float textures use the scRGB route. Metal does not report
   transfer functions, so verify the game's colorspace. Override with
   `FSR4_ANR_COLOR=linear|srgb|pq10` when known. Linear HDR is normalized using
   `FSR4_ANR_WHITE_NITS` (203 by default). This is not game-specific HDR proof.
-- Finite near/far planes, known motion scaling and subpixel jitter are required.
-  Motion follows MetalFX's previous-minus-current convention. Camera matrices
-  are not fabricated: the model's explicit no-matrix path is selected, with
-  camera motion already in the game's motion vectors.
-- A greater than 500 ms gap primes history again rather than blending across
-  a pause/menu discontinuity.
+- Valid positive near plane and `farPlane > nearPlane` (including infinite far
+  planes, tracked across previous/current frames), known motion scaling, and
+  subpixel jitter are required. Motion follows MetalFX's previous-minus-current
+  convention. GPU scene-cut detection (`fsr4_anr_scene_cuts()`) and >500 ms frame
+  gaps re-prime history cleanly rather than blending across cuts/menus. Camera
+  matrices are not fabricated: the model's explicit no-matrix path is selected.
 - Four slots are bounded. If the game queues more uncompleted frames, it falls
   back and primes the next accepted history instead of overwriting GPU input.
 - Submission order must be one ordered queue per interpolator. This is the

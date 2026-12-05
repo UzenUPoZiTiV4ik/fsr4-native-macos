@@ -59,7 +59,7 @@ inline bool parse_neural_tile_size(const std::string &text,unsigned &size) {
 inline bool validate_options(const Options &o,std::string &error) {
     if (o.reducedGrid.enabled) {
         if (!fsr41x_rg::valid_grid_div(o.reducedGrid.gridDiv)) {
-            error = "reduced-grid divisor must be 0 (auto) or 2.25..3.5";
+            error = "reduced-grid divisor must be 0 (auto) or 2.25..5.0";
             return false;
         }
         if (!fsr41x_rg::valid_filter_width(o.reducedGrid.filterWidth)) {

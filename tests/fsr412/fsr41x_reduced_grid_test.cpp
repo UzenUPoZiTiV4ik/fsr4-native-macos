@@ -10,6 +10,7 @@
 namespace {
 using namespace fsr41x_rg;
 
+static_assert(sizeof(RgMotionDisplayConstants) == 16 && alignof(RgMotionDisplayConstants) == 4);
 static_assert(sizeof(RgPrepareConstants) == 16 && alignof(RgPrepareConstants) == 4);
 static_assert(sizeof(RgHeadsConstants) == 16 && alignof(RgHeadsConstants) == 4);
 static_assert(sizeof(RgHeadsTable) == 2192 && alignof(RgHeadsTable) == 16);
@@ -49,7 +50,7 @@ void test_settings() {
 
     auto check_range = [](float min, float mid, float max, auto valid, auto clamp, auto parse) {
         const float below = std::nextafter(min, 0.0f);
-        const float above = std::nextafter(max, 4.0f);
+        const float above = std::nextafter(max, 10.0f);
         for (float value : {0.0f, min, mid, max}) {
             check(valid(value) && clamp(value) == value, "valid setting changed");
             float result = -1.0f;
@@ -60,14 +61,14 @@ void test_settings() {
         for (float value : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
             check(!valid(value) && clamp(value) == 0.0f, "non-finite float");
         }
-        for (const char *text : {"", " ", " 0", "0 ", "0x", "-1", "0.5", "4", "nan", "inf", "1e99", "1e-99"}) {
+        for (const char *text : {"", " ", " 0", "0 ", "0x", "-1", "0.5", "6", "nan", "inf", "1e99", "1e-99"}) {
             float result = mid;
             check(!parse(text, result) && result == mid, "bad float parse changed setting");
         }
         float result = mid;
         check(!parse(std::string("0\0x", 3), result) && result == mid, "embedded NUL in float");
     };
-    check_range(2.25f, 2.75f, 3.5f, valid_grid_div, clamp_grid_div, parse_grid_div);
+    check_range(2.25f, 3.0f, 5.0f, valid_grid_div, clamp_grid_div, parse_grid_div);
     check_range(1.0f, 1.2f, 1.6f, valid_filter_width, clamp_filter_width, parse_filter_width);
 
     for (uint32_t skip : {0u, 2u, 3u, 4u}) {
@@ -112,13 +113,14 @@ void test_eligibility() {
     cfg.enabled = true;
 
     auto reject = [&](uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int colorspace,
-                      bool lite, std::string_view expectedReason, bool lowResMV = true, uint32_t frameSkip = 0u) {
+                      bool lite, std::string_view expectedReason, bool lowResMV = true,
+                      uint32_t frameSkip = 0u, bool jitteredMV = false) {
         const char *reason = nullptr;
-        check(!eligible(rw, rh, ow, oh, colorspace, lite, &reason, lowResMV, frameSkip), "unexpectedly eligible");
+        check(!eligible(rw, rh, ow, oh, colorspace, lite, &reason, lowResMV, frameSkip, jitteredMV), "unexpectedly eligible");
         check(reason && reason == expectedReason, "eligibility reason");
         Config local = cfg;
         local.frameSkip = frameSkip;
-        const Geometry geom = compute(rw, rh, ow, oh, colorspace, lite, local, lowResMV);
+        const Geometry geom = compute(rw, rh, ow, oh, colorspace, lite, local, lowResMV, jitteredMV);
         check(!geom.active && geom.netTier == 0 && geom.iw == 0 && geom.ih == 0, "fallback geometry");
         check(geom.fallbackReason == expectedReason, "compute lost fallback reason");
     };
@@ -127,8 +129,15 @@ void test_eligibility() {
     reject(4, 0, 8, 8, 0, false, invalid);
     reject(4, 4, 7, 8, 0, false, invalid);
     reject(4, 4, 8, 7, 0, false, invalid);
+    reject(1921, 1080, 1920, 1080, 0, true, invalid);
+    reject(1920, 1081, 1920, 1080, 0, false, invalid);
     for (bool lite : {false, true}) {
-        reject(1280, 720, 1920, 1080, 0, lite, "output-resolution motion vectors", false);
+        check(eligible(1280, 720, 1920, 1080, 0, lite, nullptr, false, 0u, false),
+              "beta 3 display-resolution MV eligible");
+        check(eligible(1280, 720, 1920, 1080, 0, lite, nullptr, true, 0u, true),
+              "beta 3 jittered MV eligible");
+        reject(1280, 720, 1920, 1080, 0, lite,
+               "display-resolution motion vectors with jitter cancellation", false, 0u, true);
     }
     check(eligible(960, 540, 1920, 1080, 1, true), "beta 2 non-linear colorspace eligible");
     check(eligible(960, 540, 1920, 1080, 1, false), "beta 2 non-linear Full eligible");
@@ -141,15 +150,12 @@ void test_eligibility() {
     reject(1920, 1080, 5760, 3240, 0, true, "Ultra Performance render above 1916x1080");
     reject(1917, 1080, 5751, 3240, 0, false, "Ultra Performance render above 1916x1080");
 
-    const char *betweenNative = "render size between native and two thirds of output";
-    reject(1400, 788, 1920, 1080, 0, true, betweenNative);
-    reject(1000, 500, 1498, 750, 0, false, betweenNative);
-    reject(1000, 500, 1499, 749, 0, false, betweenNative);
-    check(eligible(1000, 500, 1499, 750, 0, true), "inclusive 1.499 scale cutoff");
-
-    reject(1920, 1080, 1920, 1080, 0, false, "native AA with Full model (Lite only)", true, 2u);
-    reject(1920, 1080, 1920, 1080, 0, true, "native AA without frame skip", true, 0u);
-    check(eligible(1920, 1080, 1920, 1080, 0, true, nullptr, true, 2u), "beta 2 native AA Lite with skip");
+    // Beta 3 ANYR: any upscale ratio from Native AA (1.0x) upward works on both Lite and Full.
+    check(eligible(1400, 788, 1920, 1080, 0, true), "beta 3 intermediate 1.37x Lite eligible");
+    check(eligible(1000, 500, 1498, 750, 0, false), "beta 3 intermediate 1.49x Full eligible");
+    check(eligible(1920, 1080, 1920, 1080, 0, false, nullptr, true, 0u), "beta 3 native AA Full eligible");
+    check(eligible(1920, 1080, 1920, 1080, 0, true, nullptr, true, 0u), "beta 3 native AA Lite without skip eligible");
+    check(eligible(1920, 1080, 1920, 1080, 0, true, nullptr, true, 2u), "beta 3 native AA Lite with skip eligible");
     check(eligible(640, 360, 1920, 1080, 0, true), "beta 2 Lite Ultra Performance eligible");
     check(eligible(1000, 500, 2986, 750, 0, true), "inclusive Lite UP cutoff");
     check(!compute(1000, 500, 2985, 750, 0, true, cfg).ultraPerformance, "below Lite UP cutoff");
@@ -220,15 +226,15 @@ void test_geometry() {
     check(tier(2886, 1620) == 2160, "virtual width above 1920");
     check(tier(2880, 1626) == 2160, "virtual height above 1080");
 
-    // Exercise every sub-eight-pixel remainder independently on each axis.
-    for (float div : {2.25f, 2.75f, 3.0f, 3.5f}) {
+    // Exercise every sub-eight-pixel remainder independently on each axis, including beta 3 coarse grids.
+    for (float div : {2.25f, 2.75f, 3.0f, 3.5f, 4.0f, 4.5f, 5.0f}) {
         cfg.gridDiv = div;
-        for (uint32_t ow = 8; ow <= 128; ++ow) {
-            for (uint32_t oh = 8; oh <= 80; ++oh) {
+        for (uint32_t ow = 16; ow <= 128; ++ow) {
+            for (uint32_t oh = 16; oh <= 80; ++oh) {
                 const Geometry geom = compute(ow / 2, oh / 2, ow, oh, 0, false, cfg);
                 auto cells = [div](uint32_t size) {
                     if (div == 3.0f) return (size + 1u) / 3u;
-                    return uint32_t(std::lround(float(size) / div / 4.0f)) * 4u;
+                    return uint32_t(std::max<long>(4L, std::lround(float(size) / div / 4.0f) * 4L));
                 };
                 check(geom.active && geom.gw == cells(ow) && geom.gh == cells(oh), "upstream grid size");
                 check(geom.iw == geom.gw * 2 && geom.ih == geom.gh * 2, "virtual size");
@@ -253,6 +259,10 @@ void test_overrides() {
     Config cfg;
     cfg.enabled = true;
     auto at1080 = [&](bool lite) { return compute(960, 540, 1920, 1080, 0, lite, cfg); };
+    cfg.gridDiv = 5.0f;
+    const Geometry maxCoarse = at1080(true);
+    check(maxCoarse.gw == 384 && maxCoarse.gh == 216 && maxCoarse.effectiveDiv == 5.0f
+          && maxCoarse.effectiveKu == 1.35f, "beta 3 /5 grid geometry and coarse filter");
     cfg.gridDiv = 3.25f;
     const Geometry coarse = at1080(false);
     check(coarse.gw == 592 && coarse.gh == 332 && coarse.effectiveDiv == 3.25f, "manual grid divisor");

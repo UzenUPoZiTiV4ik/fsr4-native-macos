@@ -1,6 +1,51 @@
 # FSR4-Metal — project state & handoff
 
-Last updated: **2026-11-02**, **v3.0**.
+Last updated: **2026-12-05**, **v4.5** (`7d0723c`).
+
+2026-12-05 (Beta 3 port): Upgraded **Reduced-Grid Lossy** to Cyboman **Beta 3**
+(`7f6b851`): fixed dark off-screen edge lines (`EDGEH` edge-clamped history),
+added **any upscale ratio** (`ANYR`: 1.0x Native AA on Lite & Full with or
+without frame skip, plus intermediate 1.0x..1.5x ratios), added
+**display-resolution motion vectors** (`fsr41x_rg_motion_display` + `DMVF_A`
+output-pixel motion sampling for games like Stellar Blade with DLSS input) and
+**jittered motion vector cancellation** (Death Stranding 2), raised manual grid
+divisors up to `/5.0`, and added the **Beta grid** selector
+(`Quality (/2.5) | Auto | Fast (/3.5) | Max (/5)`) to **FSR4 Panel**.
+
+2026-12-04 (v4.5): **Reduced-Grid Lossy Beta 2** (`b4523bd` port) is available
+as an opt-in **Fast Beta mode** toggle in the redesigned **FSR4 Panel**
+(`tools/crossover/panel_app.mm`), while full-grid **Nov 22 Lossy** is restored as
+the default quality path for Lossy modes (**Preserve fine details** / `new-look`
+enabled by default on `int8-lite-lossy`; Nov 22 spark/depth-edge rules added to
+Full `lossy2`). Reduced-Grid Beta 2 runs stock base AMD weights (no external GPL
+weights needed) with 10-bit `RGB10A2Unorm` FastHistory (-50% history VRAM),
+`U1 + G1/G1H + SMP + UFF` skipped-frame protection (`Auto / Full / Light` skip
+rules, Apple Silicon register reduction + ~98% `SMP` early-out), non-linear SDR
+(`colorspace=1`), Lite Ultra Performance, Native AA Lite with frame skip, and
+automatic coarsening up to 5K (`5760x3240`). `compile_fsr412.py` also fixes
+`signed_square()` on sRGB/PQ `powr` transfer exponents.
+**ANR FG-V.B20** (`src/anr/`, `hook/anr_metalfx.mm`, ABI v2) gains subrect
+offsets, `_sRGB` view handling, infinite far planes, previous-frame near/far
+tracking, GPU scene-cut detection, `anr_hudless_match` transfer matching,
+`RGBA16Float` HDR `ui_noise_floor` fix (`2.5/1024`, 25/25 `test-anr-ui` PASS on
+Metal 3 & 4), `opt_gather.py` accuracy fixes + strict-math compilation +
+`trust_half` hoisting, and the pure SPIR-V GPU oracle `tools/anr/verify_oracle.py`
+(6/6 PASS, 85.9-89.8 dB, max 2/1023 across Portable and MPP NAX).
+See [releases/v4.5.md](releases/v4.5.md).
+
+2026-12-03 (v4.4): Introduced MIT Metal **Reduced-Grid Lossy**, ANR FG-V.B20
+Metal 4 MPP NAX `conv_fuse_packed_m1` (-62%..-70%), `occl_flags` / `conv_packed_m1`
+/ `reverse_gather` speedups (**2.82 ms** 2x / **4.22 ms** 3x on M5), lazy
+depth/motion import, and FSR 4.1.x dead `pad*` elision + barrier coalescing.
+See [releases/v4.4.md](releases/v4.4.md).
+
+2026-11-25 to 2026-12-01 (v4.1-v4.3): Restructured repository into subsystem
+folders (`src/{common,live,fsr41x,fsr402,anr,netal}`, `tools/`, `tests/`),
+upgraded ANR to **FG-V.B20** (dynamic resolution 640x360..7680x4320, native
+`srgb8`/`pq10`/`scrgb16`, 2x & 3x FG, 1-encoder fused frame, M5 MPP NAX,
+1440p `TRUST_TAIL` atomic collapse -29.4%), and landed FSR 4.1.2 PRE/POST/runtime
+speedups. See [releases/v4.3.md](releases/v4.3.md), [releases/v4.2.md](releases/v4.2.md),
+and [releases/v4.1.md](releases/v4.1.md).
 
 2026-11-02 (v3.0): the panel has a discrete Quality -> Performance mode
 slider, applied on release, with an English resolution/stutter disclaimer.
@@ -95,35 +140,39 @@ See [FSR411_PERFORMANCE.md](FSR411_PERFORMANCE.md) for protocol, source
 hashes, variance and validation, and [FSR411_PROFILING.md](FSR411_PROFILING.md)
 for the opt-in GPU counters.
 
-## Current 4.1.1 path
+## Current 4.1.x path
 
-Default CLI, live bridge and installer: **4.1.1 / Lossy**. Exact and Exact
-Fast are selected with `--profile exact|exact-fast`, `FSR4_PROFILE`, or the
-running panel. Profile changes reset temporal history. Exact Fast has its
-own build key suffix `_fast` and shares Exact's native network directory.
-`panel.conf` stores names; the integer API keeps 0 = Exact, 1 = Lossy and
-adds 2 = Exact Fast so older files still load. Explicit 4.0.2 selection preserves the old
-model and FP16 backend; the old Windows 4.0 captures are only for that model.
+Default CLI, live bridge and installer: **FSR 4.1.2 INT8 Lite** (`int8-lite`).
+Full-size **4.1.1/4.1.2 Exact** (`exact-fast`, bit-exact reference `exact`),
+**Lossy** (`lossy2`), **Lite + Pixelization fix** (`int8-lite-pixfix`), and
+**Lite Lossy** (`int8-lite-lossy`) are selectable via `--profile`, `FSR4_PROFILE`,
+or the running panel (`tools/crossover/panel_app.mm`). Profile changes reset
+temporal history. `panel.conf` stores names and mode options (`new_look`,
+`lossy_grid`, `lossy_frame_skip`, `lossy_fast_history`, `lossy_skip_rules`);
+explicit 4.0.2 selection (`fsr4` / `FSR4_VERSION=4.0.2`) preserves the old
+model and FP16 backend.
 
-`src/fsr411_runtime.h` is shared by `fsr411_cli.mm` and `fsr411_live.mm`.
-It dispatches PRE, thirteen border stages, twelve native/scalar integer
-stages, a separate native POST CNB and the floating POST filter. Normal and
-Ultra Performance use their own 131,072-byte initializers; UP also uses its
-authentic source overlays. No old 4.0 weights are substituted. Source pins,
-licenses and extracted-model hashes are in `third_party/fsr411/README.md`.
+`src/fsr41x/fsr411_runtime.h` and `src/fsr41x/fsr412_runtime.h` are shared by
+the CLI (`src/fsr41x/fsr41{1,2}_cli.mm`) and live bridge
+(`src/live/fsr4_live.mm`, `src/fsr41x/fsr41{1,2}_live.mm`). Reduced-Grid Beta 3
+policy and Metal shaders live in `src/fsr41x/fsr41x_reduced_grid.h` and
+`src/fsr41x/shaders/fsr41x_reduced_grid.metal`. Auto selects tensor INT8
+(`i8mpp`) on Apple family 10+ (M5+) and exact `simdgroup_half8x8` + Winograd
+(`simd`) on Apple7-9 (M1-M4), with `scalar` and `reference` available explicitly.
+Normal and Ultra Performance use their own initializers (`build/fsr412_model/`
+for Lite, `third_party/fsr411/` for Full). No old 4.0 weights are substituted.
+Source pins, licenses and extracted-model hashes are in `third_party/fsr411/README.md`.
 
-Auto selects tensor INT8 on Apple family 10+ and scalar INT8 elsewhere.
-`--reference` runs the direct imported HLSL; its large neural kernels use
-Metal `-O0` because this M5 driver crashes optimizing the generated pass4.
 Native MPP kernels use at most 20 KiB of threadgroup memory. NF64 passes
 use 16×1 tiles on four SIMD groups (10 KiB). CNB (including POST CNB) and
 NF32 FNB/CT use one SIMD32 group and the cooperative chains below. Every
 geometry has its own kernel name; old names retain their original geometry
 for existing manifests.
-Physical validation is M5/macOS 27.0.1; earlier Apple GPUs remain unmeasured.
+Physical validation is on Apple M5; M1-M4 GPUs remain unmeasured physically
+(validated via forced `--simd`).
 
 The live input chain is DLSS → D3DMetal → MetalFX → FSR. Preserve signs
-already converted by D3DMetal. `src/fsr4_input.h` normalizes motion by logical
+already converted by D3DMetal. `src/common/fsr4_input.h` normalizes motion by logical
 render/output extent, handles jitter cancellation and exposure separately,
 and defines region/copy/reset policy. Input-only DRS changes preserve
 history; model, profile, output-size or convention changes reset it.
