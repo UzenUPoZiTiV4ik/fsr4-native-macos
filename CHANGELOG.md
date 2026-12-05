@@ -1,5 +1,22 @@
 # Releases
 
+## v4.6 (2026-12-06)
+
+Upgrades **Reduced-Grid Lossy** (**Fast Beta mode**) to **Cyboman FSR 4 Beta 3**
+(`7f6b851`) and refreshes internal project documentation.
+[Release notes](docs/releases/v4.6.md).
+
+- **Reduced-Grid Beta 3**: fixes dark screen-edge lines during camera pans
+  (`EDGEH` edge-clamped history); supports **any upscale ratio** (`ANYR`,
+  including `1.0x..1.5x` and Native AA on both Lite and Full, with or without
+  frame skip); supports **display-resolution motion vectors** (`fsr41x_rg_motion_display`
+  + `DMVF_A` output-pixel lookup) and **jittered motion vectors** (Death Stranding 2);
+  expands manual grid divisors to **`2.25..5.0`** with a one-click **Beta grid**
+  selector (`Quality (/2.5) | Auto | Fast (/3.5) | Max (/5)`) in **FSR4 Panel**.
+- **Internal docs**: refreshed `docs/STATE.md`, `docs/CROSSOVER.md`,
+  `docs/ANR_RESEARCH.md`, `docs/FSR412_LOSSY.md`, `docs/FSR412_NEW_LOOK.md`,
+  and `tools/crossover/INSTALL.md` to reflect the v4.5/v4.6 architecture.
+
 ## v4.5 (2026-12-04)
 
 Upgrades **Reduced-Grid Lossy** to **Beta 2** (opt-in **Fast Beta mode** in the

@@ -1,6 +1,6 @@
 # fsr4-mac
 
-`FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.5`
+`FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.6`
 
 AMD **FSR 4.1.2 INT8 Lite** upscaling and **ANR frame generation**, running natively on Apple Silicon.
 Works as a standalone tool and inside games via CrossOver (**DLSS → FSR 4**).
@@ -9,7 +9,7 @@ Works as a standalone tool and inside games via CrossOver (**DLSS → FSR 4**).
 
 `12.7 → 1.75 ms  ·  7.3× faster upscaling  ·  −31% frame generation  ·  GPU time on a fanless M5, not game FPS`
 
-Full numbers: [v4.5](docs/releases/v4.5.md) · [v4.4](docs/releases/v4.4.md) · [v4.3](docs/releases/v4.3.md) · [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · [v3.0 model timings](docs/FSR_V3_BENCHMARKS.md) · [method](BENCHMARK.md)
+Full numbers: [v4.6](docs/releases/v4.6.md) · [v4.5](docs/releases/v4.5.md) · [v4.4](docs/releases/v4.4.md) · [v4.3](docs/releases/v4.3.md) · [v4.2](docs/releases/v4.2.md) · [v4.0](docs/releases/v4.0.md) · [v3.0 model timings](docs/FSR_V3_BENCHMARKS.md) · [method](BENCHMARK.md)
 
 ---
 
@@ -26,7 +26,7 @@ Full numbers: [v4.5](docs/releases/v4.5.md) · [v4.4](docs/releases/v4.4.md) · 
 
 ## 02 / Install with the app
 
-1. Download **FSR4-Installer-v4.5.dmg** from the
+1. Download **FSR4-Installer-v4.6.dmg** from the
    [latest release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest)
    and drag **FSR4 Installer** to Applications.
 2. First launch: the app is not notarized. Open **System Settings → Privacy & Security → Open Anyway**
@@ -80,7 +80,7 @@ More: [CrossOver details](docs/CROSSOVER.md)
 | **Quality → Performance** | Picks a processing mode: Exact, Lossy, **Lite (default)**, Lite Lossy. Applies on release |
 | **Pixelization fix** | Separate checkbox and strength slider for Lite |
 | **Preserve fine details** | Default-on detail preservation (`new-look`) for thin lines and particles in full-grid Lite Lossy ([limits](docs/FSR412_NEW_LOOK.md)) |
-| **Fast Beta mode** | Opt-in Reduced-Grid Beta 2 for Lossy modes: 10-bit **Lower VRAM** default, **Frame skip** (`Off · 1 of 4 · 1 of 3 · 1 of 2`), **Skip quality** (`Auto · High · Fast`), non-linear SDR, Lite Ultra Performance, Native AA Lite with skip, and up to 5K |
+| **Fast Beta mode** | Opt-in Reduced-Grid Beta 3 for Lossy modes: 10-bit **Lower VRAM** default, **Beta grid** (`Quality /2.5 · Auto · Fast /3.5 · Max /5`), **Frame skip** (`Off · 1 of 4 · 1 of 3 · 1 of 2`), **Skip quality** (`Auto · High · Fast`), dark-edge fix, any upscale ratio (including Native AA), display-res & jittered MVs, non-linear SDR, Lite Ultra Performance, and up to 5K |
 | **MetalFX · ANR 2x · ANR 3x** | Frame generation engine, switchable live |
 
 - This is **not a resolution preset**: render and output resolution stay the same.
@@ -149,7 +149,7 @@ make test-fsr411-mpp-fast   # GPU-probed M5 kernels and forced fallback
 make test-fsr-pre-m5        # forced SIMD and exact Winograd
 ```
 
-Installer app and DMG: `make installer INSTALLER_VERSION=v4.5`
+Installer app and DMG: `make installer INSTALLER_VERSION=v4.6`
 
 ---
 
@@ -174,6 +174,7 @@ Installer app and DMG: `make installer INSTALLER_VERSION=v4.5`
 
 | Release notes | |
 | --- | --- |
+| **v4.6** Reduced-Grid Beta 3 (edge fix, any ratio, display/jittered MV, /5 grid) | [docs/releases/v4.6.md](docs/releases/v4.6.md) |
 | **v4.5** Reduced-Grid Beta 2, simplified FSR4 Panel & ANR live/accuracy fixes | [docs/releases/v4.5.md](docs/releases/v4.5.md) |
 | **v4.4** Reduced-Grid Lossy (default for Lossy modes), ANR NAX & FSR 4.1.x speedups | [docs/releases/v4.4.md](docs/releases/v4.4.md) |
 | **v4.3** ANR FG-V.B20 1440p atomic-max & shader speedups, FSR 4.1.2 optimizations | [docs/releases/v4.3.md](docs/releases/v4.3.md) |
