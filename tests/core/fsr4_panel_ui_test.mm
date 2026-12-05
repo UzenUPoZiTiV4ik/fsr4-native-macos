@@ -33,7 +33,8 @@ int main() { @autoreleasepool { try {
     [NSApplication sharedApplication];
     for (const char *key : {"FSR4_PROFILE", "FSR4_LOSSY2_WEIGHTS", "FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV",
                             "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP",
-                            "FSR4_LOSSY_FAST_HISTORY", "FSR4_LOSSY_SKIP_RULES", "FSR4_NEW_LOOK"}) unsetenv(key);
+                            "FSR4_LOSSY_FAST_HISTORY", "FSR4_LOSSY_SKIP_RULES", "FSR4_NEW_LOOK",
+                            "FSR4_VSYNC", "FSR4_FPS_LIMIT", "FSR4_ANISO", "FSR4_DISPLAY_SETTINGS"}) unsetenv(key);
     PanelApp *panel=[PanelApp new]; [panel build]; [panel.timer invalidate]; [panel.panel orderOut:nil];
     // Without optional weights, the stable default offers just Exact and Lite.
     require(panel.modeSlider.numberOfTickMarks==2 && panel.modeSlider.allowsTickMarkValuesOnly && !panel.modeSlider.continuous,
@@ -163,6 +164,27 @@ int main() { @autoreleasepool { try {
             && keys["lossy_fast_history"] == "1" && keys["lossy_skip_rules"] == "1",
             "Beta toggle or unrelated edit discarded the saved preferences");
     unsetenv("FSR4_NEW_LOOK");
+    // Display sync, Auto VRR / FPS limiter, and 16x AF round-trip without touching panel.conf.
+    require(panel.vsyncControl.selectedSegment == 0 && panel.fpsLimitControl.selectedSegment == 0
+            && panel.aniso16.state == NSControlStateValueOff, "display defaults wrong");
+    panel.vsyncControl.selectedSegment = 1; // Force On
+    [panel displaySettingsChanged:panel.vsyncControl];
+    panel.fpsLimitControl.selectedSegment = 1; // Auto VRR
+    [panel displaySettingsChanged:panel.fpsLimitControl];
+    [panel.aniso16 performClick:nil];
+    {
+        const auto ds = read_display_settings();
+        require(ds.vsync == fsr4_display::VSyncMode::ForceOn && ds.fpsLimit == fsr4_display::kFpsAutoVrr
+                && ds.anisotropy == 16, "display UI settings did not persist");
+    }
+    require(write_display_settings(fsr4_display::VSyncMode::Game, 72, 16), "custom FPS write failed");
+    [panel refresh];
+    require(panel.fpsLimitControl.selectedSegment == -1 && [panel.vrrHint.stringValue containsString:@"72"],
+            "custom FPS limit not preserved/shown");
+    panel.vsyncControl.selectedSegment = 2; // Force Off while preserving custom 72 fps
+    [panel displaySettingsChanged:panel.vsyncControl];
+    require(read_display_settings().fpsLimit == 72 && read_display_settings().vsync == fsr4_display::VSyncMode::ForceOff,
+            "VSync click overwrote custom FPS limit");
     check_layout(panel.panel.contentView);
     for (NSView *view in panel.panel.contentView.subviews)
         require(NSContainsRect(panel.panel.contentView.bounds,view.frame), "panel control clipped");

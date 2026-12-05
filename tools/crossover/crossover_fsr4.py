@@ -116,6 +116,7 @@ def build_hook(log_path: Path, netal_source=None) -> Path:
     objects = []
     for name, source in (("hook", HOOK_SRC), ("live", LIVE_SRC), ("live411", LIVE411_SRC),
                          ("live412", LIVE412_SRC), ("panel", PANEL_SRC),
+                         ("display_hook", ROOT / "hook/fsr4_display_hook.mm"),
                          ("anr_hook", ROOT / "hook/anr_metalfx.mm"),
                          ("anr_live", ROOT / "src/anr/anr_live.mm"), ("anr_runtime", ROOT / "src/anr/anr_runtime.mm")):
         object_path = str(DIST / (name + ".o"))
@@ -145,6 +146,7 @@ def build_hook(log_path: Path, netal_source=None) -> Path:
         "clang++", "-dynamiclib", *common,
         *objects[:5], *netal_objects, *anr_objects,
         "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
+        "-framework", "QuartzCore", "-framework", "CoreGraphics",
         # Darwin ld needs an explicit allowance as well as weak_import when
         # linking an encoder without the optional 4.1.1 symbol. The public
         # version router rejects an unavailable requested model explicitly.

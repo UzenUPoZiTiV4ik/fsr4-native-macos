@@ -7,8 +7,10 @@
 #include "fsr4_fg_settings.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -26,11 +28,17 @@ namespace {
 
 constexpr uint32_t kNativeEncodingBit = 8u;
 constexpr uint32_t kRenderDmBit = 16u;
+constexpr unsigned kFrameSlots = 8u;
+constexpr unsigned kPacingWindow = 9u;
+constexpr double kPacingHeadroom = 0.90;
 
 using Convert = Fsr4AnrConvert;
 static_assert(sizeof(Convert) == 100, "ANR helper constants ABI");
 
-enum class Helper : unsigned { Import, ImportDM, Match, ConvertHudless, Fit, History, Luma, Decide, Export, Extra, Retire, Count };
+enum class Helper : unsigned {
+    Import, ImportDM, Match, ConvertHudless, Fit, History, HistoryConvert,
+    Luma, Decide, Export, Extra, CutCopy, CutCopyExtra, Retire, Count
+};
 constexpr size_t kHelpers = static_cast<size_t>(Helper::Count);
 constexpr size_t kStatsOffset = 16;
 constexpr size_t kVoteOffset = 48;
@@ -63,7 +71,7 @@ struct View {
     id<MTLTexture> color = nil, depth = nil, motion = nil, generated = nil;
     id<MTLComputePipelineState> pipelines[kHelpers] = {};
     id<MTLBuffer> fits = nil, uiHistory = nil, slopes = nil, luma = nil, cutCells = nil;
-    FrameSlot slots[4];
+    FrameSlot slots[kFrameSlots];
     unsigned activeSlot = 0, nextSlot = 0;
     uint32_t width = 0, height = 0, rw = 0, rh = 0;
     int encoding = 0;
@@ -76,7 +84,10 @@ struct View {
     MTLPixelFormat outputFormat = MTLPixelFormatInvalid;
     bool history = false, swapPending = false, failed = false;
     std::chrono::steady_clock::time_point lastFrame, nextUIStats;
-    double emaDeltaSec = 1.0 / 60.0;
+    std::array<double, kPacingWindow> frameDeltas = {};
+    unsigned frameDeltaCount = 0, frameDeltaCursor = 0;
+    double pacedDeltaSec = 1.0 / 60.0;
+    double stallScale = 1.0;
     uint64_t uiSequence = 0, uiStatsRead = 0;
     std::string directory;
 
@@ -86,11 +97,11 @@ struct View {
     }
 
     bool acquire() {
-        for (unsigned i = 0; i < 4; ++i) {
-            unsigned index = (nextSlot + i) % 4;
+        for (unsigned i = 0; i < kFrameSlots; ++i) {
+            unsigned index = (nextSlot + i) % kFrameSlots;
             if (slots[index].finished()) {
                 activeSlot = index;
-                nextSlot = (index + 1) % 4;
+                nextSlot = (index + 1) % kFrameSlots;
                 return true;
             }
         }
@@ -146,9 +157,15 @@ struct LiveState {
     Fsr4AnrStatus status = {};
     uint64_t sceneCuts = 0;
     std::chrono::steady_clock::time_point lastPublish;
+    std::atomic<bool> statusWriteInFlight{false};
     // runtime_path cache for the current env value. Guarded by mutex.
     RuntimePathCache runtimePath;
 };
+
+dispatch_queue_t status_io_queue() {
+    static dispatch_queue_t q = dispatch_queue_create("org.fsr4mac.anr-status-io", DISPATCH_QUEUE_SERIAL);
+    return q;
+}
 
 LiveState &live_state() {
     // The FG dylib constructor may run before this translation unit's globals.
@@ -156,6 +173,8 @@ LiveState &live_state() {
     static LiveState *const state = new LiveState;
     return *state;
 }
+
+std::atomic<int> g_anr3xActive{0};
 
 Key key(void *device, void *owner) {
     return {(uintptr_t)device, (uintptr_t)owner};
@@ -207,7 +226,16 @@ void clear_pending_extras_locked(LiveState &state) {
     state.pendingExtras.clear();
 }
 
-void publish() {
+void write_status_file(const std::string &path, const std::string &payload) {
+    const std::string temporary = path + ".tmp";
+    FILE *f = fopen(temporary.c_str(), "w");
+    if (!f) return;
+    fwrite(payload.data(), 1, payload.size(), f);
+    fclose(f);
+    rename(temporary.c_str(), path.c_str());
+}
+
+void publish(bool sync = false) {
     auto &state = live_state();
     auto &status = state.status;
     auto &lastPublish = state.lastPublish;
@@ -218,36 +246,72 @@ void publish() {
     const char *root = getenv("FSR4_ROOT");
     if (!root || !*root) return;
     const auto now = std::chrono::steady_clock::now();
-    if (lastPublish.time_since_epoch().count() && now - lastPublish < std::chrono::milliseconds(500)) return;
+    if (!sync && lastPublish.time_since_epoch().count() && now - lastPublish < std::chrono::milliseconds(500)) return;
+    if (!sync && state.statusWriteInFlight.exchange(true, std::memory_order_acq_rel)) return;
     lastPublish = now;
     const std::string path = std::string(root) + "/dist/crossover/fg-status.conf";
-    const std::string temporary = path + ".tmp";
-    FILE *f = fopen(temporary.c_str(), "w");
-    if (!f) return;
     const char *uiMode = status.uiMode == FSR4_ANR_UI_PRECOMPOSITED ? "precomposited-adaptive" :
         status.uiMode == FSR4_ANR_UI_OVERLAY ? "premultiplied-overlay" : "none";
     const int selMode = state.selectedMode;
-    fprintf(f, "t=%ld\npid=%d\nactive=%d\nreason=%s\nwidth=%u\nheight=%u\nencodes=%llu\ngenerated=%llu\nprimed=%llu\nfallbacks=%llu\nui_mode=%s\nui_composited=%llu\nui_overlay=%llu\ncolor_format=%u\nui_format=%u\n",
-            (long)time(nullptr), (int)getpid(), status.active, status.reason, status.width, status.height,
-            (unsigned long long)status.encodes, (unsigned long long)status.generated,
-            (unsigned long long)status.primed, (unsigned long long)status.fallbacks,
-            uiMode, (unsigned long long)status.uiComposited, (unsigned long long)status.uiOverlay,
-            status.colorFormat, status.uiFormat);
-    fprintf(f, "scene_cuts=%llu\n", (unsigned long long)state.sceneCuts);
-    fprintf(f, "ui_policy=temporal-tile-fit-vb20\nui_samples=%u\nui_raw_changed=%u\nui_soft=%u\nui_opaque=%u\nui_opacity_mean=%.6f\nmotion_scale_x=%.6f\nmotion_scale_y=%.6f\nanr_motion_scale_x=%.6f\nanr_motion_scale_y=%.6f\n",
-            status.uiSamples, status.uiChanged, status.uiSoft, status.uiOpaque,
-            status.uiSamples ? double(status.uiOpacitySum) / (4096.0 * status.uiSamples) : 0.0,
-            status.motionScaleX, status.motionScaleY, status.anrMotionScaleX, status.anrMotionScaleY);
-    fprintf(f, "selected_mode=%s\nnative_passthrough=%d\nanr_configured=%d\nmultiplier=%u\ngenerated_extra_3x=%llu\nrelease=%s\nencoding=%s\nmpp_active=%d\n",
-            mode_string(selMode), selMode == 0 ? 1 : 0,
-            getenv("FSR4_ANR_RUNTIME") && *getenv("FSR4_ANR_RUNTIME") ? 1 : 0,
-            status.multiplier ? status.multiplier : (uint32_t)(selMode == 2 ? 3 : (selMode == 1 ? 2 : 1)),
-            (unsigned long long)status.generatedExtra3x,
-            status.release[0] ? status.release : "",
-            status.encodingName[0] ? status.encodingName : "",
-            status.mppActive);
-    fclose(f);
-    rename(temporary.c_str(), path.c_str());
+    char buf[2048];
+    int len = snprintf(
+        buf, sizeof buf,
+        "t=%ld\npid=%d\nactive=%d\nreason=%s\nwidth=%u\nheight=%u\nencodes=%llu\ngenerated=%llu\nprimed=%llu\nfallbacks=%llu\n"
+        "ui_mode=%s\nui_composited=%llu\nui_overlay=%llu\ncolor_format=%u\nui_format=%u\n"
+        "scene_cuts=%llu\n"
+        "ui_policy=temporal-tile-fit-vb20\nui_samples=%u\nui_raw_changed=%u\nui_soft=%u\nui_opaque=%u\nui_opacity_mean=%.6f\n"
+        "motion_scale_x=%.6f\nmotion_scale_y=%.6f\nanr_motion_scale_x=%.6f\nanr_motion_scale_y=%.6f\n"
+        "selected_mode=%s\nnative_passthrough=%d\nanr_configured=%d\nmultiplier=%u\ngenerated_extra_3x=%llu\n"
+        "release=%s\nencoding=%s\nmpp_active=%d\n",
+        (long)time(nullptr), (int)getpid(), status.active, status.reason, status.width, status.height,
+        (unsigned long long)status.encodes, (unsigned long long)status.generated,
+        (unsigned long long)status.primed, (unsigned long long)status.fallbacks,
+        uiMode, (unsigned long long)status.uiComposited, (unsigned long long)status.uiOverlay,
+        status.colorFormat, status.uiFormat,
+        (unsigned long long)state.sceneCuts,
+        status.uiSamples, status.uiChanged, status.uiSoft, status.uiOpaque,
+        status.uiSamples ? double(status.uiOpacitySum) / (4096.0 * status.uiSamples) : 0.0,
+        status.motionScaleX, status.motionScaleY, status.anrMotionScaleX, status.anrMotionScaleY,
+        mode_string(selMode), selMode == 0 ? 1 : 0,
+        getenv("FSR4_ANR_RUNTIME") && *getenv("FSR4_ANR_RUNTIME") ? 1 : 0,
+        status.multiplier ? status.multiplier : (uint32_t)(selMode == 2 ? 3 : (selMode == 1 ? 2 : 1)),
+        (unsigned long long)status.generatedExtra3x,
+        status.release[0] ? status.release : "",
+        status.encodingName[0] ? status.encodingName : "",
+        status.mppActive);
+    if (len <= 0) {
+        if (!sync) state.statusWriteInFlight.store(false, std::memory_order_release);
+        return;
+    }
+    const size_t bytes = std::min<size_t>((size_t)len, sizeof(buf) - 1);
+    std::string payload(buf, bytes);
+    if (sync) {
+        write_status_file(path, payload);
+    } else {
+        dispatch_async(status_io_queue(), ^{
+            write_status_file(path, payload);
+            live_state().statusWriteInFlight.store(false, std::memory_order_release);
+        });
+    }
+}
+
+void update_pacing_delta(View &v, double wallDt) {
+    if (!(wallDt >= 1.0 / 360.0 && wallDt <= 0.25)) return;
+    v.frameDeltas[v.frameDeltaCursor] = wallDt;
+    v.frameDeltaCursor = (v.frameDeltaCursor + 1u) % kPacingWindow;
+    if (v.frameDeltaCount < kPacingWindow) ++v.frameDeltaCount;
+    std::array<double, kPacingWindow> sorted = v.frameDeltas;
+    std::sort(sorted.begin(), sorted.begin() + v.frameDeltaCount);
+    // Lower-trimmed median (~40th percentile) ignores hitch spikes and reacts
+    // quickly when scene load drops so 3x pacing cannot trap FPS at half-refresh.
+    const double trimmed = sorted[(v.frameDeltaCount * 2u) / 5u];
+    if (trimmed < v.pacedDeltaSec * 0.85) {
+        v.pacedDeltaSec = v.pacedDeltaSec * 0.25 + trimmed * 0.75;
+    } else {
+        v.pacedDeltaSec = v.pacedDeltaSec * 0.50 + trimmed * 0.50;
+    }
+    // Gently relax closed-loop nextDrawable backpressure back toward 1.0.
+    v.stallScale = std::min(1.0, v.stallScale + 0.03);
 }
 
 int reject(const char *why) {
@@ -264,6 +328,7 @@ int reject(const char *why) {
         }
     }
     status.active = 0;
+    g_anr3xActive.store(0, std::memory_order_release);
     snprintf(status.reason, sizeof status.reason, "%s", why);
     ++status.fallbacks;
     publish();
@@ -432,12 +497,15 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
         return {};
     }
     NSString *names[kHelpers] = {@"anr_import", @"anr_import_dm", @"anr_hudless_match", @"anr_hudless_convert",
-        @"anr_ui_fit", @"anr_ui_history", @"anr_cut_luma", @"anr_cut_decide", @"anr_export", @"anr_export", @"anr_retire"};
+        @"anr_ui_fit", @"anr_ui_history", @"anr_ui_history_convert", @"anr_cut_luma", @"anr_cut_decide",
+        @"anr_export", @"anr_export", @"anr_cut_copy", @"anr_cut_copy", @"anr_retire"};
     for (unsigned i = 0; i < kHelpers; ++i) {
         Helper pass = static_cast<Helper>(i);
-        v->pipelines[i] = pass == Helper::Extra ? v->pipelines[(unsigned)Helper::Export]
-            : pipeline(names[i], pass == Helper::Retire ? 1 : pass == Helper::Fit ? 64 : 256);
-        if (!v->pipelines[i]) {
+        const bool optional = (pass == Helper::HistoryConvert || pass == Helper::CutCopy || pass == Helper::CutCopyExtra);
+        if (pass == Helper::Extra) v->pipelines[i] = v->pipelines[(unsigned)Helper::Export];
+        else if (pass == Helper::CutCopyExtra) v->pipelines[i] = v->pipelines[(unsigned)Helper::CutCopy];
+        else v->pipelines[i] = pipeline(names[i], pass == Helper::Retire ? 1 : pass == Helper::Fit ? 64 : 256);
+        if (!v->pipelines[i] && !optional) {
             error = "ANR helper pipeline unavailable: " + std::string(names[i].UTF8String);
             return {};
         }
@@ -594,7 +662,7 @@ void encode_helper(View &v, id encoder, bool metal4, Helper pass,
     NSUInteger height = v.height;
     MTLSize threads = MTLSizeMake(16, 16, 1);
     MTLSize groups = MTLSizeMake((width + 15) / 16, (height + 15) / 16, 1);
-    buffer(0, slot.constants, pass == Helper::Extra ? 256 : 0);
+    buffer(0, slot.constants, (pass == Helper::Extra || pass == Helper::CutCopyExtra) ? 256 : 0);
     switch (pass) {
         case Helper::Import:
             texture(0, color);
@@ -623,6 +691,12 @@ void encode_helper(View &v, id encoder, bool metal4, Helper pass,
             buffer(5, v.luma, kLumaBytes);
             groups = MTLSizeMake(1, 1, 1);
             break;
+        case Helper::CutCopy:
+        case Helper::CutCopyExtra:
+            texture(1, output);
+            texture(2, color);
+            buffer(6, slot.completion, kCutOffset);
+            break;
         case Helper::Retire:
             buffer(0, slot.completion);
             groups = threads = MTLSizeMake(1, 1, 1);
@@ -632,10 +706,10 @@ void encode_helper(View &v, id encoder, bool metal4, Helper pass,
             texture(3, ui ?: color);
             buffer(2, slot.completion, kVoteOffset);
             if (pass == Helper::Match) groups = MTLSizeMake((width + 63) / 64, (height + 63) / 64, 1);
-            if (pass == Helper::ConvertHudless) texture(4, v.color);
-            if (pass == Helper::Fit || pass == Helper::History) buffer(3, v.fits);
+            if (pass == Helper::ConvertHudless || pass == Helper::HistoryConvert) texture(4, v.color);
+            if (pass == Helper::Fit || pass == Helper::History || pass == Helper::HistoryConvert) buffer(3, v.fits);
             if (pass == Helper::Fit) threads = MTLSizeMake(8, 8, 1);
-            if (pass == Helper::History) {
+            if (pass == Helper::History || pass == Helper::HistoryConvert) {
                 buffer(1, slot.completion, kStatsOffset);
                 buffer(4, v.uiHistory);
             }
@@ -643,7 +717,7 @@ void encode_helper(View &v, id encoder, bool metal4, Helper pass,
                 texture(0, v.generated);
                 texture(1, output);
             }
-            if (pass == Helper::History || pass == Helper::Export || pass == Helper::Extra) {
+            if (pass == Helper::History || pass == Helper::HistoryConvert || pass == Helper::Export || pass == Helper::Extra) {
                 buffer(5, v.slopes ?: slot.completion);
                 buffer(6, slot.completion, kCutOffset);
             }
@@ -823,7 +897,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
 
         if (!v.acquire()) {
             v.history = false;
-            return reject("ANR: all four frame slots busy; keeping MetalFX");
+            return reject("ANR: all frame slots busy; keeping MetalFX");
         }
         auto &slot = v.slots[v.activeSlot];
         harvest_cuts(v);
@@ -836,15 +910,6 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         snprintf(status.release, sizeof status.release, "%s", v.runtime->release_name().c_str());
         snprintf(status.encodingName, sizeof status.encodingName, "%s", encoding_string(v.runtime->encoding()));
 
-        // Update smoothed real-frame interval for 3x presentation pacing.
-        if (v.lastFrame.time_since_epoch().count()) {
-            const double wallDt = std::chrono::duration<double>(now - v.lastFrame).count();
-            if (wallDt >= 1.0 / 360.0 && wallDt <= 0.25) {
-                v.emaDeltaSec = v.emaDeltaSec * 0.75 + wallDt * 0.25;
-            }
-        } else if (std::isfinite(f.deltaTime) && f.deltaTime >= 1.0f / 360.0f && f.deltaTime <= 0.25f) {
-            v.emaDeltaSec = (double)f.deltaTime;
-        }
         const bool temporalGap = v.lastFrame.time_since_epoch().count()
             && now - v.lastFrame > std::chrono::milliseconds(500);
         // hardFrame has one projection-mode bit for *both* depth planes. A
@@ -852,6 +917,18 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         const bool projectionChanged = v.history && (std::isinf(v.prevFar) != std::isinf(f.farPlane)
             || v.prevReversed != bool(f.depthReversed));
         const bool priming = !v.history || f.reset || temporalGap || projectionChanged;
+        // Update trimmed-median real-frame interval for 3x presentation pacing.
+        if (priming) {
+            v.frameDeltaCount = 0;
+            v.frameDeltaCursor = 0;
+            v.stallScale = 1.0;
+            if (std::isfinite(f.deltaTime) && f.deltaTime >= 1.0f / 360.0f && f.deltaTime <= 0.25f) {
+                v.pacedDeltaSec = (double)f.deltaTime;
+            }
+        } else if (v.lastFrame.time_since_epoch().count()) {
+            const double wallDt = std::chrono::duration<double>(now - v.lastFrame).count();
+            update_pacing_delta(v, wallDt);
+        }
         v.lastFrame = now;
         if (v.swapPending) {
             v.runtime->swap_history();
@@ -885,9 +962,13 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             && motion.pixelFormat == MTLPixelFormatRG16Float && (fullDm || (renderDm && v.nativeRenderDm));
         const bool importColor = !directColor && !precomposited;
         const bool importDM = !directDM || importColor;
-        const bool directExport = !ui && !v.sceneCut && colorNative && !f.outputIsSrgbView
+        const bool directNativeTarget = !ui && colorNative && !f.outputIsSrgbView
             && !f.outputOffsetX && !f.outputOffsetY && output.width == f.uw && output.height == f.uh
             && format_matches_v2_native(output.pixelFormat, v.runtime->encoding());
+        const bool directExport = directNativeTarget && !v.sceneCut;
+        const bool directCutExport = directNativeTarget && v.sceneCut && color != output
+            && v.pipelines[(unsigned)Helper::CutCopy] != nil;
+        const bool directTarget = directExport || directCutExport;
         if (!directExport && color == output) return reject("ANR: scene aliases export target");
         if (importDM) {
             const unsigned dw = renderDm ? f.rw : f.uw;
@@ -945,8 +1026,8 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         bool ok = !priming || v.runtime->reset_history(command, metal4, error);
         const unsigned phaseCount = priming ? 0 : (want3x ? 2 : 1);
         const double phases[] = {want3x ? 1.0 / 3.0 : 0.5, 2.0 / 3.0};
-        id<MTLTexture> targets[] = {directExport ? output : v.generated,
-                                    directExport ? slot.extraOutput : v.generated};
+        id<MTLTexture> targets[] = {directTarget ? output : v.generated,
+                                    directTarget ? slot.extraOutput : v.generated};
         anr::FrameExtras extras;
         extras.fence = fence;
         if (importDM) {
@@ -962,21 +1043,33 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
                 if (precomposited) {
                     run(Helper::Match);
                     helper_barrier(enc, metal4);
-                }
-                if (v.sceneCut) {
+                    // Luma and Fit read votes independently and write disjoint buffers.
+                    if (v.sceneCut) run(Helper::Luma);
+                    run(Helper::Fit);
+                    helper_barrier(enc, metal4);
+                    if (v.sceneCut) {
+                        run(Helper::Decide);
+                        helper_barrier(enc, metal4);
+                    }
+                    if (v.pipelines[(unsigned)Helper::HistoryConvert]) {
+                        run(Helper::HistoryConvert);
+                    } else {
+                        run(Helper::ConvertHudless);
+                        run(Helper::History);
+                    }
+                } else if (v.sceneCut) {
                     run(Helper::Luma);
                     helper_barrier(enc, metal4);
                     run(Helper::Decide);
                 }
-                if (precomposited) {
-                    run(Helper::ConvertHudless);
-                    run(Helper::Fit);
-                    helper_barrier(enc, metal4);
-                    run(Helper::History);
-                }
             };
         }
-        if (!directExport) {
+        if (directCutExport) {
+            extras.exportPhase = ^(id enc, unsigned phase) {
+                encode_helper(v, enc, metal4, phase ? Helper::CutCopyExtra : Helper::CutCopy, color, depth, motion,
+                              phase ? slot.extraOutput : output, ui);
+            };
+        } else if (!directExport) {
             extras.exportPhase = ^(id enc, unsigned phase) {
                 encode_helper(v, enc, metal4, phase ? Helper::Extra : Helper::Export, color, depth, motion,
                               phase ? slot.extraOutput : output, ui);
@@ -1035,8 +1128,9 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             slot.extraInUse = true;
             slot.extraTicket = ticket;
             state.inFlightExtraTickets[ticket] = {view, v.activeSlot};
-            const double stepSec = std::clamp(v.emaDeltaSec / 3.0, 1.0 / 360.0, 1.0 / 30.0);
-            while (state.pendingExtras.size() >= 3) {
+            const double stepSec = std::clamp((v.pacedDeltaSec / 3.0) * kPacingHeadroom * v.stallScale,
+                                              1.0 / 360.0, 1.0 / 30.0);
+            while (state.pendingExtras.size() >= kFrameSlots - 1u) {
                 const uint64_t dropped = state.pendingExtras.front().ticket;
                 state.pendingExtras.pop_front();
                 release_slot_ticket_locked(state, dropped);
@@ -1050,12 +1144,14 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         if (priming) {
             ++status.primed;
             status.active = 0;
+            g_anr3xActive.store(0, std::memory_order_release);
             snprintf(status.reason, sizeof status.reason, "ANR: history primed; MetalFX presents first/reset frame");
             publish();
             return 2;
         }
 
         status.active = 1;
+        g_anr3xActive.store((want3x && encodedExtra) ? 1 : 0, std::memory_order_release);
         if (selMode == 2 && !isV2) {
             snprintf(status.reason, sizeof status.reason, "ANR V.B14 runtime only supports 2x; prepare V.B20 for 3x");
         } else {
@@ -1112,6 +1208,19 @@ void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented) {
     }
 }
 
+void fsr4_anr_report_present_stall(void *device, double stallSeconds) {
+    if (!device || !(stallSeconds > 0.0015)) return;
+    auto &state = live_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const uintptr_t devKey = (uintptr_t)device;
+    const double drop = std::clamp((stallSeconds - 0.0015) * 25.0, 0.04, 0.35);
+    for (auto &entry : state.views) {
+        if (entry.first.first == devKey && entry.second) {
+            entry.second->stallScale = std::max(0.55, entry.second->stallScale - drop);
+        }
+    }
+}
+
 void fsr4_anr_invalidate_owner(void *device, void *owner) {
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -1145,6 +1254,7 @@ extern "C" void fsr4_anr_mode_changed(int mode) {
     status.multiplier = mode == 2 ? 3u : (mode == 1 ? 2u : 1u);
     clear_pending_extras_locked(state);
 
+    if (mode != 2) g_anr3xActive.store(0, std::memory_order_release);
     // Switching live between ANR 2x and ANR 3x keeps V.B20 views/pipelines warm (zero hitch).
     if (wasAnr != wantAnr) {
         status.active = 0;
@@ -1161,7 +1271,7 @@ extern "C" void fsr4_anr_mode_changed(int mode) {
                        : mode == 1 ? "ANR 2x selected; waiting for an accepted frame"
                                    : "MetalFX selected; original native encode");
     state.lastPublish = {};
-    publish();
+    publish(true);
 }
 
 void fsr4_anr_publish_passthrough(void) {
@@ -1172,8 +1282,13 @@ void fsr4_anr_publish_passthrough(void) {
     state.status.selectedAnr = 0;
     state.status.multiplier = 1u;
     state.status.active = 0;
+    g_anr3xActive.store(0, std::memory_order_release);
     snprintf(state.status.reason, sizeof state.status.reason, "MetalFX selected; original native encode");
-    publish();
+    publish(true);
+}
+
+extern "C" int fsr4_anr_is_3x_active(void) {
+    return g_anr3xActive.load(std::memory_order_acquire);
 }
 
 void fsr4_anr_set_inactive(const char *why) {

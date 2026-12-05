@@ -29,7 +29,7 @@ endef
 
 all: $(BINDIR)/fsr4mac $(BINDIR)/gen_testcase $(BINDIR)/compare $(BINDIR)/bilin $(BINDIR)/bin2png
 
-test: test-input test-settings test-fsr411-math test-installer test-fsr411-layout test-fsr411-cache test-fsr411-mpp-policy test-fsr412-options test-fsr412-neural-tiles test-fsr41x-rg test-fsr4-panel-settings test-netal-input test-anr-input build/tests/backend_policy_test
+test: test-input test-settings test-fsr411-math test-installer test-fsr411-layout test-fsr411-cache test-fsr411-mpp-policy test-fsr412-options test-fsr412-neural-tiles test-fsr41x-rg test-fsr4-panel-settings test-fsr4-display-settings test-fsr4-display-hook test-netal-input test-anr-input build/tests/backend_policy_test
 	build/tests/backend_policy_test
 	python3 -m unittest discover -s tests -t . -p 'test_*.py'
 
@@ -42,6 +42,17 @@ $(eval $(call compile_cpp,build/tests/fsr41x_reduced_grid_test,tests/fsr412/fsr4
 $(eval $(call compile_cpp,build/tests/fsr411_mpp_policy_test,tests/fsr411/fsr411_mpp_policy_test.cpp,src/fsr41x/fsr411_mpp_policy.h src/fsr41x/fsr411_model.h,-Wextra -Werror))
 $(eval $(call compile_cpp,build/tests/netal_input_test,tests/netal/netal_input_test.cpp,src/netal/netal_live.h src/live/fsr4_live.h src/common/fsr4_input.h,-Wextra -Werror))
 $(eval $(call compile_cpp,build/tests/anr_input_test,tests/anr/anr_input_test.cpp,src/anr/anr_live.h,-Wextra -Werror))
+$(eval $(call compile_cpp,build/tests/fsr4_display_settings_test,tests/core/fsr4_display_settings_test.cpp,src/common/fsr4_display_settings.h,-Wextra -Werror))
+
+build/tests/fsr4_display_hook_test: tests/core/fsr4_display_hook_test.mm hook/fsr4_display_hook.mm src/common/fsr4_display_settings.h Makefile
+	mkdir -p build/tests
+	$(CXX) $(CXXFLAGS) -Wextra -Werror -fobjc-arc tests/core/fsr4_display_hook_test.mm hook/fsr4_display_hook.mm $(FRAMEWORKS) -framework QuartzCore -framework CoreGraphics -Wl,-U,_fsr4_anr_in_extra_present -Wl,-U,_fsr4_anr_is_3x_active -o $@
+
+test-fsr4-display-settings: build/tests/fsr4_display_settings_test
+	$<
+
+test-fsr4-display-hook: build/tests/fsr4_display_hook_test
+	$<
 
 test-input: build/tests/input_contract_test
 	$<
@@ -210,7 +221,7 @@ test-fsr411-cadence: build/tests/fsr411_lossy_cadence_test
 	build/tests/fsr411_lossy_cadence_test "$(CURDIR)" --compile --inflight
 	build/tests/fsr411_lossy_cadence_test "$(CURDIR)" --compile --inflight --mtl4
 
-dist/crossover/libfsr4hook.dylib: src/common/fsr4_fg_settings.h tools/crossover/crossover_fsr4.py hook/fsr4_metalfx.m src/live/fsr4_live.mm src/live/fsr4_panel.mm src/live/fsr4_live.h src/common/fsr4_device.h src/common/fsr4_backend.h src/fsr402/fsr4_provider.h src/fsr402/pass0_weights.h src/fsr402/i8mpp_host.h src/fsr41x/fsr411_live.mm src/live/fsr411_capture_io.h src/fsr41x/fsr412_live.mm src/live/fsr4_live_common.h src/fsr41x/fsr412_runtime.h src/netal/netal_live.h src/netal/netal_live.mm tools/netal/netal_integration.py third_party/netal/source_manifest.json src/anr/anr_runtime.h src/anr/anr_runtime.mm src/anr/anr_live.h src/anr/anr_live.mm src/anr/anr_helpers.metal hook/anr_metalfx.mm $(FSR41_RUNTIME_HEADERS) Makefile
+dist/crossover/libfsr4hook.dylib: src/common/fsr4_fg_settings.h src/common/fsr4_display_settings.h tools/crossover/crossover_fsr4.py hook/fsr4_metalfx.m hook/fsr4_display_hook.mm src/live/fsr4_live.mm src/live/fsr4_panel.mm src/live/fsr4_live.h src/common/fsr4_device.h src/common/fsr4_backend.h src/fsr402/fsr4_provider.h src/fsr402/pass0_weights.h src/fsr402/i8mpp_host.h src/fsr41x/fsr411_live.mm src/live/fsr411_capture_io.h src/fsr41x/fsr412_live.mm src/live/fsr4_live_common.h src/fsr41x/fsr412_runtime.h src/netal/netal_live.h src/netal/netal_live.mm tools/netal/netal_integration.py third_party/netal/source_manifest.json src/anr/anr_runtime.h src/anr/anr_runtime.mm src/anr/anr_live.h src/anr/anr_live.mm src/anr/anr_helpers.metal hook/anr_metalfx.mm $(FSR41_RUNTIME_HEADERS) Makefile
 	python3 -c 'import sys; sys.path.insert(0, "tools/crossover"); import crossover_fsr4 as c; c.build_hook(c.DIST / "hook.log")'
 
 dist/crossover/fsr411_live_regions_test: tests/fsr411/fsr411_live_regions_test.mm src/live/fsr4_live.h src/common/fsr4_input.h dist/crossover/libfsr4hook.dylib Makefile

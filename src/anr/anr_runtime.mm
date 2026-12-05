@@ -150,10 +150,12 @@ struct Stage {
     bool hasExternalImage = false;
 };
 
+constexpr unsigned kFrameSlots = 8;
+
 // Plans reference the same per-slot stages (and parity argument caches), but
 // barrier placement and scratch lifetimes belong to the execution plan.
 struct Dispatch {
-    std::array<Stage *, 4> slots;
+    std::array<Stage *, kFrameSlots> slots;
     size_t wave = 0;
     bool needsBarrier = true;
 };
@@ -349,9 +351,9 @@ struct Runtime::Impl {
     std::vector<std::pair<unsigned, unsigned>> bufferSwaps;
     std::vector<std::pair<std::string, std::string>> textureSwaps;
 
-    id<MTLBuffer> frameBuffers[4] = {};
-    id<MTLResidencySet> borrowedSets[4] = {};
-    std::array<uintptr_t, 5> borrowedKeys[4] = {};
+    id<MTLBuffer> frameBuffers[kFrameSlots] = {};
+    id<MTLResidencySet> borrowedSets[kFrameSlots] = {};
+    std::array<uintptr_t, 5> borrowedKeys[kFrameSlots] = {};
     id<MTLResidencySet> residency = nil;
     id<MTLBuffer> empty = nil;
     id<MTLSamplerState> sampler = nil;
@@ -359,7 +361,7 @@ struct Runtime::Impl {
     std::vector<id<MTLBuffer>> buffers;
     std::map<std::string, InternalTexture> internalTextures;
     std::map<std::string, Kernel> kernels;
-    std::map<std::string, std::vector<Stage>> stages[4];
+    std::map<std::string, std::vector<Stage>> stages[kFrameSlots];
     std::map<std::string, Plan> plans, combinedPlans;
     std::vector<id<MTLResource>> staticMetal3ReadResources;
     std::vector<id<MTLResource>> staticMetal3RWResources;
@@ -754,7 +756,7 @@ struct Runtime::Impl {
         encoding = Encoding::PQ10;
 
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = 1600;
+        rd.initialCapacity = 3200;
         NSError *metalError = nil;
         residency = [device newResidencySetWithDescriptor:rd error:&metalError];
         if (!residency) return fail(error, "ANR residency: " + utf8(metalError.localizedDescription));
@@ -788,7 +790,7 @@ struct Runtime::Impl {
                 persistentBuffers.push_back(index);
             }
         }
-        for (unsigned slot = 0; slot < 4; ++slot) {
+        for (unsigned slot = 0; slot < kFrameSlots; ++slot) {
             frameBuffers[slot] = alloc_shared(204);
             if (!add_resident(frameBuffers[slot], error)) return false;
             MTLResidencySetDescriptor *bd = [MTLResidencySetDescriptor new];
@@ -863,7 +865,7 @@ struct Runtime::Impl {
             kernels.emplace(utf8(key), std::move(kernel));
         }
 
-        for (unsigned slot = 0; slot < 4; ++slot) {
+        for (unsigned slot = 0; slot < kFrameSlots; ++slot) {
             for (NSString *key in stageRecords) {
                 if (!stage_wanted(key, phaseMode)) continue;
                 auto &slotStages = stages[slot][utf8(key)];
@@ -932,7 +934,7 @@ struct Runtime::Impl {
             bufferSwaps.emplace_back([pair[0] unsignedIntValue], [pair[1] unsignedIntValue]);
         }
         for (id<MTLBuffer> b : buffers) staticMetal3RWResources.push_back(b);
-        for (unsigned slot = 0; slot < 4; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
+        for (unsigned slot = 0; slot < kFrameSlots; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
         staticMetal3ReadResources.push_back(empty);
 
         build_plan_refs();
@@ -946,7 +948,7 @@ struct Runtime::Impl {
             Plan &plan = plans[name];
             for (size_t i = 0; i < group.size(); ++i) {
                 Dispatch dispatch;
-                for (unsigned slot = 0; slot < 4; ++slot) dispatch.slots[slot] = &stages[slot].at(name)[i];
+                for (unsigned slot = 0; slot < kFrameSlots; ++slot) dispatch.slots[slot] = &stages[slot].at(name)[i];
                 plan.push_back(dispatch);
             }
         }
@@ -1168,7 +1170,7 @@ struct Runtime::Impl {
         }
 
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = 1600;
+        rd.initialCapacity = 3200;
         NSError *metalError = nil;
         residency = [device newResidencySetWithDescriptor:rd error:&metalError];
         if (!residency) return fail(error, "ANR residency: " + utf8(metalError.localizedDescription));
@@ -1235,7 +1237,7 @@ struct Runtime::Impl {
             }
         }
 
-        for (unsigned slot = 0; slot < 4; ++slot) {
+        for (unsigned slot = 0; slot < kFrameSlots; ++slot) {
             frameBuffers[slot] = alloc_shared(204);
             if (!add_resident(frameBuffers[slot], error)) return false;
             MTLResidencySetDescriptor *bd = [MTLResidencySetDescriptor new];
@@ -1387,7 +1389,7 @@ struct Runtime::Impl {
         }
 
         // Build per-slot stages with resolved dispatch sizes and packed uniform blocks.
-        for (unsigned slot = 0; slot < 4; ++slot) {
+        for (unsigned slot = 0; slot < kFrameSlots; ++slot) {
             for (NSString *key in stageRecords) {
                 if (!stage_wanted(key, phaseMode)) continue;
                 auto &slotStages = stages[slot][utf8(key)];
@@ -1567,7 +1569,7 @@ struct Runtime::Impl {
             if (isWeightBuffer[i]) staticMetal3ReadResources.push_back(buffers[i]);
             else staticMetal3RWResources.push_back(buffers[i]);
         }
-        for (unsigned slot = 0; slot < 4; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
+        for (unsigned slot = 0; slot < kFrameSlots; ++slot) staticMetal3ReadResources.push_back(frameBuffers[slot]);
         staticMetal3ReadResources.push_back(empty);
 
         const char *devBar = getenv("FSR4_ANR_DEVICE_BARRIER");
@@ -1809,7 +1811,7 @@ void Runtime::set_coalesced(bool enabled) {
 }
 
 void Runtime::set_frame_slot(unsigned slot) {
-    impl->frameSlot = slot % 4;
+    impl->frameSlot = slot % kFrameSlots;
 }
 
 bool Runtime::reset_history(id command, bool metal4, std::string &error) {

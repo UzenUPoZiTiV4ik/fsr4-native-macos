@@ -125,23 +125,22 @@ int main(int argc,char **argv){@autoreleasepool{try{
     need(fsr4_anr_is_selected(),"saved ANR preference did not override native environment");
     encode();fsr4_anr_get_status(&s);need(s.primed==2,"fallback did not reset ANR history");
     encode();fsr4_anr_get_status(&s);need(s.generated==2,"ANR did not resume after fallback");
-    // Queue three frames without waiting. Their CPU descriptor/constants
-    // must not overwrite one another while the GPU is still working.
+    // Queue six frames without waiting (exercises the 8-slot ring beyond the old 4-slot limit).
     const bool pipelined=getenv("ANR_TEST_SEQUENTIAL")==nullptr;
-    if(!pipelined){for(unsigned i=0;i<3;++i)encode();}
+    if(!pipelined){for(unsigned i=0;i<6;++i)encode();}
     else if(metal4){
-        id<MTL4CommandBuffer> pending[3]={};id<MTL4CommandAllocator> allocators[3]={};
-        for(unsigned i=0;i<3;++i){pending[i]=[device newCommandBuffer];allocators[i]=[device newCommandAllocator];
+        id<MTL4CommandBuffer> pending[6]={};id<MTL4CommandAllocator> allocators[6]={};
+        for(unsigned i=0;i<6;++i){pending[i]=[device newCommandBuffer];allocators[i]=[device newCommandAllocator];
             [pending[i] beginCommandBufferWithAllocator:allocators[i]];
             [(id<MTL4FXFrameInterpolator>)fg encodeToCommandBuffer:pending[i]];[pending[i] endCommandBuffer];}
-        [q4 commit:pending count:3];[q4 signalEvent:event value:++token];
+        [q4 commit:pending count:6];[q4 signalEvent:event value:++token];
         need([event waitUntilSignaledValue:token timeoutMS:20000],"pipelined GPU timeout");
     }else{
-        id<MTLCommandBuffer> pending[3]={};
-        for(unsigned i=0;i<3;++i){pending[i]=[q commandBuffer];[(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:pending[i]];[pending[i] commit];}
-        [pending[2] waitUntilCompleted];for(auto cb:pending)need(cb.status==MTLCommandBufferStatusCompleted,"pipelined GPU failure");
+        id<MTLCommandBuffer> pending[6]={};
+        for(unsigned i=0;i<6;++i){pending[i]=[q commandBuffer];[(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:pending[i]];[pending[i] commit];}
+        [pending[5] waitUntilCompleted];for(auto cb:pending)need(cb.status==MTLCommandBufferStatusCompleted,"pipelined GPU failure");
     }
-    fsr4_anr_get_status(&s);need(s.generated==5,"pipelined frames fell back or overwrote a slot");
+    fsr4_anr_get_status(&s);need(s.generated==8,"pipelined frames fell back or overwrote a slot");
     auto readback=[device newBufferWithLength:size_t(w)*h*bpp options:MTLResourceStorageModeShared];
     auto readOutput=[&]{
     if(metal4){auto cb=[device newCommandBuffer];[allocator reset];[cb beginCommandBufferWithAllocator:allocator];
@@ -173,7 +172,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     need(meanDiff<2.5,"stationary source-frame quality regressed");
     // A flag without an optional UI texture is not a precomposited input.
     base.uiTextureComposited=YES;encode();fsr4_anr_get_status(&s);
-    need(s.generated==6&&s.active&&s.uiMode==FSR4_ANR_UI_NONE,"UI flag without texture rejected ANR");
+    need(s.generated==9&&s.active&&s.uiMode==FSR4_ANR_UI_NONE,"UI flag without texture rejected ANR");
     auto ui=texture(device,w,h,colorFormat);need(ui!=nil,"UI texture allocation failed");
     std::vector<uint8_t> composite(color.size()*bpp);memcpy(composite.data(),inputBytes,composite.size());
     auto inHud=[](unsigned x,unsigned y){return x>=31&&x<159&&y>=29&&y<93;};
@@ -185,7 +184,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     }
     [ui replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:composite.data() bytesPerRow:w*bpp];
     base.uiTexture=ui;encode();fsr4_anr_get_status(&s);
-    need(s.generated==7&&s.active&&s.uiComposited==1&&s.uiMode==FSR4_ANR_UI_PRECOMPOSITED,"precomposited UI did not replace MetalFX");
+    need(s.generated==10&&s.active&&s.uiComposited==1&&s.uiMode==FSR4_ANR_UI_PRECOMPOSITED,"precomposited UI did not replace MetalFX");
     readOutput();unsigned hudPixels=0;
     const uint32_t rgbMask=testSdr?0x00ffffffu:0x3fffffffu;
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)if(inHud(x,y)){
@@ -207,7 +206,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     auto separate=texture(device,w,h,colorFormat);
     [separate replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:overlay.data() bytesPerRow:w*bpp];
     base.uiTexture=separate;base.uiTextureComposited=NO;encode();fsr4_anr_get_status(&s);
-    need(s.generated==8&&s.active&&s.uiOverlay==1&&s.uiMode==FSR4_ANR_UI_OVERLAY,"premultiplied UI did not replace MetalFX");
+    need(s.generated==11&&s.active&&s.uiOverlay==1&&s.uiMode==FSR4_ANR_UI_OVERLAY,"premultiplied UI did not replace MetalFX");
     readOutput();
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)if(inHud(x,y)){
         const size_t offset=(size_t(y)*w+x)*bpp;
@@ -227,7 +226,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
         id<MTLCommandBuffer> pending[3]={};for(unsigned i=0;i<3;++i){configureUI(i);pending[i]=[q commandBuffer];[(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:pending[i]];[pending[i] commit];}
         [pending[2] waitUntilCompleted];for(auto cb:pending)need(cb.status==MTLCommandBufferStatusCompleted,"queued UI GPU failure");
     }
-    fsr4_anr_get_status(&s);need(s.generated==11&&s.uiComposited==3&&s.uiOverlay==2,"queued UI lost a frame/mode");
+    fsr4_anr_get_status(&s);need(s.generated==14&&s.uiComposited==3&&s.uiOverlay==2,"queued UI lost a frame/mode");
     need(s.uiSamples>0&&s.uiOpaque<=s.uiChanged&&s.uiOpacitySum<=4096u*s.uiSamples,"completed UI statistics invalid");
     readOutput();
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)if(inHud(x,y)){

@@ -16,6 +16,7 @@
 #include <cmath>
 #include <mach-o/dyld.h>
 #include "../../src/common/fsr4_fg_settings.h"
+#include "../../src/common/fsr4_display_settings.h"
 #include "../../src/live/fsr4_live.h"
 
 struct Status {
@@ -306,6 +307,52 @@ static bool write_frame_generation(fsr4_fg::Mode mode) {
     return !path.empty() && fsr4_fg::write_settings(path, mode);
 }
 
+static double panel_display_refresh_hz() {
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    if (screen && [screen respondsToSelector:@selector(maximumFramesPerSecond)]) {
+        const NSInteger maxFps = screen.maximumFramesPerSecond;
+        if (maxFps >= 30 && maxFps <= 480) return (double)maxFps;
+    }
+    return 60.0;
+}
+
+static fsr4_display::Settings read_display_settings() {
+    fsr4_display::Settings s;
+    if (const char *e = getenv("FSR4_VSYNC")) fsr4_display::parse_vsync(e, s.vsync);
+    if (const char *e = getenv("FSR4_FPS_LIMIT")) fsr4_display::parse_fps_limit(e, s.fpsLimit);
+    if (const char *e = getenv("FSR4_ANISO")) fsr4_display::parse_anisotropy(e, s.anisotropy);
+    auto path = fsr4_display::settings_path(g_root.c_str(), getenv("FSR4_DISPLAY_SETTINGS"));
+    if (!path.empty()) {
+        auto saved = fsr4_display::read_settings(path);
+        if (saved.valid) return saved;
+    }
+    return s;
+}
+
+static bool write_display_settings(fsr4_display::VSyncMode vsync, int fpsLimit, int anisotropy) {
+    auto path = fsr4_display::settings_path(g_root.c_str(), getenv("FSR4_DISPLAY_SETTINGS"));
+    return !path.empty() && fsr4_display::write_settings(path, vsync, fpsLimit, anisotropy);
+}
+
+static NSInteger fps_segment_for_limit(int fps) {
+    if (fps == fsr4_display::kFpsOff) return 0;
+    if (fps == fsr4_display::kFpsAutoVrr) return 1;
+    if (fps == 60) return 2;
+    if (fps == 90) return 3;
+    if (fps == 120) return 4;
+    return -1;
+}
+
+static int fps_limit_for_segment(NSInteger seg) {
+    switch (seg) {
+        case 1: return fsr4_display::kFpsAutoVrr;
+        case 2: return 60;
+        case 3: return 90;
+        case 4: return 120;
+        default: return fsr4_display::kFpsOff;
+    }
+}
+
 static NSString *capture_status_stamp() {
     struct stat st = {};
     if (stat(dist_path("capture-status.conf").c_str(), &st) != 0) return @"";
@@ -326,8 +373,11 @@ static bool write_capture_request(NSString **reason) {
 @interface PanelApp : NSObject <NSApplicationDelegate>
 @property(nonatomic, strong) NSPanel *panel;
 @property(nonatomic, strong) NSTextField *status, *res, *frame, *sharpVal, *fixVal, *fgStatus, *fgWarning;
-@property(nonatomic, strong) NSSegmentedControl *frameGeneration;
-@property(nonatomic, strong) NSString *fgSettingsError;
+@property(nonatomic, strong) NSTextField *displayStatus, *vrrHint;
+@property(nonatomic, strong) NSSegmentedControl *frameGeneration, *vsyncControl, *fpsLimitControl;
+@property(nonatomic, strong) NSButton *aniso16;
+@property(nonatomic, strong) NSString *fgSettingsError, *displaySettingsError;
+@property(nonatomic) int savedFpsLimit;
 @property(nonatomic, strong) NSSlider *slider, *fixStrength;
 @property(nonatomic, strong) NSButton *rcas, *pixelFix;
 @property(nonatomic, strong, getter=experimentalLook) NSButton *newLook;
@@ -390,7 +440,7 @@ static void title_color(NSButton *button, NSColor *color) {
 }
 
 - (void)build {
-    const CGFloat W = 660, H = 662;
+    const CGFloat W = 660, H = 776;
     NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
                      | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskHUDWindow;
     NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(40, 80, W, H)
@@ -414,8 +464,10 @@ static void title_color(NSButton *button, NSColor *color) {
     self.status = label(@"", 12, y, W - 24, NO); [v addSubview:self.status]; y -= 20;
     self.res = label(@"", 12, y, W - 24, NO); [v addSubview:self.res]; y -= 20;
     self.frame = label(@"", 12, y, W - 24, NO); [v addSubview:self.frame]; y -= 20;
-    self.fgStatus = label(@"FG: no data", 12, y, W - 24, NO); [v addSubview:self.fgStatus]; y -= 30;
+    self.fgStatus = label(@"FG: no data", 12, y, W - 24, NO); [v addSubview:self.fgStatus]; y -= 20;
     self.fgStatus.accessibilityLabel = @"Frame generation status";
+    self.displayStatus = label(@"Display: detecting...", 12, y, W - 24, NO); [v addSubview:self.displayStatus]; y -= 30;
+    self.displayStatus.accessibilityLabel = @"Display sync and FPS limit status";
     [v addSubview:label(@"Frame generation", 12, y, 180, YES)];
     self.frameGeneration = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(202, y - 4, W - 214, 26)];
     self.frameGeneration.segmentCount = 3;
@@ -432,7 +484,51 @@ static void title_color(NSButton *button, NSColor *color) {
     self.fgWarning.font = [NSFont systemFontOfSize:11];
     self.fgWarning.textColor = NSColor.systemOrangeColor;
     self.fgWarning.accessibilityLabel = @"Experimental frame generation";
-    [v addSubview:self.fgWarning]; y -= 34;
+    [v addSubview:self.fgWarning]; y -= 32;
+
+    [v addSubview:label(@"VSync", 12, y, 180, YES)];
+    self.vsyncControl = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(202, y - 4, W - 214, 26)];
+    self.vsyncControl.segmentCount = 3;
+    self.vsyncControl.segmentDistribution = NSSegmentDistributionFillEqually;
+    [self.vsyncControl setLabel:@"Game" forSegment:0];
+    [self.vsyncControl setLabel:@"Force On" forSegment:1];
+    [self.vsyncControl setLabel:@"Force Off" forSegment:2];
+    self.vsyncControl.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    self.vsyncControl.target = self; self.vsyncControl.action = @selector(displaySettingsChanged:);
+    self.vsyncControl.accessibilityLabel = @"VSync override";
+    self.vsyncControl.toolTip = @"Force On enables macOS VSync (and ProMotion / FreeSync VRR) even when DLSS FG disables VSync in-game. "
+                                @"Force Off disables VSync for uncapped FPS.";
+    [v addSubview:self.vsyncControl]; y -= 32;
+
+    [v addSubview:label(@"FPS limit", 12, y, 180, YES)];
+    self.fpsLimitControl = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(202, y - 4, W - 214, 26)];
+    self.fpsLimitControl.segmentCount = 5;
+    self.fpsLimitControl.segmentDistribution = NSSegmentDistributionFillEqually;
+    [self.fpsLimitControl setLabel:@"Off" forSegment:0];
+    [self.fpsLimitControl setLabel:@"Auto VRR" forSegment:1];
+    [self.fpsLimitControl setLabel:@"60" forSegment:2];
+    [self.fpsLimitControl setLabel:@"90" forSegment:3];
+    [self.fpsLimitControl setLabel:@"120" forSegment:4];
+    self.fpsLimitControl.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    self.fpsLimitControl.target = self; self.fpsLimitControl.action = @selector(displaySettingsChanged:);
+    self.fpsLimitControl.accessibilityLabel = @"FPS limit";
+    self.fpsLimitControl.toolTip = @"Auto VRR caps FPS just below your display refresh rate (e.g. 116 on 120 Hz ProMotion, "
+                                   @"138 on 144 Hz FreeSync, 58 on 60 Hz) and turns on VSync for smooth tear-free frames with low lag. "
+                                   @"Works with 1x, 2x, and 3x FG.";
+    [v addSubview:self.fpsLimitControl]; y -= 30;
+
+    self.aniso16 = [NSButton checkboxWithTitle:@"Force 16x anisotropic filtering" target:self action:@selector(displaySettingsChanged:)];
+    self.aniso16.frame = NSMakeRect(12, y, 246, 20);
+    title_color(self.aniso16, NSColor.whiteColor);
+    self.aniso16.toolTip = @"Boosts 3D mipmapped texture samplers to 16x anisotropic filtering for sharper distant floors and roads. "
+                           @"Applies to newly created samplers (or after restart).";
+    [v addSubview:self.aniso16];
+    self.vrrHint = label(@"", 268, y + 1, W - 280, NO);
+    self.vrrHint.font = [NSFont systemFontOfSize:11];
+    self.vrrHint.textColor = NSColor.lightGrayColor;
+    self.vrrHint.alignment = NSTextAlignmentRight;
+    self.vrrHint.accessibilityLabel = @"Display sync hint";
+    [v addSubview:self.vrrHint]; y -= 34;
 
     float sharp, strength; bool rc, fix; int profile;
     read_settings(sharp, rc, profile, fix, strength);
@@ -612,6 +708,74 @@ static void title_color(NSButton *button, NSColor *color) {
     [self refresh];
 }
 
+- (void)displaySettingsChanged:(id)sender {
+    auto cur = read_display_settings();
+    if (sender == self.vsyncControl) {
+        const NSInteger seg = self.vsyncControl.selectedSegment;
+        cur.vsync = seg == 1 ? fsr4_display::VSyncMode::ForceOn
+                  : seg == 2 ? fsr4_display::VSyncMode::ForceOff
+                             : fsr4_display::VSyncMode::Game;
+    } else if (sender == self.fpsLimitControl) {
+        cur.fpsLimit = fps_limit_for_segment(self.fpsLimitControl.selectedSegment);
+    } else if (sender == self.aniso16) {
+        cur.anisotropy = self.aniso16.state == NSControlStateValueOn ? 16 : 0;
+    }
+    self.displaySettingsError = write_display_settings(cur.vsync, cur.fpsLimit, cur.anisotropy)
+        ? nil : @"Could not save display settings.";
+    [self refresh];
+}
+
+- (void)refreshDisplay {
+    const auto s = read_display_settings();
+    self.savedFpsLimit = s.fpsLimit;
+    const bool editable = !fsr4_display::settings_path(g_root.c_str(), getenv("FSR4_DISPLAY_SETTINGS")).empty();
+    self.vsyncControl.selectedSegment = s.vsync == fsr4_display::VSyncMode::ForceOn ? 1
+                                      : s.vsync == fsr4_display::VSyncMode::ForceOff ? 2 : 0;
+    self.vsyncControl.enabled = editable;
+    self.fpsLimitControl.selectedSegment = fps_segment_for_limit(s.fpsLimit);
+    self.fpsLimitControl.enabled = editable;
+    self.aniso16.state = s.anisotropy >= 16 ? NSControlStateValueOn : NSControlStateValueOff;
+    self.aniso16.enabled = editable;
+    title_color(self.aniso16, editable ? NSColor.whiteColor : NSColor.grayColor);
+
+    auto ds = read_kv(dist_path("display-status.conf"));
+    const double age = ds.empty() ? 1e9 : (double)time(NULL) - atof(ds["t"].c_str());
+    double hz = panel_display_refresh_hz();
+    if (!ds.empty() && age <= 5.0 && atof(ds["hz"].c_str()) >= 30.0) hz = atof(ds["hz"].c_str());
+    const auto effSync = fsr4_display::effective_vsync(s.vsync, s.fpsLimit);
+    const int effCap = fsr4_display::effective_fps_cap(s.fpsLimit, hz);
+    const char *syncText = effSync == fsr4_display::VSyncMode::ForceOn ? "VSync On"
+                         : effSync == fsr4_display::VSyncMode::ForceOff ? "VSync Off" : "VSync Game";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    [parts addObject:[NSString stringWithFormat:@"%.0f Hz", hz]];
+    [parts addObject:[NSString stringWithUTF8String:syncText]];
+    if (s.fpsLimit == fsr4_display::kFpsAutoVrr) {
+        [parts addObject:[NSString stringWithFormat:@"Auto VRR (%d fps)", effCap]];
+    } else if (effCap > 0) {
+        [parts addObject:[NSString stringWithFormat:@"Cap %d fps", effCap]];
+    } else {
+        [parts addObject:@"Uncapped"];
+    }
+    if (s.anisotropy > 0) [parts addObject:[NSString stringWithFormat:@"%dx AF", s.anisotropy]];
+    if (!ds.empty() && age <= 3.0 && atof(ds["measured_fps"].c_str()) > 1.0) {
+        [parts addObject:[NSString stringWithFormat:@"live %.0f fps", atof(ds["measured_fps"].c_str())]];
+    }
+    self.displayStatus.stringValue = [NSString stringWithFormat:@"Display: %@", [parts componentsJoinedByString:@" · "]];
+    if (self.displaySettingsError) {
+        self.vrrHint.stringValue = self.displaySettingsError;
+        self.vrrHint.textColor = NSColor.systemRedColor;
+    } else if (s.fpsLimit == fsr4_display::kFpsAutoVrr) {
+        self.vrrHint.stringValue = [NSString stringWithFormat:@"ProMotion/FreeSync target: %d fps (%s)", effCap, syncText];
+        self.vrrHint.textColor = NSColor.lightGrayColor;
+    } else if (effCap > 0 && fps_segment_for_limit(s.fpsLimit) < 0) {
+        self.vrrHint.stringValue = [NSString stringWithFormat:@"Custom FPS limit: %d fps", effCap];
+        self.vrrHint.textColor = NSColor.lightGrayColor;
+    } else {
+        self.vrrHint.stringValue = @"Live VSync & FPS pacing (no game restart)";
+        self.vrrHint.textColor = NSColor.lightGrayColor;
+    }
+}
+
 - (void)refreshFrameGeneration {
     auto fg = read_kv(dist_path("fg-status.conf"));
     const auto requested = read_frame_generation();
@@ -692,6 +856,7 @@ static void title_color(NSButton *button, NSColor *color) {
 
 - (void)refresh {
     [self refreshFrameGeneration];
+    [self refreshDisplay];
     Status st = read_status();
     const double age = st.ok ? (double)time(NULL) - st.t : 1e9;
     if (!st.ok)

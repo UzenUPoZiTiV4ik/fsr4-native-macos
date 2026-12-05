@@ -24,6 +24,7 @@ extern int fsr4_encode_live_frame_v2(const Fsr4LiveFrameV2 *) __attribute__((wea
 extern int fsr4_encode_live_frame_with_fence_v2(const Fsr4LiveFrameV2 *, void *) __attribute__((weak_import));
 extern void fsr4_invalidate_live_owner(void *, void *) __attribute__((weak_import));
 extern void fsr4_release_live_owner(void *, void *) __attribute__((weak_import));
+extern void fsr4_display_attach_device(void *) __attribute__((weak_import));
 
 @interface Fsr4OwnerLifetime : NSObject {
 @public int flags[4]; SEL offsets[8]; SEL depthReversedSel; BOOL hasFence,replaced; IMP original;
@@ -82,6 +83,7 @@ static int desc_flag(id desc, SEL sel) {
 
 static void remember_flags(id scaler, id desc, id<MTLDevice> device) {
     if (!scaler) return;
+    if (fsr4_display_attach_device && device) fsr4_display_attach_device((__bridge void *)device);
     Fsr4OwnerLifetime *lifetime = [Fsr4OwnerLifetime new];
     lifetime.device = device;
     lifetime.owner = (__bridge void *)scaler;

@@ -205,25 +205,25 @@ kernel void anr_ui_fit(constant AnrConvert &p [[buffer(0)]], device const uint *
     tiles[index].confidence = float4(saturate(2.f - rms / floor), 0, 0, 0);
 }
 
-kernel void anr_ui_history(constant AnrConvert &p [[buffer(0)]], device atomic_uint *stats [[buffer(1)]],
-                           device const uint *votes [[buffer(2)]], device const TileFit *tiles [[buffer(3)]],
-                           device uint *history [[buffer(4)]], device half *slopes [[buffer(5)]],
-                           device const uint &cut [[buffer(6)]], texture2d<float, access::read> color [[texture(2)]],
-                           texture2d<float, access::read> ui [[texture(3)]], uint2 pos [[thread_position_in_grid]],
-                           uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+inline float3 ui_history_common(constant AnrConvert &p, device atomic_uint *stats,
+                                device const uint *votes, device const TileFit *tiles,
+                                device uint *history, device half *slopes,
+                                device const uint &cut, texture2d<float, access::read> color,
+                                texture2d<float, access::read> ui, uint2 pos,
+                                uint2 tile, uint lane,
+                                threadgroup uint *oldMask, threadgroup atomic_uint *newMask) {
     uint2 grid = (uint2(p.width, p.height) + 15u) / 16u;
     uint maskBase = 3u * p.width * p.height + 8u * (tile.y * grid.x + tile.x);
-    threadgroup uint oldMask[8];
-    threadgroup atomic_uint newMask[8];
     if (lane < 8u) {
         oldMask[lane] = (p.historyValid & 1u) && !cut ? history[maskBase + lane] : 0u;
         atomic_store_explicit(newMask + lane, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float3 clean = 0.f;
     if (all(pos < uint2(p.width, p.height))) {
         float3 hud = ui_rgba(ui, pos, p).rgb;
         float3 raw = clean_rgb(color, pos, p);
-        float3 clean = matched_clean(raw, hud, votes, p);
+        clean = matched_clean(raw, hud, votes, p);
         uint index = pos.y * p.width + pos.x;
         float floor = noise_threshold(hud, p);
         bool active = finite_rgb(hud) && max_abs(clean - hud) > floor;
@@ -272,6 +272,38 @@ kernel void anr_ui_history(constant AnrConvert &p [[buffer(0)]], device atomic_u
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane < 8u) history[maskBase + lane] = atomic_load_explicit(newMask + lane, memory_order_relaxed);
+    return clean;
+}
+
+kernel void anr_ui_history(constant AnrConvert &p [[buffer(0)]], device atomic_uint *stats [[buffer(1)]],
+                           device const uint *votes [[buffer(2)]], device const TileFit *tiles [[buffer(3)]],
+                           device uint *history [[buffer(4)]], device half *slopes [[buffer(5)]],
+                           device const uint &cut [[buffer(6)]], texture2d<float, access::read> color [[texture(2)]],
+                           texture2d<float, access::read> ui [[texture(3)]], uint2 pos [[thread_position_in_grid]],
+                           uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint oldMask[8];
+    threadgroup atomic_uint newMask[8];
+    ui_history_common(p, stats, votes, tiles, history, slopes, cut, color, ui, pos, tile, lane, oldMask, newMask);
+}
+
+// Fused hudless convert + UI history pass: avoids a duplicate full-screen read of color and ui.
+kernel void anr_ui_history_convert(constant AnrConvert &p [[buffer(0)]], device atomic_uint *stats [[buffer(1)]],
+                                   device const uint *votes [[buffer(2)]], device const TileFit *tiles [[buffer(3)]],
+                                   device uint *history [[buffer(4)]], device half *slopes [[buffer(5)]],
+                                   device const uint &cut [[buffer(6)]], texture2d<float, access::read> color [[texture(2)]],
+                                   texture2d<float, access::read> ui [[texture(3)]],
+                                   texture2d<float, access::write> dest [[texture(4)]],
+                                   uint2 pos [[thread_position_in_grid]], uint2 tile [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint oldMask[8];
+    threadgroup atomic_uint newMask[8];
+    float3 clean = ui_history_common(p, stats, votes, tiles, history, slopes, cut, color, ui, pos, tile, lane, oldMask, newMask);
+    if (all(pos < uint2(p.width, p.height))) {
+        if (!(p.encoding & 8u) && (p.encoding & 3u) != 2u) {
+            clean = pq_encode((p.encoding & 3u) == 1u ? srgb_decode(clean) : clean, p.whiteNits);
+        }
+        dest.write(float4(clean, 1), pos);
+    }
 }
 
 kernel void anr_export(constant AnrConvert &p [[buffer(0)]], device const uint *votes [[buffer(2)]],
@@ -283,30 +315,58 @@ kernel void anr_export(constant AnrConvert &p [[buffer(0)]], device const uint *
     if (any(pos >= uint2(p.width, p.height))) return;
     uint enc = p.encoding & 3u;
     uint mode = p.uiMode & 255u;
-    float3 rgb = generated.read(pos).rgb;
-    if (!(p.encoding & 8u) && enc != 2u) {
-        rgb = pq_decode(rgb, p.whiteNits);
-        if (enc == 1u) rgb = srgb_encode(rgb);
-    }
-    if (cut) rgb = clean_rgb(color, pos, p);
-    if (mode) {
-        float4 hud = ui_rgba(ui, pos, p);
-        if (finite_rgb(hud.rgb)) {
-            if (mode == 2u) {
-                float slope = float(slopes[pos.y * p.width + pos.x]);
-                if (cut) rgb = hud.rgb;
-                else if (slope >= 0.f) {
-                    float3 clean = matched_clean(clean_rgb(color, pos, p), hud.rgb, votes, p);
-                    rgb = hud.rgb + slope * (rgb - clean);
-                    if (!finite_rgb(rgb)) rgb = hud.rgb;
+    float3 rgb;
+    if (cut) {
+        if (mode == 2u) {
+            float3 hud = ui_rgba(ui, pos, p).rgb;
+            rgb = finite_rgb(hud) ? hud : clean_rgb(color, pos, p);
+        } else {
+            rgb = clean_rgb(color, pos, p);
+            if (mode == 1u) {
+                float4 hud = ui_rgba(ui, pos, p);
+                if (finite_rgb(hud.rgb) && isfinite(hud.a) && hud.a > 0) {
+                    rgb = hud.rgb + (1.f - saturate(hud.a)) * rgb;
                 }
-            } else if (isfinite(hud.a) && hud.a > 0) {
+            }
+        }
+    } else {
+        rgb = generated.read(pos).rgb;
+        if (!(p.encoding & 8u) && enc != 2u) {
+            rgb = pq_decode(rgb, p.whiteNits);
+            if (enc == 1u) rgb = srgb_encode(rgb);
+        }
+        if (mode == 2u) {
+            // Skip reading the UI and scene textures on ~90-95% of non-HUD pixels.
+            float slope = float(slopes[pos.y * p.width + pos.x]);
+            if (slope >= 0.f) {
+                float3 hud = ui_rgba(ui, pos, p).rgb;
+                if (finite_rgb(hud)) {
+                    float3 clean = matched_clean(clean_rgb(color, pos, p), hud, votes, p);
+                    rgb = hud + slope * (rgb - clean);
+                    if (!finite_rgb(rgb)) rgb = hud;
+                }
+            }
+        } else if (mode == 1u) {
+            float4 hud = ui_rgba(ui, pos, p);
+            if (finite_rgb(hud.rgb) && isfinite(hud.a) && hud.a > 0) {
                 rgb = hud.rgb + (1.f - saturate(hud.a)) * rgb;
             }
         }
     }
     if (p.qMax > 0.f) rgb = round(saturate(rgb) * p.qMax) / p.qMax;
     if (p.outputSrgb && enc == 1u) rgb = srgb_decode(rgb);
+    output.write(float4(rgb, 1), pos + uint2(p.outputX, p.outputY));
+}
+
+// Fast scene-cut-only fixup for direct-to-output native export: exits on line 1 on non-cut frames.
+kernel void anr_cut_copy(constant AnrConvert &p [[buffer(0)]], device const uint &cut [[buffer(6)]],
+                         texture2d<float, access::write> output [[texture(1)]],
+                         texture2d<float, access::read> color [[texture(2)]],
+                         uint2 pos [[thread_position_in_grid]]) {
+    if (!cut || any(pos >= uint2(p.width, p.height))) return;
+    float3 rgb = clean_rgb(color, pos, p);
+    if (p.qMax > 0.f) rgb = round(saturate(rgb) * p.qMax) / p.qMax;
+    if (p.outputSrgb && (p.encoding & 3u) == 1u) rgb = srgb_decode(rgb);
     output.write(float4(rgb, 1), pos + uint2(p.outputX, p.outputY));
 }
 kernel void anr_retire(device atomic_uint *done [[buffer(0)]]) {

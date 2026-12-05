@@ -101,8 +101,8 @@ public:
     // reference scheduling route used by the optimization A/B test.
     void set_coalesced(bool enabled);
 
-    // Four CPU-write slots allow GPU-ordered game frames without descriptor
-    // overwrite. Caller must only reuse a slot after its completion token.
+    // Eight CPU-write slots allow GPU-ordered game frames without descriptor
+    // overwrite or burst fallbacks. Caller must only reuse a slot after completion.
     void set_frame_slot(unsigned slot);
 
     // GPU-ordered clear, never CPU memset into an in-flight history buffer.

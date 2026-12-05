@@ -79,6 +79,7 @@ void fsr4_anr_publish_passthrough(void);
 //   2 = real frame following an inserted t=2/3 frame; caller paces it with *outStepSeconds.
 int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket);
 void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented);
+void fsr4_anr_report_present_stall(void *device, double stallSeconds);
 
 static inline const char *fsr4_anr_frame_reason(const Fsr4AnrFrame *f) {
     if(!f || f->abiVersion!=FSR4_ANR_FG_ABI || f->structSize<sizeof(*f))return "ANR: incompatible FG ABI";
