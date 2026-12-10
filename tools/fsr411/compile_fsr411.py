@@ -257,7 +257,9 @@ def build(args) -> dict:
                         source = apply_lossy_post(source, tier, speck=args.profile == "lossy2")
                 if (path.name.startswith("post_rev_") and path.suffix == ".hlsl"
                         and args.external_post_cnb and args.optimize):
-                    source = apply_post_optimization(source)
+                    source = apply_post_optimization(
+                        source, dense_color_fill=args.profile == "exact-fast" and not args.ultra_performance
+                    )
                     if args.profile in LOSSY_PROFILES:
                         source = apply_lossy_post_cells(source)
                 if temporal_quality and path.suffix == ".hlsl":
