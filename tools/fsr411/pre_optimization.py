@@ -78,3 +78,17 @@ def prepare_depth_tile(source: str) -> str:
     else
         mv_dialated_pos = dilate_mv(dtid, origin_offset, r_depth, false, depthOrigin);"""
     return source.replace(bounds_exit, setup + bounds_exit).replace(dilation, search)
+
+
+def sample_integer_history(source: str) -> str:
+    """Skip the zero-weight Catmull-Rom taps at integral history coordinates."""
+    fraction = "    float2 f = samplePos - texPos1;\n"
+    if source.count(fraction) != 1 or source.count("r_history_color.SampleLevel(") != 9:
+        raise ValueError("unexpected Full PRE history filter")
+    fast_path = """
+    if (all(f == float2(0.0f, 0.0f))) {
+        history_color = r_history_color.SampleLevel(g_history_sampler, texPos1 / texSize, 0.0f);
+        return true;
+    }
+"""
+    return source.replace(fraction, fraction + fast_path)
