@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 try:
     from fsr411.compile_fsr411 import external_post_cnb, math_flags
     from fsr411.lossy_shaders import apply_lossy_post, apply_lossy_post_cells
-    from fsr411.post_optimization import (apply_post_optimization, CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
+    from fsr411.post_optimization import (apply_post_optimization, apply_rcas_history_load, apply_rcas_history_post,
+                                          CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
                                           POST_CACHE_SIDE, POST_PIXELS_PER_GROUP)
 finally:
     sys.path.pop(0)
@@ -73,6 +74,21 @@ def unpack_signed_bytes(word):
 
 
 class PostOptimizationTests(unittest.TestCase):
+    def test_rcas_history_keeps_temporal_store_and_clamps_the_input_load(self):
+        for tier, preset, profile, source in variants():
+            if preset == "shaders" and profile == "exact":
+                with self.subTest(tier=tier):
+                    post = apply_rcas_history_post(apply_post_optimization(source))
+                    self.assertIn("rw_history_color[tid] = res;", post)
+                    self.assertNotIn("rw_mlsr_output_color[tid]", post)
+
+        source = (ROOT / "third_party/fsr4/internal/shaders/rcas.hlsl").read_text()
+        rcas = apply_rcas_history_load(source)
+        self.assertIn("float4(clamp(r_rcas_input[p], 0.0f, 64000.0f), 0.f)", rcas)
+        self.assertEqual(rcas.count("r_rcas_input[p]"), 1)
+        self.assertEqual(math_flags("post_rcas_history", "exact-fast", False),
+                         math_flags("post", "exact-fast", False))
+
     def test_ct2d_float32_dot_keeps_all_phase_and_cnb_indices(self):
         for tier, preset, profile, source in variants():
             with self.subTest(tier=tier, preset=preset, profile=profile):
