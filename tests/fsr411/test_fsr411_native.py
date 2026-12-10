@@ -149,8 +149,8 @@ class NativeModelTests(unittest.TestCase):
                     self.assertEqual(oracle(model, image, x, y), matrix_pixel(model, image, x, y),
                                          (*context, width, height, x, y))
 
-    def encode_manifest(self, initializer, tier, out, *args):
-        path = native.encode_model(self.source_dir, initializer, tier, out, *args)
+    def encode_manifest(self, initializer, tier, out, *args, **kwargs):
+        path = native.encode_model(self.source_dir, initializer, tier, out, *args, **kwargs)
         manifest = json.loads(path.read_text())
         self.assert_native_dispatch_contract(manifest)
         return manifest
@@ -230,6 +230,42 @@ class NativeModelTests(unittest.TestCase):
                 self.assertEqual(post["scratch_append_bytes"], (tier * 8 // 9) * (tier // 2) * 16)
                 self.assertEqual(post["q"][2:4], [[0, 6, 6, 0], [0, 6, 6, 0]])
 
+    def test_elide_only_the_proven_int16_parameter_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for tier in (1080, 2160, 4320):
+                with self.subTest(tier=tier):
+                    original, optimized = Path(tmp) / "original", Path(tmp) / "optimized"
+                    reference = self.encode_manifest(ROOT / "third_party/fsr411/initializers.bin", tier, original,
+                                                     keep_int16_narrowing=True)
+                    manifest = self.encode_manifest(ROOT / "third_party/fsr411/initializers.bin", tier, optimized)
+                    self.assertEqual(reference["weights_sha256"], manifest["weights_sha256"])
+                    self.assertEqual(reference["auxiliary_passes"], manifest["auxiliary_passes"])
+                    before = bytearray((original / "fsr411_native_params.bin").read_bytes())
+                    after = (optimized / "fsr411_native_params.bin").read_bytes()
+                    count = 0
+                    for logical, entry in manifest["passes"].items():
+                        raw = reference["passes"][logical]
+                        bounds = entry["int16_elided_bounds"]
+                        for index, (old, new) in enumerate(zip(raw["q"], entry["q"])):
+                            if old[3] != native.NARROW_INT16:
+                                self.assertEqual(old, new)
+                                continue
+                            self.assertEqual(new, old[:3] + [0], (logical, index))
+                            low, high = bounds[str(index)]
+                            self.assertTrue(-32768 <= low <= high <= 32767)
+                            offset = entry["parameter_offset"] + 4 * (29 + 4 * index + 3)
+                            self.assertEqual(struct.unpack_from("<I", before, offset)[0], native.NARROW_INT16)
+                            struct.pack_into("<I", before, offset, 0)
+                            count += 1
+                    self.assertEqual(count, 28)
+                    self.assertEqual(before, after)
+
+    def test_unproved_int16_requantization_keeps_the_original_flag(self):
+        model = {"kind": "ds", "weights": [[0, 0]], "bias": [[32768, (1 << 31) - 1]],
+                 "q": [[0, 0, 0, 0]] * 4 + [[0, 0, 0, 2], [0, 0, 1, 2]]}
+        self.assertEqual(native.elide_proven_int16_narrowing(model), {})
+        self.assertEqual(model["q"][4:], [[0, 0, 0, 2], [0, 0, 1, 2]])
+
     def test_post_literal_weights_and_residual_tail(self):
         model = native.parse_post_cnb(self.source_dir / "reimpl411/post_rev_411.hlsl",
                                       self.source_dir / "reimpl411/post_rev_411_tables.hlsli", 1080)
@@ -295,7 +331,8 @@ class NativeModelTests(unittest.TestCase):
                     manifests, blobs = {}, {}
                     for profile in ("exact", "lossy"):
                         out = Path(tmp) / f"{tier}_{preset}_{profile}"
-                        manifests[profile] = self.encode_manifest(initializer, tier, out, preset, self.up_dir, profile)
+                        manifests[profile] = self.encode_manifest(initializer, tier, out, preset, self.up_dir, profile,
+                                                                  keep_int16_narrowing=True)
                         blobs[profile] = (out / "fsr411_native_weights.bin").read_bytes()
                         self.assertEqual(manifests[profile]["profile"], profile)
                     selected = (1, 2, 4, 5, 7, 8, 9, 10, 12) if preset == "normal" else (7, 8, 9)
