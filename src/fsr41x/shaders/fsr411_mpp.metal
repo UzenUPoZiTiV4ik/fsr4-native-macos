@@ -911,6 +911,28 @@ __attribute__((always_inline)) inline void load_bypass_tiled(thread Destination 
         load_bypass_tiled<M + 1u, 0, M_TILES, TW, TH, NF, INTERIOR>(dst, scratch, p, group);
 }
 
+#if FSR411_SPECIALIZE
+__attribute__((always_inline)) inline float2 residual_scales(fsr411::Epilogue q) {
+    const uint baseExponent = 127u - q.rightShift;
+    return as_type<float2>((uint2(baseExponent, baseExponent + q.residualShift)) << 23u);
+}
+#endif
+
+template <uint Proof>
+__attribute__((always_inline)) inline uint quantize_output(int4 accumulator, int4 bias, uint packed,
+    fsr411::Epilogue low, fsr411::Epilogue high, bool lowerBank) {
+#if FSR411_SPECIALIZE
+    // Both banks and every transpose tap are bounded before specialization.
+    if (fsr411Spec3.w & Proof) {
+        const float2 scales = lowerBank ? residual_scales(low) : residual_scales(high);
+        const float4 residual = float4(as_type<char4>(packed)) * scales.y;
+        const float4 scaled = fma(float4(accumulator + bias), scales.x, residual);
+        return as_type<uint>(char4(clamp(rint(scaled), float4(-128.0f), float4(127.0f))));
+    }
+#endif
+    return fsr411_gpu::quantize(accumulator, bias, int4(as_type<char4>(packed)), lowerBank ? low : high);
+}
+
 template <uint I, uint COUNT, uint TW, uint TH, uint NF, bool INTERIOR, class Source, class Destination>
 __attribute__((always_inline)) inline void residual_into_fast(thread Source &src, thread Destination &dst,
     device const uchar *scratch, device const uchar *weights,
@@ -924,8 +946,8 @@ __attribute__((always_inline)) inline void residual_into_fast(thread Source &src
     uint packed = 0u;
     if (INTERIOR || (x < p.input.width && y < p.input.height))
         packed = *(device const uint *)(scratch + fsr411::tensor_address(p.input, x, y, channel));
-    const int4 residual = int4(as_type<char4>(packed));
-    const char4 value = as_type<char4>(fsr411_gpu::quantize(accumulator, bias, residual, channel < NF / 2u ? p.q[2] : p.q[3]));
+    const char4 value = as_type<char4>(
+        quantize_output<fsr411::kFp32Residual>(accumulator, bias, packed, p.q[2], p.q[3], channel < NF / 2u));
     dst[I] = value.x;
     dst[I + 1u] = value.y;
     dst[I + 2u] = value.z;
@@ -964,9 +986,9 @@ __attribute__((always_inline)) inline void scatter_outputs(thread Result &result
     const uint y = UPSAMPLE ? iy * 2u + (tap >> 1u) : iy;
     const int4 accumulator(result[I], result[I + 1u], result[I + 2u], result[I + 3u]);
     const int4 bias = fsr411_gpu::load_bias(weights, UPSAMPLE ? p.biases[3] : p.biases[2], channel);
-    const int4 residual = int4(as_type<char4>(residuals[I / 4u]));
-    const fsr411::Epilogue q = UPSAMPLE ? (channel < NF / 4u ? p.q[4] : p.q[5]) : (channel < NF / 2u ? p.q[2] : p.q[3]);
-    const uint value = fsr411_gpu::quantize(accumulator, bias, residual, q);
+    const uint value = quantize_output<UPSAMPLE ? fsr411::kFp32Transpose : fsr411::kFp32Residual>(
+        accumulator, bias, residuals[I / 4u], UPSAMPLE ? p.q[4] : p.q[2],
+        UPSAMPLE ? p.q[5] : p.q[3], channel < (UPSAMPLE ? NF / 4u : NF / 2u));
     *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
     if constexpr (I + 4u < COUNT)
         scatter_outputs<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group, residuals);
@@ -990,9 +1012,9 @@ __attribute__((always_inline)) inline void store_edge(thread Result &result, dev
         uint packed = 0u;
         if (x < residualTensor.width && y < residualTensor.height)
             packed = *(device const uint *)(scratch + fsr411::tensor_address(residualTensor, x, y, channel));
-        const int4 residual = int4(as_type<char4>(packed));
-        const fsr411::Epilogue q = UPSAMPLE ? (channel < NF / 4u ? p.q[4] : p.q[5]) : (channel < NF / 2u ? p.q[2] : p.q[3]);
-        const uint value = fsr411_gpu::quantize(accumulator, bias, residual, q);
+        const uint value = quantize_output<UPSAMPLE ? fsr411::kFp32Transpose : fsr411::kFp32Residual>(
+            accumulator, bias, packed, UPSAMPLE ? p.q[4] : p.q[2],
+            UPSAMPLE ? p.q[5] : p.q[3], channel < (UPSAMPLE ? NF / 4u : NF / 2u));
         *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
     }
     if constexpr (I + 4u < COUNT)

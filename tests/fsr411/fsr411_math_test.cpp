@@ -40,6 +40,27 @@ i32 reference_tail(i32 acc, i32 bias, i32 residual, double cs, double rs, double
 
 int main() {
     std::fesetround(FE_TONEAREST);
+    // A 16-channel CNB has a 16x32 expansion and a 32x16 contraction.
+    std::array<std::int8_t, 1216> blob{};
+    fsr411::PassParams p{};
+    p.input.channels = p.output.channels = 16;
+    p.weights[1] = 0;
+    p.weights[2] = 512;
+    p.biases[1] = 1024;
+    p.biases[2] = 1152;
+    p.q[1] = {0, 0, 6, fsr411::kReluBeforeRound};
+    p.q[2] = p.q[3] = {0, 6, 6, 0};
+    const u32 expansionAndResidual = fsr411::kFp32Expansion | fsr411::kFp32Residual;
+    equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), p), expansionAndResidual, "FP32 proof");
+    equal(fsr411::specialize_metadata(p, false, expansionAndResidual).values[3][3],
+          expansionAndResidual, "FP32 flags preserve static output offset");
+    equal(fsr411::specialize_metadata(p, true, expansionAndResidual).values[3][3],
+          expansionAndResidual | fsr411::kDynamicOutputOffset, "FP32 flags compose with dynamic output offset");
+    const i32 unsafeBias = (1 << 24) + 1;
+    std::memcpy(blob.data() + p.biases[2], &unsafeBias, sizeof(unsafeBias));
+    equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), p), fsr411::kFp32Expansion, "FP32 rejects inexact bias");
+    equal(fsr411::prove_fp32_epilogues(blob.data(), 512, p), 0, "FP32 rejects truncated tables");
+
     for (u32 shift : {1u, 6u, 7u, 8u, 9u, 15u, 30u}) {
         for (i32 value = -131072; value <= 131072; ++value) {
             equal(fsr411::round_shift_even(value, shift), rational_round(value, shift), "RNE rational");
