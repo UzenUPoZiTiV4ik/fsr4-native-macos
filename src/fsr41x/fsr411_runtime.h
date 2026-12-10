@@ -287,6 +287,7 @@ struct NativePass {
     unsigned tileX = 1, tileY = 1, threads = 128, offset = 0;
     bool inputDispatch = false, hasSkip = false;
     bool winograd = false;
+    uint32_t fp32Epilogues = 0;
 };
 struct Session {
     std::string key;
@@ -1343,7 +1344,7 @@ private:
         NSError *e=nil;
         id<MTLFunction> fn=nil;
         if (specialize) {
-            const auto metadata=specialize_metadata(pass.parameters,dynamicOffset);
+            const auto metadata=specialize_metadata(pass.parameters,dynamicOffset,pass.fp32Epilogues);
             MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
             [values setConstantValues:metadata.values type:MTLDataTypeUInt4 withRange:NSMakeRange(0,kPassSpecializationCount)];
             fn=[lib newFunctionWithName:ns(name) constantValues:values error:&e];
@@ -1478,6 +1479,9 @@ private:
             np.offset=[entry[@"parameter_offset"] unsignedIntValue];
             if (np.offset+sizeof(PassParams)>params.length || kNative+np.offset+sizeof(PassParams)>8192) { error="native parameter region overflow"; return false; }
             memcpy(&np.parameters,(const uint8_t *)params.bytes+np.offset,sizeof(PassParams));
+            if (useMpp && !s.modelLite && !s.ultraPerformance && s.profile==Profile::ExactFast &&
+                mpp_tuning_enabled() && ![entry[@"kind"] isEqual:@"ds"])
+                np.fp32Epilogues=prove_fp32_epilogues(weights.bytes,weights.length,np.parameters);
             const bool winogradWide = (name=="fsr411_simd_cnb" || name=="fsr411_simd_fnb32" || name=="fsr411_simd_ct32")
                 && [dispatch[@"tile"][0] unsignedIntValue]==32 && [dispatch[@"tile"][1] unsignedIntValue]==4
                 && [dispatch[@"threads"] unsignedIntValue]==128;
