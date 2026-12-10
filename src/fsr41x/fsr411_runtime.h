@@ -499,14 +499,17 @@ public:
             if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
+        const bool rcas = options.rcas && options.sharpness > 0;
+        const bool rcasFromHistory = rcas && !rgGeom.active && session->kernels.count("post_rcas_history") &&
+            session->kernels.count("rcas_history");
         bool rgZeroTargets = false;
-        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error)) return fail(error);
+        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets,
+                            metal4Buffer, rcasFromHistory, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
         slot->snapshot = options.snapshot;
         slot->stageProfiler = options.stageProfiler;
-        const bool rcas = options.rcas && options.sharpness > 0;
         const bool lossy = profile_is_lossy(options.profile);
         const bool liteLossy = options.modelLite && options.profile==Profile::Int8LiteLossy;
         const bool exposureStable = p.previousPreExposure>0.f && p.preExposure>=p.previousPreExposure*.8f
@@ -754,6 +757,7 @@ public:
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                     } else if (name == "post") {
+                        if (rcasFromHistory) stage = "post_rcas_history";
                         const bool tileFits = lite_post_tile_fits(*session, p);
                         if (liteLossy && !partial) {
                             const std::string specialized = skip ? "post_reuse" : "post_full";
@@ -793,7 +797,11 @@ public:
                 // RCAS removes mu-law after sharpening. Read the actual history RGB.
                 b.rcasInput = histCur;
             }
-            if (rcas) dispatch(enc,m4,*slot,*session,"rcas",MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1),b);
+            if (rcas) {
+                if (rcasFromHistory) b.rcasInput = view.history;
+                dispatch(enc,m4,*slot,*session,rcasFromHistory ? "rcas_history" : "rcas",
+                         MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1),b);
+            }
             if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) {
                 const Fsr4InputRect region{0,0,p.uw,p.uh};
                 copy(enc,m4,*slot,"copyOutput",view.outputCopy,frame.output,region,p.outputRegion.x,p.outputRegion.y,9984,false);
@@ -1068,7 +1076,8 @@ private:
         return target != nil;
     }
     bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o,
-                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4, std::string &error) {
+                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4,
+                        bool rcasFromHistory, std::string &error) {
         // Only transient targets use explicit Metal 4 ordering. Classic
         // can span encoders (profiling) and depends on automatic tracking.
         // Recreate temporaries on a switch back, preserving temporal state.
@@ -1166,7 +1175,7 @@ private:
         if ((p.copyMask & FSR4_INPUT_COPY_DEPTH) || depth_format(f.depth.pixelFormat)) ok &= fit(v.depthCopy,MTLPixelFormatR32Float,p.rw,p.rh,metal4);
         if (p.copyMask & FSR4_INPUT_COPY_MOTION) ok &= fit(v.motionCopy,MTLPixelFormatRG32Float,p.mvW,p.mvH,metal4);
         if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) ok &= fit(v.outputCopy,MTLPixelFormatRGBA32Float,p.uw,p.uh,metal4);
-        if (rg.active) v.rcasTemp = nil;
+        if (rg.active || rcasFromHistory) v.rcasTemp = nil;
         else if (o.rcas && o.sharpness > 0) ok &= fit(v.rcasTemp,MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH,metal4);
         if (p.autoExposure) {
             ok &= fit(v.luma,MTLPixelFormatR32Float,std::max(ceil_div(p.rw,64),1u),std::max(ceil_div(p.rh,64),1u),metal4);
@@ -1896,7 +1905,7 @@ private:
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_tile" ||
+                stage=="post" || stage=="post_rcas_history" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;

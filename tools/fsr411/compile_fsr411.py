@@ -28,7 +28,8 @@ from fsr411.fsr411_msl import buffer_integer_constants
 from fsr411.lossy import apply_hlsl_lossy
 from fsr411.lossy2 import apply_source as apply_lossy2_source, load as load_lossy2_weights
 from fsr411.lossy_shaders import apply_lossy_pre, apply_lossy_post, apply_lossy_post_cells, reuse_only_pre
-from fsr411.post_optimization import apply_post_optimization, POST_PIXELS_PER_GROUP
+from fsr411.post_optimization import (apply_post_optimization, apply_rcas_history_load,
+                                      apply_rcas_history_post, POST_PIXELS_PER_GROUP)
 from fsr411.temporal_quality import apply_temporal_quality_pre, apply_temporal_quality_post
 from fsr411.autoexposure import split_autoexposure
 from fsr411.scratch_alias import alias_post_cnb_cache, post_cnb_layout
@@ -143,6 +144,8 @@ def math_flags(name: str, profile: str, strict: bool = False) -> list[str]:
     """
     if name == "pre_reuse":
         name = "pre"
+    elif name == "post_rcas_history":
+        name = "post"
     if name not in ("pre", "post", "ae", "ae_finalize"):
         return []
     if name in ("pre", "post") and profile in FAST_MATH_PROFILES:
@@ -303,6 +306,16 @@ def build(args) -> dict:
     if separate_reuse_pre:
         (hlsl / "pre_reuse.hlsl").write_text(reuse_only_pre((hlsl / stages[0]["source"]).read_text()))
         stages.append({"name": "pre_reuse", "index": -1, "source": "pre_reuse.hlsl"})
+    rcas_history = (args.profile == "exact-fast" and not args.ultra_performance
+                    and args.optimize and args.external_post_cnb)
+    if rcas_history:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_rcas_history.hlsl").write_text(apply_rcas_history_post((hlsl / post["source"]).read_text()))
+        (hlsl / "rcas_history.hlsl").write_text(apply_rcas_history_load((hlsl / "rcas.hlsl").read_text()))
+        stages.extend((
+            {"name": "post_rcas_history", "index": -1, "source": "post_rcas_history.hlsl"},
+            {"name": "rcas_history", "index": -1, "source": "rcas_history.hlsl"},
+        ))
     toolroot = root / "tools/bin"
     kernels = previous.get("kernels", {})
     def save_manifest():
@@ -325,14 +338,18 @@ def build(args) -> dict:
     def kernel_cache_dir(stage, source):
         name = stage["name"]
         relevant = ({k: options[k] for k in ("tier", "depth_inverted", "low_res_mv", "jittered_mv", "colorspace", "auto_exposure", "optimize")}
-                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name == "post"
-                    else {"colorspace": args.colorspace, "auto_exposure": args.auto_exposure} if name == "rcas" else {})
+                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name in ("post", "post_rcas_history")
+                    else {"colorspace": args.colorspace, "auto_exposure": args.auto_exposure} if name in ("rcas", "rcas_history") else {})
         identity = (shared_digest + name + json.dumps(relevant, sort_keys=True) + source
                     + json.dumps(math_flags(name, args.profile, strict)))
         return kernel_cache / hashlib.sha256(identity.encode()).hexdigest()
     only = set(args.only or [s["name"] for s in stages])
     if separate_reuse_pre and "pre" in only:
         only.add("pre_reuse")
+    if rcas_history and "post" in only:
+        only.add("post_rcas_history")
+    if rcas_history and "rcas" in only:
+        only.add("rcas_history")
     unknown = only - {s["name"] for s in stages}
     if unknown:
         raise ValueError(f"unknown stages: {sorted(unknown)}")
