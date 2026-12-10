@@ -26,6 +26,7 @@ UP_INITIALIZER_SHA256 = "3c42fc6eabfa9b5b1e489df0e9b2f58e3f9fa22048c584f6839bb27
 U32_MAX = 0xFFFFFFFF
 ABI_BYTES = 212
 PARAMETER_STRIDE = 256
+NARROW_INT16 = 2
 INPUT_SLOTS = {1: 0, **{i: i for i in range(2, 13)}}
 LOSSY_ROUNDING_PASSES = (1, 2, 4, 5, 7, 8, 9, 10, 12)
 LOSSY_FOLD_WORDS = {1: 4, 5: 18, 10: 18, 12: 20}
@@ -112,6 +113,52 @@ def dot_bounds(weights, bias, input_min=-128, input_max=127):
     hi = bias + sum(w * (input_max if w >= 0 else input_min) for w in weights)
     return lo, hi
 
+
+
+def elide_proven_int16_narrowing(model):
+    """Keep narrowing unless the signed INT8 domain proves it is redundant."""
+    # (weight stage, first quantizer, spatial taps, has a residual)
+    tails = {
+        "ds": [(0, 4, 1, False)],
+        "cnb": [(2, 2, 1, True)],
+        "fnb": [(2, 2, 1, True)],
+        "ct": [(2, 2, 1, True), (3, 4, 4, True)],
+    }
+    proven = {}
+    for stage, first, taps, residual in tails[model["kind"]]:
+        weights, biases = model["weights"][stage], model["bias"][stage]
+        columns = len(biases) * taps
+        if not columns or len(biases) % 2 or len(weights) % columns:
+            continue
+
+        # Use both signed INT8 endpoints even for stages fed by ReLU, so
+        # the proof also holds over the full intermediate byte domain.
+        bounds = [dot_bounds(weights[column::columns], biases[column % len(biases)])
+                  for column in range(columns)]
+        for index in (first, first + 1):
+            acc_shift, residual_shift, shift, flags = model["q"][index]
+            if flags != NARROW_INT16 or not all(0 <= n <= 30 for n in (acc_shift, residual_shift, shift)):
+                continue
+            half = index - first
+            channel_bounds = [span for column, span in enumerate(bounds)
+                              if (column % len(biases)) // (len(biases) // 2) == half]
+            low = min(span[0] for span in channel_bounds) << acc_shift
+            high = max(span[1] for span in channel_bounds) << acc_shift
+            if residual:
+                low -= 128 << residual_shift
+                high += 127 << residual_shift
+
+            # Rounding is monotonic provided its integer addition cannot wrap.
+            half_step = (1 << shift) // 2
+            if low < -(1 << 31) or high + half_step >= (1 << 31):
+                continue
+            if shift:
+                low = (low + half_step - 1 + ((low >> shift) & 1)) >> shift
+                high = (high + half_step - 1 + ((high >> shift) & 1)) >> shift
+            if -32768 <= low <= high <= 32767:
+                model["q"][index] = [acc_shift, residual_shift, shift, 0]
+                proven[str(index)] = [low, high]
+    return proven
 
 def geometry(tier):
     levels = []
@@ -425,7 +472,7 @@ def parse_fnb(path, initializer, tier, logical, ultraperformance=False, text=Non
 
 
 def encode_model(source_dir, initializer_path, tier, output_dir, preset="normal", ultraperformance_dir=None, profile="exact",
-                 lossy2_weights=None):
+                 lossy2_weights=None, *, keep_int16_narrowing=False):
     if preset not in ("normal", "ultraperformance"):
         raise ValueError("expected normal or ultraperformance preset")
     if profile not in ("exact", "lossy", "lossy2"):
@@ -523,6 +570,9 @@ def encode_model(source_dir, initializer_path, tier, output_dir, preset="normal"
                 "weights0": append(struct.pack("<" + str(len(values)) + "h", *values)), "weights0_count": len(values)}
 
     def pack_model(model, input_slot):
+        narrowed = {}
+        if not keep_int16_narrowing and not ultra and profile == "exact":
+            narrowed = elide_proven_int16_narrowing(model)
         weights = [append(bytes(x & 255 for x in matrix)) for matrix in model["weights"]]
         biases = [append(struct.pack("<" + str(len(a)) + "i", *a)) for a in model["bias"]]
         weights += [U32_MAX] * (4 - len(weights))
@@ -547,6 +597,8 @@ def encode_model(source_dir, initializer_path, tier, output_dir, preset="normal"
             "initializer_bias_offsets": model["initializer_bias_offsets"],
             "accumulator_bounds": model["accumulator_bounds"],
         }
+        if narrowed:
+            entry["int16_elided_bounds"] = narrowed
         transformed = winograd(model)
         if transformed:
             entry["simd"]["winograd"] = transformed
@@ -622,11 +674,13 @@ def main():
     parser.add_argument("--lossy2-weights", type=Path, help="weights_lossy2.npz (default: FSR4_LOSSY2_WEIGHTS or build/fsr411_lossy2)")
     parser.add_argument("--ultraperformance-dir", type=Path, default=root / "third_party/fsr411/ultraperformance")
     parser.add_argument("--tier", type=int, choices=(1080, 2160, 4320), default=1080)
+    parser.add_argument("--keep-int16-narrowing", action="store_true",
+                        help="retain the imported tail narrowing for reference comparisons")
     parser.add_argument("--outdir", type=Path, required=True)
     args = parser.parse_args()
     initializer = args.initializer or root / ("third_party/fsr411/initializers-ultraperformance.bin" if args.preset == "ultraperformance" else "third_party/fsr411/initializers.bin")
     print(encode_model(args.source_dir, initializer, args.tier, args.outdir, args.preset, args.ultraperformance_dir,
-                       args.profile, args.lossy2_weights))
+                       args.profile, args.lossy2_weights, keep_int16_narrowing=args.keep_int16_narrowing))
 
 
 if __name__ == "__main__":
