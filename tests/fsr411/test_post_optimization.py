@@ -320,6 +320,28 @@ class PostOptimizationTests(unittest.TestCase):
                         for dx in range(3):
                             self.assertIn((x + dx, y + dy), loaded)
 
+    def test_dense_color_fill_matches_strided_writes(self):
+        for width in range(1, POST_CACHE_SIDE + 1):
+            for height in range(1, POST_CACHE_SIDE + 1):
+                expected = {index for index in range(POST_CACHE_SIDE ** 2)
+                            if index % POST_CACHE_SIDE < width and index // POST_CACHE_SIDE < height}
+                offsets = ((lane & 15, lane >> 4) for lane in range(256)) if max(width, height) <= 16 else (
+                    (index % POST_CACHE_SIDE, index // POST_CACHE_SIDE)
+                    for lane in range(256) for index in range(lane, POST_CACHE_SIDE ** 2, 256)
+                )
+                writes = [y * POST_CACHE_SIDE + x for x, y in offsets if x < width and y < height]
+                self.assertEqual(len(writes), len(expected))
+                self.assertEqual(set(writes), expected)
+
+        for tier, preset, profile, source in variants():
+            if preset == "shaders" and profile == "exact":
+                with self.subTest(tier=tier):
+                    hlsl = apply_post_optimization(source, dense_color_fill=True)
+                    self.assertIn("uint2(lane & 15u, lane >> 4u)", hlsl)
+                    self.assertIn("Fsr411PostColor[offset.y * FSR411_POST_CACHE_SIDE + offset.x]", hlsl)
+                    self.assertIn("index += 256u", hlsl)
+                    self.assertEqual(hlsl.count("GroupMemoryBarrierWithGroupSync();"), 1)
+
     def test_scalar_and_unrecognized_sources_are_rejected(self):
         source = (ROOT / "third_party/fsr411/shaders/reimpl411/post_rev_411.hlsl").read_text()
         with self.assertRaises(ValueError):
