@@ -29,7 +29,7 @@ from fsr411.lossy import apply_hlsl_lossy
 from fsr411.lossy2 import apply_source as apply_lossy2_source, load as load_lossy2_weights
 from fsr411.lossy_shaders import apply_lossy_pre, apply_lossy_post, apply_lossy_post_cells, reuse_only_pre
 from fsr411.post_optimization import apply_post_optimization, POST_PIXELS_PER_GROUP
-from fsr411.pre_optimization import select_depth_values
+from fsr411.pre_optimization import prepare_depth_tile, select_depth_values, tile_depth_reads
 from fsr411.temporal_quality import apply_temporal_quality_pre, apply_temporal_quality_post
 from fsr411.autoexposure import split_autoexposure
 from fsr411.scratch_alias import alias_post_cnb_cache, post_cnb_layout
@@ -259,8 +259,10 @@ def build(args) -> dict:
                         source = apply_lossy2_source(source, logical, lossy2_weights.layers[logical])
                 if path.name.startswith("pre_rev_") and path.suffix == ".hlsl" and args.optimize:
                     source = quad_routing(source, tier, absolute_lanes=optimized_full_pre)
+                    if optimized_full_pre and args.low_res_mv:
+                        source = prepare_depth_tile(source)
                 if optimized_full_pre and args.low_res_mv and path.name == "mlsr_optimized_includes.hlsli":
-                    source = select_depth_values(source)
+                    source = tile_depth_reads(select_depth_values(source))
                 if path.name.startswith("post_rev_") and path.suffix == ".hlsl" and args.external_post_cnb:
                     source = external_post_cnb(source, tier)
                 if args.profile in LOSSY_PROFILES and path.suffix == ".hlsl":
