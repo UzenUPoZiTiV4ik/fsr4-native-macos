@@ -230,6 +230,8 @@ dist/crossover/fsr411_live_regions_test: tests/fsr411/fsr411_live_regions_test.m
 test-fsr411-live: dist/crossover/fsr411_live_regions_test
 	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp classic switch
 	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp mtl4 switch
+	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp classic fast
+	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp mtl4 fast
 
 $(eval $(call compile_mm,build/tests/fsr412_optimization_test,tests/fsr412/fsr412_optimization_test.mm,src/fsr41x/fsr412_runtime.h $(FSR41_RUNTIME_HEADERS),-isysroot $(SDKROOT)))
 

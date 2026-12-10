@@ -149,23 +149,25 @@ void compare(const Inputs &canonical, const Inputs &padded) {
 } // namespace
 
 int main(int argc,char **argv) {
-    if(argc<2 || argc>5 || (argc==5 && std::strcmp(argv[4],"switch"))) {
-        std::fprintf(stderr,"usage: fsr411_live_regions_test <repo-root> [reference|scalar|i8mpp] [classic|mtl4] [switch]\n"); return 2;
+    const bool fast = argc == 5 && !std::strcmp(argv[4], "fast");
+    const bool switchProfiles = argc == 5 && !std::strcmp(argv[4], "switch");
+    if(argc<2 || argc>5 || (argc==5 && !switchProfiles && !fast)) {
+        std::fprintf(stderr,"usage: fsr411_live_regions_test <repo-root> [reference|scalar|i8mpp] [classic|mtl4] [switch|fast]\n"); return 2;
     }
     setenv("FSR4_ROOT",argv[1],1);
     unsetenv("FSR4_VERSION"); // Exercise the default 4.1.1 live router.
-    setenv("FSR4_PROFILE","exact",1);
+    setenv("FSR4_PROFILE",fast?"exact-fast":"exact",1);
+    if (fast) setenv("FSR4_OPTIMIZE","1",1);
     setenv("FSR4_MODEL",argc>2?argv[2]:"reference",1);
     setenv("FSR4_SHARPNESS","0",1); setenv("FSR4_SETTINGS","none",1);
     const bool metal4=argc>3 && !std::strcmp(argv[3],"mtl4");
-    const bool switchProfiles=argc>4;
     const unsigned frameCount=switchProfiles?10:6;
     @autoreleasepool {try {
         auto device=MTLCreateSystemDefaultDevice(); if(!device) fail("no Metal device");
         auto queue=[device newCommandQueue]; if(!queue) fail("no Metal command queue");
         int owners[3]={};
         for(bool outputMotion:{false,true}) {
-            fsr4_live_set_profile(0);
+            fsr4_live_set_profile(fast?2:0);
             auto canonical=inputs(device,false,outputMotion,&owners[0]);
             auto padded=inputs(device,true,outputMotion,&owners[1]);
             for(unsigned frame=0;frame<frameCount;++frame) {

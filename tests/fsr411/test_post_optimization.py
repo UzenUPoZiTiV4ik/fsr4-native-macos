@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 try:
     from fsr411.compile_fsr411 import external_post_cnb, math_flags
     from fsr411.lossy_shaders import apply_lossy_post, apply_lossy_post_cells
-    from fsr411.post_optimization import (apply_post_optimization, CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
+    from fsr411.post_optimization import (apply_post_direct_output, apply_post_optimization, CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
                                           POST_CACHE_SIDE, POST_PIXELS_PER_GROUP)
 finally:
     sys.path.pop(0)
@@ -73,6 +73,22 @@ def unpack_signed_bytes(word):
 
 
 class PostOptimizationTests(unittest.TestCase):
+    def test_direct_output_offsets_only_the_store_and_bounds_partial_tiles(self):
+        for tier, preset, profile, source in variants():
+            if preset != "shaders" or profile != "exact":
+                continue
+            with self.subTest(tier=tier):
+                post = apply_post_optimization(source)
+                direct = apply_post_direct_output(post)
+                self.assertIn("uint2 output_origin;\n    uint2 output_extent;", direct)
+                self.assertIn("if (all(uint2(tid) < output_extent))", direct)
+                self.assertIn("rw_mlsr_output_color[uint2(tid) + output_origin] = final_color;", direct)
+                self.assertIn("rw_history_color[tid] = res;", direct)
+                self.assertEqual(direct.count("output_origin"), 2)
+                self.assertEqual(direct.count("output_extent"), 2)
+        self.assertEqual(math_flags("post_direct", "exact-fast", False),
+                         math_flags("post", "exact-fast", False))
+
     def test_ct2d_float32_dot_keeps_all_phase_and_cnb_indices(self):
         for tier, preset, profile, source in variants():
             with self.subTest(tier=tier, preset=preset, profile=profile):
