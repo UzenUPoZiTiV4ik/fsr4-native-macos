@@ -149,6 +149,19 @@ COORDINATES = """    uint gx = GID.x, gy = GID.y;
 """
 
 
+def apply_post_direct_output(source: str) -> str:
+    """Offset only the destination write. History and filters stay on the upscaler grid."""
+    constants = "    float pad;\n};"
+    store = "        rw_mlsr_output_color[tid] = final_color;"
+    if source.count(constants) != 1 or source.count(store) != 1:
+        raise ValueError("unexpected Full POST rectangle shader layout")
+    return source.replace(constants, "    float pad;\n    uint2 output_origin;\n    uint2 output_extent;\n};").replace(
+        store,
+        "        if (all(uint2(tid) < output_extent))\n"
+        "            rw_mlsr_output_color[uint2(tid) + output_origin] = final_color;",
+    )
+
+
 def apply_post_optimization(source):
     """Return generated exact/lossy POST with 16x16 output dispatch geometry.
 

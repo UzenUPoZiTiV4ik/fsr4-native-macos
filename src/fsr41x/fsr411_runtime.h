@@ -130,6 +130,7 @@ struct FrameConstants {
     uint32_t width, height, reset, width_lr;
     uint32_t height_lr; float preExposure, previousPreExposure; uint32_t rcas;
     float sharpness, pad;
+    uint32_t outputOrigin[2], outputExtent[2];
 };
 struct SpdConstants {
     uint32_t mips, groups, offset[2];
@@ -143,7 +144,7 @@ struct LiteLossyConstants { uint32_t flags, tileSize, phase, reserved; };
 using NeuralTileConstants = fsr412_tiling::Control;
 struct RegionConstants { uint32_t source[4], destination[4]; };
 struct TensorSizes { uint32_t v[17][4]; };
-static_assert(sizeof(FrameConstants) == 104 && sizeof(SpdConstants) == 40,
+static_assert(offsetof(FrameConstants, outputOrigin) == 104 && sizeof(FrameConstants) == 120 && sizeof(SpdConstants) == 40,
               "FSR 4.1.1 frame constant ABI");
 static_assert(sizeof(TensorSizes) == 272 && sizeof(RcasConstants) == 32,
               "FSR 4.1.1 tensor/RCAS ABI");
@@ -499,14 +500,23 @@ public:
             if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
+        const bool rcas = options.rcas && options.sharpness > 0;
+        const bool needsOutputCopy = p.copyMask & FSR4_INPUT_COPY_OUTPUT;
+        // Full POST samples input color while writing the destination. Preserve
+        // the copy path when texture views or buffer-backed resources could alias.
+        const bool directOutput = needsOutputCopy && !rgGeom.active && !rcas &&
+            session->kernels.count("post_direct") && frame.output.pixelFormat == MTLPixelFormatRGBA16Float &&
+            frame.output != frame.color && !frame.output.parentTexture && !frame.color.parentTexture &&
+            !frame.output.buffer;
+        const bool copyOutput = needsOutputCopy && !directOutput;
         bool rgZeroTargets = false;
-        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error)) return fail(error);
+        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets,
+                            metal4Buffer, copyOutput, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
         slot->snapshot = options.snapshot;
         slot->stageProfiler = options.stageProfiler;
-        const bool rcas = options.rcas && options.sharpness > 0;
         const bool lossy = profile_is_lossy(options.profile);
         const bool liteLossy = options.modelLite && options.profile==Profile::Int8LiteLossy;
         const bool exposureStable = p.previousPreExposure>0.f && p.preExposure>=p.previousPreExposure*.8f
@@ -556,7 +566,8 @@ public:
         }
         const bool diagnostic = !options.captureStages.empty() || slot->stageProfiler;
         const bool skipPads = native_or_portable && session->nativeBordersUnused && skipNativePad_ && !diagnostic;
-        fill_constants(*slot, *session, pNet, sizes, !rgGeom.active && rcas, options.sharpness,
+        fill_constants(*slot, *session, pNet, sizes, directOutput ? &p.outputRegion : nullptr,
+                       !rgGeom.active && rcas, options.sharpness,
                        options.pixelFix ? std::clamp(options.pixelFixFloor, 0.f, 1.f) : 0.f);
         const LossyConstants lc={skip?1u:0u,p.alignedUW/4u,p.alignedUH/4u,0};
         put(*slot,kLossy,lc);
@@ -666,7 +677,7 @@ public:
                 copy(enc,m4,*slot,"snapshotDepth",b.depth,slot->snapshot->depth,renderRegion,0,0,kSnapshot+256,false);
                 copy(enc,m4,*slot,"snapshotMotion",b.motion,slot->snapshot->motion,motionRegion,0,0,kSnapshot+512,false);
             }
-            if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) b.output = view.outputCopy;
+            if (copyOutput) b.output = view.outputCopy;
             if (p.autoExposure) {
                 if(!session->splitAutoExposure) {
                     clear_buffer(enc, m4, *slot, "clearAtomic", view.spdAtomic, 9216);
@@ -755,6 +766,7 @@ public:
                         if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                     } else if (name == "post") {
                         const bool tileFits = lite_post_tile_fits(*session, p);
+                        if (directOutput) stage = "post_direct";
                         if (liteLossy && !partial) {
                             const std::string specialized = skip ? "post_reuse" : "post_full";
                             const std::string specializedTile = specialized + "_tile";
@@ -794,7 +806,7 @@ public:
                 b.rcasInput = histCur;
             }
             if (rcas) dispatch(enc,m4,*slot,*session,"rcas",MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1),b);
-            if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) {
+            if (copyOutput) {
                 const Fsr4InputRect region{0,0,p.uw,p.uh};
                 copy(enc,m4,*slot,"copyOutput",view.outputCopy,frame.output,region,p.outputRegion.x,p.outputRegion.y,9984,false);
             }
@@ -1068,7 +1080,7 @@ private:
         return target != nil;
     }
     bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o,
-                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4, std::string &error) {
+                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4, bool copyOutput, std::string &error) {
         // Only transient targets use explicit Metal 4 ordering. Classic
         // can span encoders (profiling) and depends on automatic tracking.
         // Recreate temporaries on a switch back, preserving temporal state.
@@ -1165,7 +1177,7 @@ private:
         if (p.copyMask & FSR4_INPUT_COPY_COLOR) ok &= fit(v.colorCopy,MTLPixelFormatRGBA32Float,p.rw,p.rh,metal4);
         if ((p.copyMask & FSR4_INPUT_COPY_DEPTH) || depth_format(f.depth.pixelFormat)) ok &= fit(v.depthCopy,MTLPixelFormatR32Float,p.rw,p.rh,metal4);
         if (p.copyMask & FSR4_INPUT_COPY_MOTION) ok &= fit(v.motionCopy,MTLPixelFormatRG32Float,p.mvW,p.mvH,metal4);
-        if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) ok &= fit(v.outputCopy,MTLPixelFormatRGBA32Float,p.uw,p.uh,metal4);
+        if (copyOutput) ok &= fit(v.outputCopy,MTLPixelFormatRGBA32Float,p.uw,p.uh,metal4);
         if (rg.active) v.rcasTemp = nil;
         else if (o.rcas && o.sharpness > 0) ok &= fit(v.rcasTemp,MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH,metal4);
         if (p.autoExposure) {
@@ -1679,7 +1691,8 @@ private:
         put(slot, kRgFinal, final);
         put(slot, kRgWarp, warp);
     }
-    void fill_constants(FrameSlot &slot, const Session &s, const Fsr4InputPrepared &p, const TensorSizes &sizes, bool rcas, float sharpness, float pixelFixFloor) {
+    void fill_constants(FrameSlot &slot, const Session &s, const Fsr4InputPrepared &p, const TensorSizes &sizes,
+                        const Fsr4InputRect *directOutput, bool rcas, float sharpness, float pixelFixFloor) {
         FrameConstants c={};
         c.inv_size[0]=1.f/p.alignedUW; c.inv_size[1]=1.f/p.alignedUH;
         c.scale[0]=float(p.alignedUW)/p.rw; c.scale[1]=float(p.alignedUH)/p.rh;
@@ -1690,7 +1703,12 @@ private:
         memcpy(c.jitterCancellation,p.jitterCancellation,sizeof c.jitterCancellation);
         c.width=p.alignedUW; c.height=p.alignedUH; c.width_lr=p.rw; c.height_lr=p.rh;
         c.reset=p.reset; c.preExposure=p.preExposure; c.previousPreExposure=p.previousPreExposure;
-        c.rcas=rcas; c.sharpness=sharpness; c.pad=pixelFixFloor; put(slot,0,c); put(slot,kTensor,sizes);
+        c.rcas=rcas; c.sharpness=sharpness; c.pad=pixelFixFloor;
+        if (directOutput) {
+            c.outputOrigin[0]=directOutput->x; c.outputOrigin[1]=directOutput->y;
+            c.outputExtent[0]=directOutput->width; c.outputExtent[1]=directOutput->height;
+        }
+        put(slot,0,c); put(slot,kTensor,sizes);
         SpdConstants ae={}; ae.mips=std::clamp(uint32_t(std::floor(std::log2(std::max(p.rw,p.rh)))),1u,12u);
         ae.groups=ceil_div(p.rw,64)*ceil_div(p.rh,64); ae.invInputSize[0]=1.f/p.rw; ae.invInputSize[1]=1.f/p.rh;
         ae.preExposure=p.preExposure; ae.validSize[0]=p.rw; ae.validSize[1]=p.rh; put(slot,kSpd,ae);
@@ -1896,7 +1914,7 @@ private:
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_tile" ||
+                stage=="post" || stage=="post_direct" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
