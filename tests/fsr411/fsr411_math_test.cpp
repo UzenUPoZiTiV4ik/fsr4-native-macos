@@ -40,6 +40,25 @@ i32 reference_tail(i32 acc, i32 bias, i32 residual, double cs, double rs, double
 
 int main() {
     std::fesetround(FE_TONEAREST);
+    std::array<std::int8_t, 576> lite{};
+    fsr411::PassParams p{};
+    p.input.channels = p.output.channels = 16;
+    p.weights[2] = 0;
+    p.biases[2] = 512;
+    p.q[2] = p.q[3] = {0, 5, 6, 0};
+    auto prove = [&] { return fsr411::prove_lite_cnb_fp32_residual(lite.data(), lite.size(), p); };
+    equal(prove(), true, "Lite FP32 residual proof");
+    equal(fsr411::specialize_metadata(p, false, fsr411::kFp32Residual).values[3][3],
+          fsr411::kFp32Residual, "Lite FP32 preserves static output offset");
+    equal(fsr411::specialize_metadata(p, true, fsr411::kFp32Residual).values[3][3],
+          fsr411::kFp32Residual | fsr411::kDynamicOutputOffset, "Lite FP32 preserves dynamic output offset");
+    equal(fsr411::prove_lite_cnb_fp32_residual(lite.data(), 575, p), false, "Lite FP32 rejects truncated biases");
+    p.q[3].rightShift = 7;
+    equal(prove(), false, "Lite FP32 requires both banks to use the Lite scale");
+    p.q[3].rightShift = 6;
+    const i32 unsafeBias = (1 << 24) + 1;
+    std::memcpy(lite.data() + p.biases[2], &unsafeBias, sizeof(unsafeBias));
+    equal(prove(), false, "Lite FP32 rejects inexact bias");
     for (u32 shift : {1u, 6u, 7u, 8u, 9u, 15u, 30u}) {
         for (i32 value = -131072; value <= 131072; ++value) {
             equal(fsr411::round_shift_even(value, shift), rational_round(value, shift), "RNE rational");
