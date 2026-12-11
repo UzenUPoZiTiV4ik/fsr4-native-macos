@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 try:
     from fsr411.compile_fsr411 import external_post_cnb, math_flags
     from fsr411.lossy_shaders import apply_lossy_post, apply_lossy_post_cells
+    from fsr411.post_mpp import pack_projection_weights, projection_placeholder
     from fsr411.post_optimization import (apply_post_optimization, CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
                                           POST_CACHE_SIDE, POST_PIXELS_PER_GROUP)
 finally:
@@ -319,6 +320,26 @@ class PostOptimizationTests(unittest.TestCase):
                     for dy in range(3):
                         for dx in range(3):
                             self.assertIn((x + dx, y + dy), loaded)
+
+    def test_direct_mpp_projection_matches_packed_ct2d_rows(self):
+        table = ROOT / "third_party/fsr411/shaders/reimpl411/post_rev_411_tables.hlsli"
+        cnb_weights, cnb_biases = next((weights, biases) for _, preset, weights, biases in ct2d_tables()
+                                        if preset == "shaders")
+        raw_weights = b"".join(struct.pack("<i", word) for word in cnb_weights)
+        raw_biases = struct.pack("<32i", *cnb_biases)
+        packed = pack_projection_weights(table.read_text(), raw_biases)
+        self.assertEqual(packed[:128], raw_biases)
+        self.assertEqual(len(packed), 640)
+        for channel in range(32):
+            self.assertEqual(packed[128 + channel::32], raw_weights[channel * 16:(channel + 1) * 16])
+        with self.assertRaises(ValueError):
+            pack_projection_weights(table.read_text(), bytes(128))
+
+        source = next(source for _, preset, profile, source in variants()
+                      if preset == "shaders" and profile == "exact")
+        stub = projection_placeholder(apply_post_optimization(source))
+        self.assertIn("cell * 32u + pk * 8u + ch", stub)
+        self.assertIn("dotProduct + CT2D_S[pk * 8u + ch]", stub)
 
     def test_scalar_and_unrecognized_sources_are_rejected(self):
         source = (ROOT / "third_party/fsr411/shaders/reimpl411/post_rev_411.hlsl").read_text()

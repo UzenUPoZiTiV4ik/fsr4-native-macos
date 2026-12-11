@@ -188,9 +188,10 @@ inline bool shader_bundle_files_ready(const std::string &directory) {
         return [attributes[NSFileType] isEqual:NSFileTypeRegular] &&
             [attributes[NSFileSize] unsignedLongLongValue]>0 && [files isReadableFileAtPath:path];
     };
-    // Inspect every entry: the loader also loads optional helpers. Requiring
-    // generated pass files permits its fallback when a native pass is absent.
+    // Requiring generated pass files permits fallback when a native pass is
+    // absent. POST MPP has its own fallback to the required standard POST.
     for(NSString *name in entries) {
+        if ([name isEqualToString:@"post_mpp"]) continue;
         NSDictionary *entry=entries[name];
         if(![entry isKindOfClass:[NSDictionary class]] || !readyFile(entry[@"library"]) ||
            ![entry[@"entry"] isKindOfClass:[NSString class]] || ![entry[@"entry"] length]) return false;
@@ -754,6 +755,7 @@ public:
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                     } else if (name == "post") {
+                        if (session->kernels.count("post_mpp")) stage = "post_mpp";
                         const bool tileFits = lite_post_tile_fits(*session, p);
                         if (liteLossy && !partial) {
                             const std::string specialized = skip ? "post_reuse" : "post_full";
@@ -1623,6 +1625,24 @@ private:
             // Native stages never execute the generated scalar shader. Avoid
             // compiling unused PSOs (and their large constant-folding graphs).
             const std::string stage=utf8(name);
+            if (stage=="post_mpp") {
+                if (!descriptorPso || !s->postCnbAlias || s->profile!=Profile::ExactFast ||
+                    s->ultraPerformance || s->postPixelsPerGroup!=16) continue;
+                Kernel k;
+                std::string detail;
+                if ([entry isKindOfClass:[NSDictionary class]] &&
+                    load_kernel_entry(buildDir_+"/"+key,entry,stage,"FSR 4.1.1",
+                                      "missing MPP POST threadgroup size",k,detail,true) &&
+                    k.threads.width==256 && k.threads.height==1 && k.threads.depth==1 &&
+                    k.pso.threadExecutionWidth==32 && k.pso.maxTotalThreadsPerThreadgroup>=256 &&
+                    k.literalTables.length==640) {
+                    s->kernels.emplace(stage,std::move(k));
+                } else {
+                    fsr4_logf("FSR 4.1.1: using the standard POST shader (%s)",
+                              detail.empty()?"unsupported MPP POST pipeline or table":detail.c_str());
+                }
+                continue;
+            }
             const int logical=stage.rfind("pass",0)==0?std::atoi(stage.c_str()+4):0;
             if(portable && logical && s->native.count(logical)) {s->kernels.emplace(stage,Kernel{});continue;}
             Kernel k;
@@ -1881,7 +1901,7 @@ private:
     static bool kernel_buffer_kind(const std::string &stage,const std::string &name,KernelBufferBinding &kind) {
         kind=KernelBufferBinding::Unknown;
         if(name=="ScratchBuffer") kind=KernelBufferBinding::Scratch;
-        else if(name=="Fsr411Tables") kind=KernelBufferBinding::LiteralTables;
+        else if(name=="Fsr411Tables" || name=="Fsr411MppWeights") kind=KernelBufferBinding::LiteralTables;
         else if(name=="Fsr411LossyConstants") kind=KernelBufferBinding::LossyConstants;
         else if(name=="Fsr411LossyMotion") kind=KernelBufferBinding::LossyMotion;
         else if(name=="Fsr411LossyPlane") kind=KernelBufferBinding::LossyPlane;
@@ -1896,7 +1916,7 @@ private:
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_tile" ||
+                stage=="post" || stage=="post_mpp" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
@@ -1977,7 +1997,7 @@ private:
         if(slot.stageProfiler) {
             const std::string profiled =
                 (name=="pre_tile" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
+                (name=="post_mpp" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }
