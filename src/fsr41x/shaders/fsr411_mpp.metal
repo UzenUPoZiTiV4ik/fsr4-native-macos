@@ -400,19 +400,29 @@ __attribute__((always_inline)) inline bool matching_layout(thread Source &src, t
     return simd_all(matches);
 }
 
-template <uint I, uint COUNT, bool RELU, class Source, class Destination>
+template <uint I, uint COUNT, bool RELU, bool FP32_RELU = false, class Source, class Destination>
 __attribute__((always_inline)) inline void quantize_into(thread Source &src, thread Destination &dst,
     device const uchar *weights, uint bias_offset, fsr411::Epilogue q, uint target_offset = 0, uint bias_channel = 0) {
     const auto c = src.get_multidimensional_index(I);
     const int4 accumulator(src[I], src[I + 1u], src[I + 2u], src[I + 3u]);
     const int4 bias = fsr411_gpu::load_bias(weights, bias_offset, uint(c[0]) + bias_channel);
-    const char4 value = as_type<char4>(fsr411_gpu::quantize_cnb_intermediate<RELU>(accumulator, bias, q));
+    char4 value;
+    if constexpr (FP32_RELU) {
+        static_assert(RELU, "FP32 candidate is specific to expansion");
+        // The host proves acc+bias fits exactly in FP32. A
+        // power-of-two scale is exact, and ReLU commutes with rint.
+        const float scale = as_type<float>((127u - q.rightShift) << 23u);
+        const float4 rounded = rint(float4(accumulator + bias) * scale);
+        value = char4(clamp(rounded, float4(0.0f), float4(127.0f)));
+    } else {
+        value = as_type<char4>(fsr411_gpu::quantize_cnb_intermediate<RELU>(accumulator, bias, q));
+    }
     dst[target_offset + I] = value.x;
     dst[target_offset + I + 1u] = value.y;
     dst[target_offset + I + 2u] = value.z;
     dst[target_offset + I + 3u] = value.w;
     if constexpr (I + 4u < COUNT)
-        quantize_into<I + 4u, COUNT, RELU>(src, dst, weights, bias_offset, q, target_offset, bias_channel);
+        quantize_into<I + 4u, COUNT, RELU, FP32_RELU>(src, dst, weights, bias_offset, q, target_offset, bias_channel);
 }
 
 template <uint I, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
@@ -901,6 +911,28 @@ __attribute__((always_inline)) inline void load_bypass_tiled(thread Destination 
         load_bypass_tiled<M + 1u, 0, M_TILES, TW, TH, NF, INTERIOR>(dst, scratch, p, group);
 }
 
+#if FSR411_SPECIALIZE
+__attribute__((always_inline)) inline float2 residual_scales(fsr411::Epilogue q) {
+    const uint baseExponent = 127u - q.rightShift;
+    return as_type<float2>((uint2(baseExponent, baseExponent + q.residualShift)) << 23u);
+}
+#endif
+
+template <uint Proof>
+__attribute__((always_inline)) inline uint quantize_output(int4 accumulator, int4 bias, uint packed,
+    fsr411::Epilogue low, fsr411::Epilogue high, bool lowerBank) {
+#if FSR411_SPECIALIZE
+    // Both banks and every transpose tap are bounded before specialization.
+    if (fsr411Spec3.w & Proof) {
+        const float2 scales = lowerBank ? residual_scales(low) : residual_scales(high);
+        const float4 residual = float4(as_type<char4>(packed)) * scales.y;
+        const float4 scaled = fma(float4(accumulator + bias), scales.x, residual);
+        return as_type<uint>(char4(clamp(rint(scaled), float4(-128.0f), float4(127.0f))));
+    }
+#endif
+    return fsr411_gpu::quantize(accumulator, bias, int4(as_type<char4>(packed)), lowerBank ? low : high);
+}
+
 template <uint I, uint COUNT, uint TW, uint TH, uint NF, bool INTERIOR, class Source, class Destination>
 __attribute__((always_inline)) inline void residual_into_fast(thread Source &src, thread Destination &dst,
     device const uchar *scratch, device const uchar *weights,
@@ -914,8 +946,8 @@ __attribute__((always_inline)) inline void residual_into_fast(thread Source &src
     uint packed = 0u;
     if (INTERIOR || (x < p.input.width && y < p.input.height))
         packed = *(device const uint *)(scratch + fsr411::tensor_address(p.input, x, y, channel));
-    const int4 residual = int4(as_type<char4>(packed));
-    const char4 value = as_type<char4>(fsr411_gpu::quantize(accumulator, bias, residual, channel < NF / 2u ? p.q[2] : p.q[3]));
+    const char4 value = as_type<char4>(
+        quantize_output<fsr411::kFp32Residual>(accumulator, bias, packed, p.q[2], p.q[3], channel < NF / 2u));
     dst[I] = value.x;
     dst[I + 1u] = value.y;
     dst[I + 2u] = value.z;
@@ -954,9 +986,9 @@ __attribute__((always_inline)) inline void scatter_outputs(thread Result &result
     const uint y = UPSAMPLE ? iy * 2u + (tap >> 1u) : iy;
     const int4 accumulator(result[I], result[I + 1u], result[I + 2u], result[I + 3u]);
     const int4 bias = fsr411_gpu::load_bias(weights, UPSAMPLE ? p.biases[3] : p.biases[2], channel);
-    const int4 residual = int4(as_type<char4>(residuals[I / 4u]));
-    const fsr411::Epilogue q = UPSAMPLE ? (channel < NF / 4u ? p.q[4] : p.q[5]) : (channel < NF / 2u ? p.q[2] : p.q[3]);
-    const uint value = fsr411_gpu::quantize(accumulator, bias, residual, q);
+    const uint value = quantize_output<UPSAMPLE ? fsr411::kFp32Transpose : fsr411::kFp32Residual>(
+        accumulator, bias, residuals[I / 4u], UPSAMPLE ? p.q[4] : p.q[2],
+        UPSAMPLE ? p.q[5] : p.q[3], channel < (UPSAMPLE ? NF / 4u : NF / 2u));
     *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
     if constexpr (I + 4u < COUNT)
         scatter_outputs<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group, residuals);
@@ -980,9 +1012,9 @@ __attribute__((always_inline)) inline void store_edge(thread Result &result, dev
         uint packed = 0u;
         if (x < residualTensor.width && y < residualTensor.height)
             packed = *(device const uint *)(scratch + fsr411::tensor_address(residualTensor, x, y, channel));
-        const int4 residual = int4(as_type<char4>(packed));
-        const fsr411::Epilogue q = UPSAMPLE ? (channel < NF / 4u ? p.q[4] : p.q[5]) : (channel < NF / 2u ? p.q[2] : p.q[3]);
-        const uint value = fsr411_gpu::quantize(accumulator, bias, residual, q);
+        const uint value = quantize_output<UPSAMPLE ? fsr411::kFp32Transpose : fsr411::kFp32Residual>(
+            accumulator, bias, packed, UPSAMPLE ? p.q[4] : p.q[2],
+            UPSAMPLE ? p.q[5] : p.q[3], channel < (UPSAMPLE ? NF / 4u : NF / 2u));
         *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
     }
     if constexpr (I + 4u < COUNT)
@@ -1009,6 +1041,20 @@ __attribute__((always_inline)) inline void store_fast(thread Result &result, dev
     } else {
         store_edge<0, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group);
     }
+}
+
+template <uint COUNT, class Source, class Destination>
+__attribute__((always_inline)) inline void quantize_expansion(thread Source &result,
+    thread Destination &projection_input, device const uchar *weights,
+    FSR411_PARAMS_ADDRESS fsr411::PassParams &p) {
+    const fsr411::Epilogue q = p.q[1];
+#if FSR411_SPECIALIZE
+    if (fsr411Spec3.w & fsr411::kFp32Expansion) {
+        fsr411_coop::quantize_into<0, COUNT, true, true>(result, projection_input, weights, p.biases[1], q);
+        return;
+    }
+#endif
+    fsr411_coop::quantize_into<0, COUNT, true>(result, projection_input, weights, p.biases[1], q);
 }
 
 template <uint TW, uint TH>
@@ -1050,7 +1096,7 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device con
             (device int8_t *)(weights + p.weights[1]), extents<int, 32, 16>());
         auto result = expansion.template get_destination_cooperative_tensor<decltype(expansion_input), decltype(weight), int>();
         expansion.run(expansion_input, weight, result);
-        fsr411_coop::quantize_into<0, T, true>(result, projection_input, weights, p.biases[1], p.q[1]);
+        quantize_expansion<T>(result, projection_input, weights, p);
     }
     auto weight = tensor<device int8_t, extents<int, 16, 32>, tensor_inline>(
         (device int8_t *)(weights + p.weights[2]), extents<int, 16, 32>());
@@ -1104,7 +1150,7 @@ __attribute__((always_inline)) inline void fnb(device uchar *scratch, device con
             (device int8_t *)(weights + p.weights[1]), extents<int, 2u * NF, NF>());
         auto result = expansion.template get_destination_cooperative_tensor<decltype(expansion_input), decltype(weight), int>();
         expansion.run(expansion_input, weight, result);
-        fsr411_coop::quantize_into<0, 2u * C, true>(result, projection_input, weights, p.biases[1], p.q[1]);
+        quantize_expansion<2u * C>(result, projection_input, weights, p);
     }
     auto weight = tensor<device int8_t, extents<int, NF, 2u * NF>, tensor_inline>(
         (device int8_t *)(weights + p.weights[2]), extents<int, NF, 2u * NF>());
