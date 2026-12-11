@@ -85,6 +85,29 @@ def _float32_ct2d(source):
     return _replace(source, block, replacement)
 
 
+COLOR_FILL_STRIDED = """        [loop] for (uint index = lane; index < FSR411_POST_CACHE_SIDE * FSR411_POST_CACHE_SIDE; index += 256u)
+        {
+            int2 p = origin + int2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE);
+            int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
+            // The allocation keeps the native-scale footprint, but upscaling
+            // uses a smaller rectangle: e.g. 13x13 instead of 20x20 near 2x.
+            // The four-texel margin covers rounding and jitter at tile edges.
+            if (all(uint2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE) <
+                        uint2(ceil(inv_scale * 16.0f)) + 4u))
+                Fsr411PostColor[index] = ApplyMuLaw411(r_input_color[pc], exposure);
+        }"""
+
+COLOR_FILL_DENSE = """        const uint2 activeExtent = uint2(ceil(inv_scale * 16.0f)) + 4u;
+        const uint2 offset = uint2(lane & 15u, lane >> 4u);
+        if (all(offset < activeExtent))
+        {
+            const int2 p = origin + int2(offset);
+            const int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
+            Fsr411PostColor[offset.y * FSR411_POST_CACHE_SIDE + offset.x] =
+                ApplyMuLaw411(r_input_color[pc], exposure);
+        }"""
+
+
 CACHE_HELPERS = r"""
 // A 16x16 output tile shares overlapping 3x3 input footprints. Store the
 // original transform in float32; introducing half here changes the model.
@@ -104,17 +127,7 @@ void Fsr411CachePostColor(uint lane, uint2 outputOrigin, float exposure)
         Fsr411PostColorOrigin = origin;
     if (all(inv_scale <= 1.0f))
     {
-        [loop] for (uint index = lane; index < FSR411_POST_CACHE_SIDE * FSR411_POST_CACHE_SIDE; index += 256u)
-        {
-            int2 p = origin + int2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE);
-            int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
-            // The allocation keeps the native-scale footprint, but upscaling
-            // uses a smaller rectangle: e.g. 13x13 instead of 20x20 near 2x.
-            // The four-texel margin covers rounding and jitter at tile edges.
-            if (all(uint2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE) <
-                        uint2(ceil(inv_scale * 16.0f)) + 4u))
-                Fsr411PostColor[index] = ApplyMuLaw411(r_input_color[pc], exposure);
-        }
+""" + COLOR_FILL_STRIDED + """
     }
     if (lane - CT2D_FIRSTu < 32u)
     {
@@ -130,23 +143,9 @@ void Fsr411CachePostColor(uint lane, uint2 outputOrigin, float exposure)
 """
 
 
-COLOR_FILL_LOOP = """        [loop] for (uint index = lane; index < FSR411_POST_CACHE_SIDE * FSR411_POST_CACHE_SIDE; index += 256u)"""
-COLOR_FILL_DENSE = """        const uint2 activeExtent = uint2(ceil(inv_scale * 16.0f)) + 4u;
-        // A footprint up to 16x16 fits in one write per lane. Keep the
-        // 20-wide storage so consumers and the strided fallback agree.
-        if (all(activeExtent <= 16u))
-        {
-            const uint2 offset = uint2(lane & 15u, lane >> 4u);
-            if (all(offset < activeExtent))
-            {
-                const int2 p = origin + int2(offset);
-                const int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
-                Fsr411PostColor[offset.y * FSR411_POST_CACHE_SIDE + offset.x] =
-                    ApplyMuLaw411(r_input_color[pc], exposure);
-            }
-        }
-        else
-""" + COLOR_FILL_LOOP
+def apply_post_dense_color_fill(source):
+    """Specialize optimized POST for color footprints no larger than 16x16."""
+    return _replace(source, COLOR_FILL_STRIDED, COLOR_FILL_DENSE)
 
 
 EXPOSURE = """#if FFX_MLSR_COLORSPACE == FFX_MLSR_COLORSPACE_LINEAR
@@ -168,7 +167,7 @@ COORDINATES = """    uint gx = GID.x, gy = GID.y;
 """
 
 
-def apply_post_optimization(source, *, dense_color_fill=False):
+def apply_post_optimization(source):
     """Return generated exact/lossy POST with 16x16 output dispatch geometry.
 
     Source shapes must match the pinned common or Ultra Performance import.
@@ -199,8 +198,6 @@ def apply_post_optimization(source, *, dense_color_fill=False):
     source = _replace(source, COORDINATES, coordinates)
     helpers = (CACHE_HELPERS.replace("CT2D_ROWS", str(CT2D_PHASE_ROWS))
                .replace("CT2D_FIRST", str(CT2D_COPY_FIRST_LANE)))
-    if dense_color_fill:
-        helpers = _replace(helpers, COLOR_FILL_LOOP, COLOR_FILL_DENSE)
     source = _replace(source, "[numthreads(256, 1, 1)]", CT2D_HELPER + helpers + "\n[numthreads(256, 1, 1)]")
     source = source.replace("    // ---- CT2D 2x2 + epilogue per output px ----\n", "")
     source = _replace(source, "    [unroll] for (uint pk = 0; pk < 4; pk++)\n",

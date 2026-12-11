@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 try:
     from fsr411.compile_fsr411 import external_post_cnb, math_flags
     from fsr411.lossy_shaders import apply_lossy_post, apply_lossy_post_cells
-    from fsr411.post_optimization import (apply_post_optimization, CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
+    from fsr411.post_optimization import (apply_post_dense_color_fill, apply_post_optimization, CT2D_COPY_FIRST_LANE, CT2D_PHASE_ROWS,
                                           POST_CACHE_SIDE, POST_PIXELS_PER_GROUP)
 finally:
     sys.path.pop(0)
@@ -336,10 +336,12 @@ class PostOptimizationTests(unittest.TestCase):
         for tier, preset, profile, source in variants():
             if preset == "shaders" and profile == "exact":
                 with self.subTest(tier=tier):
-                    hlsl = apply_post_optimization(source, dense_color_fill=True)
+                    stock = apply_post_optimization(source)
+                    hlsl = apply_post_dense_color_fill(stock)
                     self.assertIn("uint2(lane & 15u, lane >> 4u)", hlsl)
                     self.assertIn("Fsr411PostColor[offset.y * FSR411_POST_CACHE_SIDE + offset.x]", hlsl)
-                    self.assertIn("index += 256u", hlsl)
+                    self.assertIn("index += 256u", stock)
+                    self.assertNotIn("index += 256u", hlsl)
                     self.assertEqual(hlsl.count("GroupMemoryBarrierWithGroupSync();"), 1)
 
     def test_scalar_and_unrecognized_sources_are_rejected(self):
