@@ -5,18 +5,18 @@ import sys
 import unittest
 from pathlib import Path
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from fsr412 import compile_fsr412 as compiler
 from fsr412.lossy_shaders import apply_lossy_pre
 from fsr412.optimization import input_color_cache, pre_quad_routing
-from fsr412.pre_opt import PRE_TILE_SIDE, pre_exposure, pre_tile
+from fsr412.pre_opt import PRE_TILE_SIDE, pre_exposure, pre_tile, sample_integer_history
 
 
 class PreTile(unittest.TestCase):
     def test_fp32_coverage(self):
+        import numpy as np
+
         # Include the first/last groups, half-way ties and the host guard's
         # inclusive limit. All operations before floor/rint stay in float32.
         groups = np.arange(0, 7680, 16, dtype=np.float32)[:, None]
@@ -33,6 +33,10 @@ class PreTile(unittest.TestCase):
                 depth = np.rint((pixels + delta) * inv + offset) - origin
                 self.assertGreaterEqual(depth.min(), 0)
                 self.assertLess(depth.max(), PRE_TILE_SIDE)
+
+    def test_integer_history_preserves_unrecognized_source(self):
+        self.assertEqual(sample_integer_history("kernel void other_pre() {}"),
+                         "kernel void other_pre() {}")
 
     def test_linear_pre_variants(self):
         if not (ROOT / "build/fsr412_model/lite-shaders").is_dir():
@@ -52,6 +56,11 @@ class PreTile(unittest.TestCase):
                     if stage != "reuse":
                         text = pre_quad_routing(text)
                     tiled = pre_tile(text)
+                    if (stage == "strict" and row["tier"] in (1080, 2160) and row["depth_inverted"]
+                            and row["low_res_mv"] and not row["jittered_mv"] and not row["auto_exposure"]):
+                        integer_history = sample_integer_history(tiled)
+                        self.assertIn("if (all(_556 == float2(0.0f)))", integer_history)
+                        self.assertEqual(integer_history.count("r_history_color.sample("), 10)
                     self.assertEqual(tiled.count("r_prepared_color.read("), 1)
                     self.assertEqual(tiled.count("fsr412DepthTile[fsr412LaneIndex] = r_depth.read(uint2(fsr412Coord)"),
                                      int(bool(row["low_res_mv"])))
