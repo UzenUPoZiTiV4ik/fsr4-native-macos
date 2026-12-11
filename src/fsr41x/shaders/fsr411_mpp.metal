@@ -941,6 +941,20 @@ __attribute__((always_inline)) inline void gather_residuals(thread Result &resul
         gather_residuals<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, p, group, residuals);
 }
 
+template <bool UPSAMPLE, uint NF>
+__attribute__((always_inline)) inline uint quantize_cnb_output(
+    int4 accumulator, int4 bias, int4 residual, fsr411::Epilogue q) {
+#if FSR411_SPECIALIZE
+    if constexpr (!UPSAMPLE && NF == 16u) {
+        if (fsr411Spec3.w & fsr411::kFp32Residual) {
+            const float4 scaled = fma(float4(accumulator + bias), 1.0f / 64.0f, float4(residual) * 0.5f);
+            return as_type<uint>(char4(clamp(rint(scaled), float4(-128.0f), float4(127.0f))));
+        }
+    }
+#endif
+    return fsr411_gpu::quantize(accumulator, bias, residual, q);
+}
+
 template <uint I, uint COUNT, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
 __attribute__((always_inline)) inline void scatter_outputs(thread Result &result, device uchar *scratch,
     device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, thread const uint *residuals) {
@@ -956,7 +970,7 @@ __attribute__((always_inline)) inline void scatter_outputs(thread Result &result
     const int4 bias = fsr411_gpu::load_bias(weights, UPSAMPLE ? p.biases[3] : p.biases[2], channel);
     const int4 residual = int4(as_type<char4>(residuals[I / 4u]));
     const fsr411::Epilogue q = UPSAMPLE ? (channel < NF / 4u ? p.q[4] : p.q[5]) : (channel < NF / 2u ? p.q[2] : p.q[3]);
-    const uint value = fsr411_gpu::quantize(accumulator, bias, residual, q);
+    const uint value = quantize_cnb_output<UPSAMPLE, NF>(accumulator, bias, residual, q);
     *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
     if constexpr (I + 4u < COUNT)
         scatter_outputs<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group, residuals);
@@ -982,7 +996,7 @@ __attribute__((always_inline)) inline void store_edge(thread Result &result, dev
             packed = *(device const uint *)(scratch + fsr411::tensor_address(residualTensor, x, y, channel));
         const int4 residual = int4(as_type<char4>(packed));
         const fsr411::Epilogue q = UPSAMPLE ? (channel < NF / 4u ? p.q[4] : p.q[5]) : (channel < NF / 2u ? p.q[2] : p.q[3]);
-        const uint value = fsr411_gpu::quantize(accumulator, bias, residual, q);
+        const uint value = quantize_cnb_output<UPSAMPLE, NF>(accumulator, bias, residual, q);
         *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
     }
     if constexpr (I + 4u < COUNT)

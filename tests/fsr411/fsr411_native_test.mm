@@ -261,8 +261,12 @@ int main(int argc, char **argv) {
             if (specialized) {
                 // Build once from the unmodified manifest parameters. Every
                 // case changes dimensions and POST's appended output offset.
+                const bool fp32 = registerOnly && [manifest[@"model"] isEqual:@"normal"] &&
+                    [manifest[@"profile"] isEqual:@"int8-lite"] && [entry[@"kind"] isEqual:@"cnb"] &&
+                    fsr411::prove_lite_cnb_fp32_residual(weight_bytes.data(), weight_bytes.size(), original);
                 const auto metadata = fsr411::specialize_metadata(original,
-                    [entry[@"output_offset_base"] isEqual:@"scratch_append"]);
+                    [entry[@"output_offset_base"] isEqual:@"scratch_append"],
+                    fp32 ? fsr411::kFp32Residual : 0u);
                 MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
                 [values setConstantValues:metadata.values type:MTLDataTypeUInt4
                                 withRange:NSMakeRange(0, fsr411::kPassSpecializationCount)];
