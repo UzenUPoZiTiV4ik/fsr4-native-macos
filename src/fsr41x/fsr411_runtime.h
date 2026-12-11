@@ -279,6 +279,7 @@ struct Kernel {
     std::vector<NSUInteger> samplers;
     int tensorSlot = -1;
     unsigned tileX = 1, tileY = 1;
+    bool preTensorProjection = false;
 };
 struct NativePass {
     id<MTLComputePipelineState> pso = nil;
@@ -341,6 +342,7 @@ struct View {
     Fsr4InputPrepared prepared = {};
     std::string variantKey, backendLabel;
     uint32_t mppFeatures = 0, mppFastPasses = 0;
+    bool preTensorProjection = false;
     bool postCnbAlias = false;
     PostCnbScratchLayout scratchLayout = {};
     id<MTLTexture> history = nil, reprojected = nil, recurrent = nil, autoExposure = nil;
@@ -506,6 +508,7 @@ public:
         if (!slot) return fail(error);
         slot->snapshot = options.snapshot;
         slot->stageProfiler = options.stageProfiler;
+        view.preTensorProjection = false;
         const bool rcas = options.rcas && options.sharpness > 0;
         const bool lossy = profile_is_lossy(options.profile);
         const bool liteLossy = options.modelLite && options.profile==Profile::Int8LiteLossy;
@@ -753,6 +756,8 @@ public:
                     if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
+                        view.preTensorProjection=session->kernels.at(stage).preTensorProjection &&
+                            pNet.alignedUW>=16u && pNet.alignedUH>=16u;
                     } else if (name == "post") {
                         const bool tileFits = lite_post_tile_fits(*session, p);
                         if (liteLossy && !partial) {
