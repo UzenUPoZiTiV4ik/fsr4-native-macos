@@ -32,6 +32,7 @@ from fsr411.post_optimization import apply_post_optimization, POST_PIXELS_PER_GR
 from fsr411.temporal_quality import apply_temporal_quality_pre, apply_temporal_quality_post
 from fsr411.autoexposure import split_autoexposure
 from fsr411.scratch_alias import alias_post_cnb_cache, post_cnb_layout
+from fsr411.post_mpp import lower_projection, pack_projection_weights, projection_placeholder
 
 TIERS = {1080: "reimpl411", 2160: "reimpl2160", 4320: "reimpl4320"}
 
@@ -143,6 +144,8 @@ def math_flags(name: str, profile: str, strict: bool = False) -> list[str]:
     """
     if name == "pre_reuse":
         name = "pre"
+    elif name == "post_mpp":
+        name = "post"
     if name not in ("pre", "post", "ae", "ae_finalize"):
         return []
     if name in ("pre", "post") and profile in FAST_MATH_PROFILES:
@@ -159,6 +162,7 @@ def input_hash(root: Path, options: dict) -> str:
              root / "tools/fsr411/post_optimization.py", root / "tools/fsr411/autoexposure.py"]
     paths.append(root / "tools/fsr411/scratch_alias.py")
     paths.append(root / "tools/fsr411/temporal_quality.py")
+    paths.append(root / "tools/fsr411/post_mpp.py")
     for directory in ("third_party/fsr411/shaders", "third_party/fsr411/ultraperformance", "third_party/fsr4/dx12",
                       "third_party/fsr4/include/gpu", "third_party/fsr4/api/internal/gpu"):
         paths.extend(p for p in (root / directory).rglob("*") if p.is_file())
@@ -303,6 +307,12 @@ def build(args) -> dict:
     if separate_reuse_pre:
         (hlsl / "pre_reuse.hlsl").write_text(reuse_only_pre((hlsl / stages[0]["source"]).read_text()))
         stages.append({"name": "pre_reuse", "index": -1, "source": "pre_reuse.hlsl"})
+    post_mpp = (args.profile == "exact-fast" and not args.ultra_performance
+                and args.optimize and alias_post_cnb)
+    if post_mpp:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_mpp.hlsl").write_text(projection_placeholder((hlsl / post["source"]).read_text()))
+        stages.append({"name": "post_mpp", "index": -1, "source": "post_mpp.hlsl"})
     toolroot = root / "tools/bin"
     kernels = previous.get("kernels", {})
     def save_manifest():
@@ -325,14 +335,18 @@ def build(args) -> dict:
     def kernel_cache_dir(stage, source):
         name = stage["name"]
         relevant = ({k: options[k] for k in ("tier", "depth_inverted", "low_res_mv", "jittered_mv", "colorspace", "auto_exposure", "optimize")}
-                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name == "post"
+                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name in ("post", "post_mpp")
                     else {"colorspace": args.colorspace, "auto_exposure": args.auto_exposure} if name == "rcas" else {})
+        if name == "post_mpp":
+            relevant["post_cnb_layout"] = post_cnb_layout(tier, alias_post_cnb)
         identity = (shared_digest + name + json.dumps(relevant, sort_keys=True) + source
                     + json.dumps(math_flags(name, args.profile, strict)))
         return kernel_cache / hashlib.sha256(identity.encode()).hexdigest()
     only = set(args.only or [s["name"] for s in stages])
     if separate_reuse_pre and "pre" in only:
         only.add("pre_reuse")
+    if post_mpp and "post" in only:
+        only.add("post_mpp")
     unknown = only - {s["name"] for s in stages}
     if unknown:
         raise ValueError(f"unknown stages: {sorted(unknown)}")
@@ -394,6 +408,9 @@ def build(args) -> dict:
         if renamed != 1:
             raise ValueError(f"missing Metal entry for {name}")
         msl, table_bytes = buffer_integer_constants(msl)
+        if name == "post_mpp":
+            msl = lower_projection(msl, post_cnb_layout(tier, alias_post_cnb))
+            table_bytes = pack_projection_weights((hlsl / "post_rev_411_tables.hlsli").read_text(), table_bytes)
         tables_path = output / f"{name}.tables.bin"
         if table_bytes:
             tables_path.write_bytes(table_bytes)
@@ -411,7 +428,8 @@ def build(args) -> dict:
         # which the network amplifies. Use the same ordered arithmetic in the
         # original and optimized PRE/POST, preserving half products as well.
         stage_math = math_flags(name, args.profile, strict)
-        run(["xcrun", "metal", "-std=macos-metal2.3", optimization, *stage_math,
+        language = "-std=metal4.0" if name == "post_mpp" else "-std=macos-metal2.3"
+        run(["xcrun", "metal", language, optimization, *stage_math,
              "-c", metal, "-o", air], output / f"{name}.metal.log")
         run(["xcrun", "metallib", air, "-o", lib_path])
         buffers, textures, samplers = parse_signature(msl, metal_entry)
