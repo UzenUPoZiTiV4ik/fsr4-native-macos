@@ -1,0 +1,82 @@
+{
+  "gpu": "Apple M5",
+  "model": "Full 4.1.1",
+  "fixtures": [
+    {
+      "fixture": "basis",
+      "sums": 512,
+      "scalar": {
+        "exact": 512,
+        "mean_abs": 0.0,
+        "rmse": 0.0,
+        "max_abs": 0.0
+      },
+      "tensor": {
+        "exact": 512,
+        "mean_abs": 0.0,
+        "rmse": 0.0,
+        "max_abs": 0.0
+      },
+      "scalar_closer": 0,
+      "tensor_closer": 0,
+      "tied": 512
+    },
+    {
+      "fixture": "synthetic PRE-like",
+      "sums": 32768,
+      "scalar": {
+        "exact": 0,
+        "mean_abs": 1.7047747546756337e-05,
+        "rmse": 2.7893919005397476e-05,
+        "max_abs": 0.00012184400111436844
+      },
+      "tensor": {
+        "exact": 311,
+        "mean_abs": 3.3290292156609724e-08,
+        "rmse": 4.8374833009932716e-08,
+        "max_abs": 4.3585896492004395e-07
+      },
+      "scalar_closer": 121,
+      "tensor_closer": 32455,
+      "tied": 192
+    },
+    {
+      "fixture": "small operands",
+      "sums": 32768,
+      "scalar": {
+        "exact": 1,
+        "mean_abs": 2.1946039600179157e-08,
+        "rmse": 2.9545061238201557e-08,
+        "max_abs": 1.1899555829586461e-07
+      },
+      "tensor": {
+        "exact": 444,
+        "mean_abs": 3.239895504658641e-11,
+        "rmse": 4.6949934338249285e-11,
+        "max_abs": 4.4292391976341605e-10
+      },
+      "scalar_closer": 19,
+      "tensor_closer": 32737,
+      "tied": 12
+    },
+    {
+      "fixture": "exact cancellation (filter 0)",
+      "sums": 256,
+      "scalar": {
+        "exact": 230,
+        "mean_abs": 5.068141035735607e-07,
+        "rmse": 2.7024413798877354e-06,
+        "max_abs": 2.777576446533203e-05
+      },
+      "tensor": {
+        "exact": 256,
+        "mean_abs": 0.0,
+        "rmse": 0.0,
+        "max_abs": 0.0
+      },
+      "scalar_closer": 0,
+      "tensor_closer": 26,
+      "tied": 230
+    }
+  ]
+}
