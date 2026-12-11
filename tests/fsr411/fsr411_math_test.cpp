@@ -40,6 +40,21 @@ i32 reference_tail(i32 acc, i32 bias, i32 residual, double cs, double rs, double
 
 int main() {
     std::fesetround(FE_TONEAREST);
+    std::array<std::int8_t, 640> blob{};
+    fsr411::PassParams p{};
+    p.input.channels = 16;
+    p.weights[1] = 0;
+    p.biases[1] = 512;
+    p.q[1] = {0, 0, 6, fsr411::kReluBeforeRound};
+    equal(fsr411::prove_fp32_expansion(blob.data(), blob.size(), p), true, "FP32 expansion proof");
+    equal(fsr411::specialize_metadata(p, false, fsr411::kFp32Expansion).values[3][3],
+          fsr411::kFp32Expansion, "FP32 flag preserves static output offset");
+    equal(fsr411::specialize_metadata(p, true, fsr411::kFp32Expansion).values[3][3],
+          fsr411::kFp32Expansion | fsr411::kDynamicOutputOffset, "FP32 flag composes with dynamic output offset");
+    equal(fsr411::prove_fp32_expansion(blob.data(), 639, p), false, "FP32 rejects truncated biases");
+    const i32 unsafeBias = (1 << 24) + 1;
+    std::memcpy(blob.data() + p.biases[1], &unsafeBias, sizeof(unsafeBias));
+    equal(fsr411::prove_fp32_expansion(blob.data(), blob.size(), p), false, "FP32 rejects inexact bias");
     for (u32 shift : {1u, 6u, 7u, 8u, 9u, 15u, 30u}) {
         for (i32 value = -131072; value <= 131072; ++value) {
             equal(fsr411::round_shift_even(value, shift), rational_round(value, shift), "RNE rational");
