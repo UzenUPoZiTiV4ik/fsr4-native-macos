@@ -354,7 +354,8 @@ def main():
     if prepared:
         for stage in ("pre", "pre_reuse"):
             if stage in kernels:
-                register_pre_tile(kernels, out, stage, run)
+                register_pre_tile(kernels, out, stage, run,
+                                  integer_history=stage == "pre" and not a.lossy and not a.ultra_performance)
         base=out/"prepare_color"
         run(["xcrun","metal","-std=macos-metal2.3","-O3","-c",base.with_suffix(".metal"),"-o",base.with_suffix(".air")])
         run(["xcrun","metallib",base.with_suffix(".air"),"-o",base.with_suffix(".metallib")])
