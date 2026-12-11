@@ -29,6 +29,7 @@ from fsr411.lossy import apply_hlsl_lossy
 from fsr411.lossy2 import apply_source as apply_lossy2_source, load as load_lossy2_weights
 from fsr411.lossy_shaders import apply_lossy_pre, apply_lossy_post, apply_lossy_post_cells, reuse_only_pre
 from fsr411.post_optimization import apply_post_optimization, POST_PIXELS_PER_GROUP
+from fsr411.pre_optimization import prepare_depth_tile, sample_integer_history, select_depth_values, tile_depth_reads
 from fsr411.temporal_quality import apply_temporal_quality_pre, apply_temporal_quality_post
 from fsr411.autoexposure import split_autoexposure
 from fsr411.scratch_alias import alias_post_cnb_cache, post_cnb_layout
@@ -59,7 +60,7 @@ def portability_source(text: str, keep_unroll: bool = False) -> str:
     return text if keep_unroll else re.sub(r"\[\s*unroll[^\]]*\]", "[loop]", text)
 
 
-def quad_routing(text: str, tier: int) -> str:
+def quad_routing(text: str, tier: int, *, absolute_lanes: bool = False) -> str:
     """Route the already-rounded half inputs, then compute one packed word/lane.
 
     Each lane evaluates four channels with the original dot2add chain and
@@ -107,6 +108,14 @@ def quad_routing(text: str, tier: int) -> str:
         uint sx = (gid.x << 3u) | (tileStartX >> 1u);
         uint sy = ((gid.y << 3u) | 1u) + (LocalThreadId.x >> 5u);
         ScratchBuffer.Store(sy * STRIDEu + (sx + 1u) * 16u + lane * 4u, packed);"""
+    if absolute_lanes:
+        first_swap = replacement.index("        uint4 acrossX =")
+        sums = replacement.index("        float4 sums;", first_swap)
+        replacement = replacement[:first_swap] + """        uint4 inputs[4] = {
+            QuadReadLaneAt(local, 0u), QuadReadLaneAt(local, 1u),
+            QuadReadLaneAt(local, 2u), QuadReadLaneAt(local, 3u)
+        };
+""" + replacement[sums:]
     return text[:start] + replacement.replace("STRIDEu", str(stride) + "u") + text[end:]
 
 
@@ -159,6 +168,7 @@ def input_hash(root: Path, options: dict) -> str:
              root / "tools/fsr411/post_optimization.py", root / "tools/fsr411/autoexposure.py"]
     paths.append(root / "tools/fsr411/scratch_alias.py")
     paths.append(root / "tools/fsr411/temporal_quality.py")
+    paths.append(root / "tools/fsr411/pre_optimization.py")
     for directory in ("third_party/fsr411/shaders", "third_party/fsr411/ultraperformance", "third_party/fsr4/dx12",
                       "third_party/fsr4/include/gpu", "third_party/fsr4/api/internal/gpu"):
         paths.extend(p for p in (root / directory).rglob("*") if p.is_file())
@@ -237,6 +247,7 @@ def build(args) -> dict:
         if not (overlay / "reimpl411/reimpl_pass1.hlsl").exists():
             raise ValueError("Ultra Performance source overlay has not been imported")
         directories += [overlay / folder for folder in dict.fromkeys(("reimpl411", TIERS[tier]))]
+    optimized_full_pre = args.profile == "exact-fast" and args.optimize and not args.ultra_performance
     for directory in directories:
         for path in directory.glob("*"):
             if path.suffix in (".h", ".hlsl", ".hlsli"):
@@ -247,7 +258,13 @@ def build(args) -> dict:
                     if lossy2_weights and logical in lossy2_weights.layers:
                         source = apply_lossy2_source(source, logical, lossy2_weights.layers[logical])
                 if path.name.startswith("pre_rev_") and path.suffix == ".hlsl" and args.optimize:
-                    source = quad_routing(source, tier)
+                    source = quad_routing(source, tier, absolute_lanes=optimized_full_pre)
+                    if optimized_full_pre:
+                        source = sample_integer_history(source)
+                        if args.low_res_mv:
+                            source = prepare_depth_tile(source)
+                if optimized_full_pre and args.low_res_mv and path.name == "mlsr_optimized_includes.hlsli":
+                    source = tile_depth_reads(select_depth_values(source))
                 if path.name.startswith("post_rev_") and path.suffix == ".hlsl" and args.external_post_cnb:
                     source = external_post_cnb(source, tier)
                 if args.profile in LOSSY_PROFILES and path.suffix == ".hlsl":
