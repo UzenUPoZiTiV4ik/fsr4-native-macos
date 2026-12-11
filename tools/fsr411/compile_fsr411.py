@@ -28,7 +28,7 @@ from fsr411.fsr411_msl import buffer_integer_constants
 from fsr411.lossy import apply_hlsl_lossy
 from fsr411.lossy2 import apply_source as apply_lossy2_source, load as load_lossy2_weights
 from fsr411.lossy_shaders import apply_lossy_pre, apply_lossy_post, apply_lossy_post_cells, reuse_only_pre
-from fsr411.post_optimization import apply_post_optimization, POST_PIXELS_PER_GROUP
+from fsr411.post_optimization import apply_post_dense_color_fill, apply_post_optimization, POST_PIXELS_PER_GROUP
 from fsr411.temporal_quality import apply_temporal_quality_pre, apply_temporal_quality_post
 from fsr411.autoexposure import split_autoexposure
 from fsr411.scratch_alias import alias_post_cnb_cache, post_cnb_layout
@@ -143,6 +143,8 @@ def math_flags(name: str, profile: str, strict: bool = False) -> list[str]:
     """
     if name == "pre_reuse":
         name = "pre"
+    if name == "post_dense":
+        name = "post"
     if name not in ("pre", "post", "ae", "ae_finalize"):
         return []
     if name in ("pre", "post") and profile in FAST_MATH_PROFILES:
@@ -297,6 +299,11 @@ def build(args) -> dict:
     stages += [{"name": "ae", "index": -1, "source": "ae_tiles.hlsl"},
                {"name": "ae_finalize", "index": -1, "source": "ae_finalize.hlsl"},
                {"name": "rcas", "index": 27, "source": "rcas.hlsl"}]
+    dense_post = args.profile == "exact-fast" and args.optimize and args.external_post_cnb and not args.ultra_performance
+    if dense_post:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_dense.hlsl").write_text(apply_post_dense_color_fill((hlsl / post["source"]).read_text()))
+        stages.append({"name": "post_dense", "index": -1, "source": "post_dense.hlsl"})
     # Ultra Performance never reuses inference. Keep optimize=0 as the
     # original shared PRE for numerical and timing comparisons.
     separate_reuse_pre = args.profile in LOSSY_PROFILES and args.optimize and not args.ultra_performance
@@ -325,7 +332,7 @@ def build(args) -> dict:
     def kernel_cache_dir(stage, source):
         name = stage["name"]
         relevant = ({k: options[k] for k in ("tier", "depth_inverted", "low_res_mv", "jittered_mv", "colorspace", "auto_exposure", "optimize")}
-                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name == "post"
+                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name in ("post", "post_dense")
                     else {"colorspace": args.colorspace, "auto_exposure": args.auto_exposure} if name == "rcas" else {})
         identity = (shared_digest + name + json.dumps(relevant, sort_keys=True) + source
                     + json.dumps(math_flags(name, args.profile, strict)))
@@ -333,6 +340,8 @@ def build(args) -> dict:
     only = set(args.only or [s["name"] for s in stages])
     if separate_reuse_pre and "pre" in only:
         only.add("pre_reuse")
+    if dense_post and "post" in only:
+        only.add("post_dense")
     unknown = only - {s["name"] for s in stages}
     if unknown:
         raise ValueError(f"unknown stages: {sorted(unknown)}")
