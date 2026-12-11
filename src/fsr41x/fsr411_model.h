@@ -10,7 +10,9 @@ namespace fsr411 {
 using u32 = metal::uint;
 using i32 = metal::int32_t;
 #else
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 namespace fsr411 {
 using u32 = std::uint32_t;
@@ -18,6 +20,12 @@ using i32 = std::int32_t;
 #endif
 
 enum : u32 { kAbiVersion = 1, kThreads = 128, kNoOffset = 0xffffffffu };
+
+// Pipeline-only bits. They occupy spare bits in specialization word 3.w.
+enum : u32 {
+    kDynamicOutputOffset = 1u,
+    kFp32Expansion = 2u,
+};
 
 // On-device MPP register-layout probe. These are capabilities, not model
 // parameters: PassParams, weights and the on-disk ABI remain unchanged.
@@ -172,12 +180,38 @@ struct PassSpecialization {
     u32 values[kPassSpecializationCount][4];
 };
 
-inline PassSpecialization specialize_metadata(const PassParams &p, bool dynamicOutputOffset) {
+// Bound every expansion dot product and bias in the exact FP32 integer range.
+inline bool prove_fp32_expansion(const void *blob, std::size_t size, const PassParams &p) {
+    const u32 nf = p.input.channels;
+    const auto q = p.q[1];
+    if ((nf != 16 && nf != 32 && nf != 64) || q.accumulatorShift || q.residualShift ||
+        q.rightShift < 6 || q.rightShift > 8 || q.flags != kReluBeforeRound) return false;
+    const auto *weights = static_cast<const std::int8_t *>(blob);
+    const u32 outputs = 2 * nf;
+    const auto weightOffset = p.weights[1];
+    const auto biasOffset = p.biases[1];
+    if (weightOffset > size || outputs * nf > size - weightOffset ||
+        biasOffset > size || outputs * sizeof(i32) > size - biasOffset) return false;
+    for (u32 output = 0; output < outputs; ++output) {
+        i32 bias = 0;
+        std::memcpy(&bias, weights + biasOffset + output * sizeof(i32), sizeof(bias));
+        std::int64_t magnitude = bias < 0 ? -std::int64_t(bias) : bias;
+        for (u32 input = 0; input < nf; ++input) {
+            const i32 w = weights[weightOffset + input * outputs + output];
+            magnitude += 128 * (w < 0 ? -w : w);
+        }
+        if (magnitude > (1 << 24)) return false;
+    }
+    return true;
+}
+
+inline PassSpecialization specialize_metadata(const PassParams &p, bool dynamicOutputOffset, u32 fp32Epilogues = 0) {
     return {{
         {p.input.offset, p.input.strideX, p.input.strideY, p.input.channels},
         {p.input.bankStride, p.output.offset, p.output.strideX, p.output.strideY},
         {p.output.channels, p.output.bankStride, p.skip.offset, p.skip.strideX},
-        {p.skip.strideY, p.skip.channels, p.skip.bankStride, u32(dynamicOutputOffset)},
+        {p.skip.strideY, p.skip.channels, p.skip.bankStride,
+         fp32Epilogues | (dynamicOutputOffset ? kDynamicOutputOffset : 0u)},
         {p.weights[0], p.weights[1], p.weights[2], p.weights[3]},
         {p.biases[0], p.biases[1], p.biases[2], p.biases[3]},
         {p.q[0].accumulatorShift, p.q[0].residualShift, p.q[0].rightShift, p.q[0].flags},
@@ -223,7 +257,7 @@ __attribute__((always_inline)) inline fsr411::PassParams fsr411_specialize(const
     // Widths/heights and the session-appended POST output stay dynamic.
     return {
         {fsr411Spec0.x,fsr411Spec0.y,fsr411Spec0.z,r.input.width,r.input.height,fsr411Spec0.w,fsr411Spec1.x},
-        {fsr411Spec3.w ? r.output.offset : fsr411Spec1.y,fsr411Spec1.z,fsr411Spec1.w,r.output.width,r.output.height,fsr411Spec2.x,fsr411Spec2.y},
+        {(fsr411Spec3.w & fsr411::kDynamicOutputOffset) ? r.output.offset : fsr411Spec1.y,fsr411Spec1.z,fsr411Spec1.w,r.output.width,r.output.height,fsr411Spec2.x,fsr411Spec2.y},
         {fsr411Spec2.z,fsr411Spec2.w,fsr411Spec3.x,r.skip.width,r.skip.height,fsr411Spec3.y,fsr411Spec3.z},
         {fsr411Spec4.x,fsr411Spec4.y,fsr411Spec4.z,fsr411Spec4.w},
         {fsr411Spec5.x,fsr411Spec5.y,fsr411Spec5.z,fsr411Spec5.w},

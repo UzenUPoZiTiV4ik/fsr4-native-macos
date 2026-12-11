@@ -400,19 +400,29 @@ __attribute__((always_inline)) inline bool matching_layout(thread Source &src, t
     return simd_all(matches);
 }
 
-template <uint I, uint COUNT, bool RELU, class Source, class Destination>
+template <uint I, uint COUNT, bool RELU, bool FP32_RELU = false, class Source, class Destination>
 __attribute__((always_inline)) inline void quantize_into(thread Source &src, thread Destination &dst,
     device const uchar *weights, uint bias_offset, fsr411::Epilogue q, uint target_offset = 0, uint bias_channel = 0) {
     const auto c = src.get_multidimensional_index(I);
     const int4 accumulator(src[I], src[I + 1u], src[I + 2u], src[I + 3u]);
     const int4 bias = fsr411_gpu::load_bias(weights, bias_offset, uint(c[0]) + bias_channel);
-    const char4 value = as_type<char4>(fsr411_gpu::quantize_cnb_intermediate<RELU>(accumulator, bias, q));
+    char4 value;
+    if constexpr (FP32_RELU) {
+        static_assert(RELU, "FP32 candidate is specific to expansion");
+        // The host proves acc+bias fits exactly in FP32. A
+        // power-of-two scale is exact, and ReLU commutes with rint.
+        const float scale = as_type<float>((127u - q.rightShift) << 23u);
+        const float4 rounded = rint(float4(accumulator + bias) * scale);
+        value = char4(clamp(rounded, float4(0.0f), float4(127.0f)));
+    } else {
+        value = as_type<char4>(fsr411_gpu::quantize_cnb_intermediate<RELU>(accumulator, bias, q));
+    }
     dst[target_offset + I] = value.x;
     dst[target_offset + I + 1u] = value.y;
     dst[target_offset + I + 2u] = value.z;
     dst[target_offset + I + 3u] = value.w;
     if constexpr (I + 4u < COUNT)
-        quantize_into<I + 4u, COUNT, RELU>(src, dst, weights, bias_offset, q, target_offset, bias_channel);
+        quantize_into<I + 4u, COUNT, RELU, FP32_RELU>(src, dst, weights, bias_offset, q, target_offset, bias_channel);
 }
 
 template <uint I, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
@@ -1011,6 +1021,20 @@ __attribute__((always_inline)) inline void store_fast(thread Result &result, dev
     }
 }
 
+template <uint COUNT, class Source, class Destination>
+__attribute__((always_inline)) inline void quantize_expansion(thread Source &result,
+    thread Destination &projection_input, device const uchar *weights,
+    FSR411_PARAMS_ADDRESS fsr411::PassParams &p) {
+    const fsr411::Epilogue q = p.q[1];
+#if FSR411_SPECIALIZE
+    if (fsr411Spec3.w & fsr411::kFp32Expansion) {
+        fsr411_coop::quantize_into<0, COUNT, true, true>(result, projection_input, weights, p.biases[1], q);
+        return;
+    }
+#endif
+    fsr411_coop::quantize_into<0, COUNT, true>(result, projection_input, weights, p.biases[1], q);
+}
+
 template <uint TW, uint TH>
 __attribute__((always_inline)) inline void cnb(device uchar *scratch, device const uchar *weights,
     FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
@@ -1050,7 +1074,7 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device con
             (device int8_t *)(weights + p.weights[1]), extents<int, 32, 16>());
         auto result = expansion.template get_destination_cooperative_tensor<decltype(expansion_input), decltype(weight), int>();
         expansion.run(expansion_input, weight, result);
-        fsr411_coop::quantize_into<0, T, true>(result, projection_input, weights, p.biases[1], p.q[1]);
+        quantize_expansion<T>(result, projection_input, weights, p);
     }
     auto weight = tensor<device int8_t, extents<int, 16, 32>, tensor_inline>(
         (device int8_t *)(weights + p.weights[2]), extents<int, 16, 32>());
@@ -1104,7 +1128,7 @@ __attribute__((always_inline)) inline void fnb(device uchar *scratch, device con
             (device int8_t *)(weights + p.weights[1]), extents<int, 2u * NF, NF>());
         auto result = expansion.template get_destination_cooperative_tensor<decltype(expansion_input), decltype(weight), int>();
         expansion.run(expansion_input, weight, result);
-        fsr411_coop::quantize_into<0, 2u * C, true>(result, projection_input, weights, p.biases[1], p.q[1]);
+        quantize_expansion<2u * C>(result, projection_input, weights, p);
     }
     auto weight = tensor<device int8_t, extents<int, NF, 2u * NF>, tensor_inline>(
         (device int8_t *)(weights + p.weights[2]), extents<int, NF, 2u * NF>());
