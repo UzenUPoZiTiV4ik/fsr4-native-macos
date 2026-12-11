@@ -1272,12 +1272,15 @@ private:
         compile.mathMode = MTLMathModeFast;
         auto library = source ? [device_ newLibraryWithSource:source options:compile error:&detail] : nil;
         auto function = [library newFunctionWithName:@"fsr41x_rg_heads_mpp"];
-        auto descriptor = [MTLComputePipelineDescriptor new];
-        descriptor.computeFunction = function;
-        descriptor.maxTotalThreadsPerThreadgroup = 256;
-        descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-        auto pso = function ? [device_ newComputePipelineStateWithDescriptor:descriptor
-            options:MTLPipelineOptionNone reflection:nil error:&detail] : nil;
+        id<MTLComputePipelineState> pso = nil;
+        if (function) {
+            auto descriptor = [MTLComputePipelineDescriptor new];
+            descriptor.computeFunction = function;
+            descriptor.maxTotalThreadsPerThreadgroup = 256;
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            pso = [device_ newComputePipelineStateWithDescriptor:descriptor
+                options:MTLPipelineOptionNone reflection:nil error:&detail];
+        }
         if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 256 ||
             pso.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength) {
             fsr4_logf("FSR 4.1.1: using standard Reduced Grid heads (%s)", metal_error(detail).c_str());
