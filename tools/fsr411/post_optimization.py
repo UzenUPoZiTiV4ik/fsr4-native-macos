@@ -13,6 +13,9 @@ same 256x1x1 threadgroup. Record post_pixels_per_group=16 in variant metadata
 and include this module in the build cache identity when enabling it.
 """
 
+import re
+
+
 POST_PIXELS_PER_GROUP = 16
 POST_CACHE_SIDE = 20
 MARKER = ("// fsr411-generated-post-color-cache: output-tile=16 cache-side=20 active-load=1 exact-float-ct2d=1"
@@ -147,6 +150,32 @@ COORDINATES = """    uint gx = GID.x, gy = GID.y;
     if (ix >= w2 || iy >= h2)
         return;
 """
+
+
+def apply_rcas_history_post(source: str) -> str:
+    """Emit a POST variant that stores temporal state for a separate RCAS dispatch."""
+    result, count = re.subn(
+        r"        float3 final_color = res;\n"
+        r"(?:        // [^\n]*\n)*"
+        r"        if \(convert\)\n"
+        r"            final_color = RemoveMuLaw411\(final_color\) / exposure;\n"
+        r"        final_color = clamp\(final_color, 0\.0f, 64000\.0f\);\n"
+        r"        rw_mlsr_output_color\[tid\] = final_color;\n",
+        "", source,
+    )
+    if count != 1:
+        raise ValueError("unexpected Full POST output store for RCAS history")
+    return result
+
+
+def apply_rcas_history_load(source: str) -> str:
+    """Preserve the old POST output clamp on each RCAS input tap."""
+    load = "    return float4(r_rcas_input[p], 0.f);"
+    if source.count(load) != 1:
+        raise ValueError("unexpected RCAS input load")
+    # Both clamp endpoints are exactly representable in binary16. Moving the
+    # clamp after the FP16 store gives the same clamped value for finite RGB.
+    return source.replace(load, "    return float4(clamp(r_rcas_input[p], 0.0f, 64000.0f), 0.f);")
 
 
 def apply_post_optimization(source):
