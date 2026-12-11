@@ -484,11 +484,20 @@ public:
         const bool native_or_portable = kind != Kernels::Reference;
         std::string rgVariant;
         id<MTLBuffer> rgHeadsTable = nil;
+        id<MTLComputePipelineState> rgHeadsPipeline = nil;
+        bool rgMppHeads = false;
         if (rgGeom.active) {
             if (!session->native.count(13)) return fail("reduced-grid session lacks native post_cnb (pass 13)");
             if (!ensure_rg_library(error)) return fail(error);
             rgHeadsTable = ensure_rg_heads_table(options.modelLite, rgGeom.ultraPerformance, options.allowCompile, error);
             if (!rgHeadsTable) return fail(error);
+            rgHeadsPipeline = rgHeadsPso_;
+            rgMppHeads = kind==Kernels::Mpp && !options.modelLite && !rgGeom.ultraPerformance &&
+                mpp_tuning_enabled() && ensure_rg_mpp_heads(rgHeadsTable);
+            if (rgMppHeads) {
+                rgHeadsPipeline = rgHeadsMppPso_;
+                rgHeadsTable = rgHeadsMppTable_;
+            }
             rgVariant = session->key + "_rg_" + std::to_string(rgGeom.iw) + "x" + std::to_string(rgGeom.ih)
                 + (p.lowResMV ? "" : "_dmv")
                 + (rgGeom.fastHistory ? "_h10" : "_h16");
@@ -779,9 +788,9 @@ public:
                     rg_dispatch(enc, m4, *slot, "rg_warp_features", rgWarp, {{slot->constants, kRgWarp}},
                                 {b.motion, b.depth, bNet.recurrent, recCur}, rgGeom.iw, rgGeom.ih, 8);
                 } else {
-                    rg_dispatch(enc, m4, *slot, "rg_heads", rgHeadsPso_,
+                    rg_dispatch(enc, m4, *slot, "rg_heads", rgHeadsPipeline,
                                 {{slot->constants, kRgHeads}, {rgHeadsTable, 0}, {view.scratch, 0}},
-                                {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16);
+                                {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16, rgMppHeads);
                 }
                 auto finalColor = rgGeom.usePreTonemapped
                     ? view.rgPreparedColor
@@ -875,6 +884,9 @@ private:
     id<MTLComputePipelineState> rgPreparePso_ = nil, rgHeadsPso_ = nil, rgMotionDisplayPso_ = nil;
     std::map<uint32_t, id<MTLComputePipelineState>> rgFinalPsos_, rgWarpPsos_;
     id<MTLBuffer> rgHeadsTables_[4] = {};
+    id<MTLBuffer> rgHeadsMppTable_ = nil;
+    id<MTLComputePipelineState> rgHeadsMppPso_ = nil;
+    bool rgHeadsMppAttempted_ = false;
     id<MTLSamplerState> sampler_ = nil;
     id<MTLTexture> exposureOne_ = nil;
     // Simd probe result per Runtime (one device): -1 unknown, 0 failed, 1 ok.
@@ -1239,6 +1251,44 @@ private:
             return false;
         }
         rgLib_ = library;
+        return true;
+    }
+
+    bool ensure_rg_mpp_heads(id<MTLBuffer> stockTable) {
+        if (rgHeadsMppAttempted_) return rgHeadsMppPso_ != nil;
+        rgHeadsMppAttempted_ = true;
+        if (stockTable.length != sizeof(fsr41x_rg::RgHeadsTable) ||
+            device_.maxThreadsPerThreadgroup.width < 256) return false;
+        fsr41x_rg::RgHeadsTable stock;
+        fsr41x_rg::RgHeadsMppTable packed;
+        memcpy(&stock, stockTable.contents, sizeof(stock));
+        if (!fsr41x_rg::pack_mpp_heads(stock, packed)) return false;
+
+        NSError *detail = nil;
+        NSString *path = ns(root_ + "/src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal");
+        NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&detail];
+        MTLCompileOptions *compile = [MTLCompileOptions new];
+        compile.languageVersion = MTLLanguageVersion4_0;
+        compile.mathMode = MTLMathModeFast;
+        auto library = source ? [device_ newLibraryWithSource:source options:compile error:&detail] : nil;
+        auto function = [library newFunctionWithName:@"fsr41x_rg_heads_mpp"];
+        id<MTLComputePipelineState> pso = nil;
+        if (function) {
+            auto descriptor = [MTLComputePipelineDescriptor new];
+            descriptor.computeFunction = function;
+            descriptor.maxTotalThreadsPerThreadgroup = 256;
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            pso = [device_ newComputePipelineStateWithDescriptor:descriptor
+                options:MTLPipelineOptionNone reflection:nil error:&detail];
+        }
+        if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 256 ||
+            pso.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength) {
+            fsr4_logf("FSR 4.1.1: using standard Reduced Grid heads (%s)", metal_error(detail).c_str());
+            return false;
+        }
+        rgHeadsMppTable_ = [device_ newBufferWithBytes:&packed length:sizeof(packed) options:MTLResourceStorageModeShared];
+        if (!rgHeadsMppTable_) return false;
+        rgHeadsMppPso_ = pso;
         return true;
     }
 
@@ -1819,12 +1869,12 @@ private:
 
     void rg_dispatch(id __strong &enc, bool m4, FrameSlot &slot, const std::string &name, id<MTLComputePipelineState> pso,
                      std::initializer_list<BufferBinding> buffers, std::initializer_list<id<MTLTexture>> textures,
-                     uint32_t width, uint32_t height, uint32_t side) {
+                     uint32_t width, uint32_t height, uint32_t side, bool linear = false) {
         if (slot.stageProfiler) slot.stageProfiler->begin_stage(enc, name);
         bind_dense(enc, m4, slot, name, buffers, textures);
         [enc setComputePipelineState:pso];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(width, side), ceil_div(height, side), 1)
-            threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
+            threadsPerThreadgroup:linear ? MTLSizeMake(side * side, 1, 1) : MTLSizeMake(side, side, 1)];
         barrier(enc, m4);
         if (slot.stageProfiler) slot.stageProfiler->end_stage(enc);
     }

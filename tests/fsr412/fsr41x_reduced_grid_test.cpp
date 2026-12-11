@@ -41,6 +41,29 @@ void check(bool passed, const char *what) {
     }
 }
 
+void test_mpp_heads_table() {
+    RgHeadsTable original{};
+    original.scaleLog2E = 0.001f;
+    for (unsigned channel = 0; channel < 32; ++channel) {
+        original.biases[channel] = int32_t(channel) - 16;
+        for (unsigned input = 0; input < 16; ++input)
+            original.weights[channel * 16 + input] = float(int32_t((channel * 17 + input) & 255u) - 128);
+    }
+    RgHeadsMppTable packed{};
+    check(pack_mpp_heads(original, packed), "pack exact signed CT2D weights");
+    check(packed.scaleLog2E == original.scaleLog2E, "keep CT2D scale");
+    for (unsigned channel = 0; channel < 32; ++channel) {
+        check(packed.biases[channel] == original.biases[channel], "keep phase and channel biases");
+        for (unsigned input = 0; input < 16; ++input)
+            check(packed.weights[input][channel] == original.weights[channel * 16 + input], "transpose CT2D rows");
+    }
+    original.weights[0] = 0.5f;
+    check(!pack_mpp_heads(original, packed), "reject fractional weights");
+    original.weights[0] = -128.0f;
+    original.biases[0] = std::numeric_limits<int32_t>::min();
+    check(!pack_mpp_heads(original, packed), "reject dot product outside exact FP32 range");
+}
+
 void test_settings() {
     const Config cfg;
     check(!cfg.enabled && cfg.gridDiv == 0 && cfg.filterWidth == 0 && cfg.frameSkip == 0, "default settings");
@@ -323,6 +346,7 @@ void test_frame_skip() {
 } // namespace
 
 int main() {
+    test_mpp_heads_table();
     test_settings();
     test_eligibility();
     test_geometry();
