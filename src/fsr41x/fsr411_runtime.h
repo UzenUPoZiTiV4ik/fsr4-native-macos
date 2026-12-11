@@ -763,6 +763,10 @@ public:
                             else if (tileFits && session->kernels.count("post_tile")) stage = "post_tile";
                         } else if (tileFits && session->kernels.count("post_tile")) {
                             stage = "post_tile";
+                        } else if (4u*p.rw <= 3u*p.alignedUW && 4u*p.rh <= 3u*p.alignedUH &&
+                                   session->kernels.count("post_dense")) {
+                            // ceil(16 * inv_scale) + 4 fits on both axes.
+                            stage = "post_dense";
                         }
                     }
                     // Lite pad1 and pad1b clear disjoint planes. Diagnostic
@@ -1896,7 +1900,7 @@ private:
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_tile" ||
+                stage=="post" || stage=="post_dense" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
@@ -1977,7 +1981,7 @@ private:
         if(slot.stageProfiler) {
             const std::string profiled =
                 (name=="pre_tile" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
+                (name=="post_dense" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }
