@@ -492,11 +492,11 @@ public:
             rgHeadsTable = ensure_rg_heads_table(options.modelLite, rgGeom.ultraPerformance, options.allowCompile, error);
             if (!rgHeadsTable) return fail(error);
             rgHeadsPipeline = rgHeadsPso_;
-            rgMppHeads = kind==Kernels::Mpp && !options.modelLite && !rgGeom.ultraPerformance &&
-                mpp_tuning_enabled() && ensure_rg_mpp_heads(rgHeadsTable);
+            rgMppHeads = kind==Kernels::Mpp && !rgGeom.ultraPerformance &&
+                mpp_tuning_enabled() && ensure_rg_mpp_heads(rgHeadsTable, options.modelLite);
             if (rgMppHeads) {
                 rgHeadsPipeline = rgHeadsMppPso_;
-                rgHeadsTable = rgHeadsMppTable_;
+                rgHeadsTable = rgHeadsMppTable_[options.modelLite];
             }
             rgVariant = session->key + "_rg_" + std::to_string(rgGeom.iw) + "x" + std::to_string(rgGeom.ih)
                 + (p.lowResMV ? "" : "_dmv")
@@ -884,9 +884,10 @@ private:
     id<MTLComputePipelineState> rgPreparePso_ = nil, rgHeadsPso_ = nil, rgMotionDisplayPso_ = nil;
     std::map<uint32_t, id<MTLComputePipelineState>> rgFinalPsos_, rgWarpPsos_;
     id<MTLBuffer> rgHeadsTables_[4] = {};
-    id<MTLBuffer> rgHeadsMppTable_ = nil;
+    // Normal Full and Lite share a pipeline but have different head weights.
+    id<MTLBuffer> rgHeadsMppTable_[2] = {};
     id<MTLComputePipelineState> rgHeadsMppPso_ = nil;
-    bool rgHeadsMppAttempted_ = false;
+    bool rgHeadsMppAttempted_[2] = {};
     id<MTLSamplerState> sampler_ = nil;
     id<MTLTexture> exposureOne_ = nil;
     // Simd probe result per Runtime (one device): -1 unknown, 0 failed, 1 ok.
@@ -1254,9 +1255,9 @@ private:
         return true;
     }
 
-    bool ensure_rg_mpp_heads(id<MTLBuffer> stockTable) {
-        if (rgHeadsMppAttempted_) return rgHeadsMppPso_ != nil;
-        rgHeadsMppAttempted_ = true;
+    bool ensure_rg_mpp_heads(id<MTLBuffer> stockTable, bool lite) {
+        if (rgHeadsMppAttempted_[lite]) return rgHeadsMppTable_[lite] != nil;
+        rgHeadsMppAttempted_[lite] = true;
         if (stockTable.length != sizeof(fsr41x_rg::RgHeadsTable) ||
             device_.maxThreadsPerThreadgroup.width < 256) return false;
         fsr41x_rg::RgHeadsTable stock;
@@ -1264,6 +1265,13 @@ private:
         memcpy(&stock, stockTable.contents, sizeof(stock));
         if (!fsr41x_rg::pack_mpp_heads(stock, packed)) return false;
 
+        if (!rgHeadsMppPso_ && !create_rg_mpp_pipeline()) return false;
+        rgHeadsMppTable_[lite] = [device_ newBufferWithBytes:&packed length:sizeof(packed)
+                                                       options:MTLResourceStorageModeShared];
+        return rgHeadsMppTable_[lite] != nil;
+    }
+
+    bool create_rg_mpp_pipeline() {
         NSError *detail = nil;
         NSString *path = ns(root_ + "/src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal");
         NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&detail];
@@ -1283,11 +1291,9 @@ private:
         }
         if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 256 ||
             pso.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength) {
-            fsr4_logf("FSR 4.1.1: using standard Reduced Grid heads (%s)", metal_error(detail).c_str());
+            fsr4_logf("FSR 4.1.x: using standard Reduced Grid heads (%s)", metal_error(detail).c_str());
             return false;
         }
-        rgHeadsMppTable_ = [device_ newBufferWithBytes:&packed length:sizeof(packed) options:MTLResourceStorageModeShared];
-        if (!rgHeadsMppTable_) return false;
         rgHeadsMppPso_ = pso;
         return true;
     }
