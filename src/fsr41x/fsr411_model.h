@@ -27,6 +27,7 @@ enum : u32 {
     kFp32Expansion = 2u,
     kFp32Residual = 4u,
     kFp32Transpose = 8u,
+    kFp32FirstConv = 32u,
 };
 
 // On-device MPP register-layout probe. These are capabilities, not model
@@ -189,10 +190,10 @@ inline u32 prove_fp32_epilogues(const void *blob, std::size_t size, const PassPa
     if (nf != 16 && nf != 32 && nf != 64) return 0;
     const auto *weights = static_cast<const std::int8_t *>(blob);
     auto fits = [&](u32 layer, u32 inputs, u32 outputs, u32 taps,
-                    u32 residualLow, u32 residualHigh) {
+                    u32 residualLow, u32 residualHigh, u32 bank = 0) {
         const std::size_t columns = outputs * taps;
-        const auto weightOffset = p.weights[layer];
-        const auto biasOffset = p.biases[layer];
+        const std::size_t weightOffset = p.weights[layer] + bank * columns * inputs;
+        const std::size_t biasOffset = p.biases[layer] + bank * columns * sizeof(i32);
         if (weightOffset > size || columns * inputs > size - weightOffset ||
             biasOffset > size || outputs * sizeof(i32) > size - biasOffset) return false;
         for (std::size_t column = 0; column < columns; ++column) {
@@ -215,14 +216,21 @@ inline u32 prove_fp32_epilogues(const void *blob, std::size_t size, const PassPa
     };
 
     u32 result = 0;
+    const auto first = p.q[0];
+    // Each 16-channel HWIO bank has its own 3x3 weights and biases.
+    if (!first.flags && !first.accumulatorShift && !first.residualShift &&
+        first.rightShift >= 7 && first.rightShift <= 9 &&
+        fits(0, 9 * 16, 16, 1, 0, 0) &&
+        (nf != 64 || fits(0, 9 * 16, 16, 1, 0, 0, 1)))
+        result |= kFp32FirstConv;
     const auto expansion = p.q[1];
     if (!expansion.accumulatorShift && !expansion.residualShift &&
         expansion.rightShift >= 6 && expansion.rightShift <= 8 && expansion.flags == kReluBeforeRound &&
         fits(1, nf, 2 * nf, 1, 0, 0)) result |= kFp32Expansion;
-    if ((nf == 16 || nf == 64) && residual(p.q[2]) && residual(p.q[3]) &&
+    if (residual(p.q[2]) && residual(p.q[3]) &&
         fits(2, 2 * nf, nf, 1, 128u << p.q[2].residualShift, 128u << p.q[3].residualShift))
         result |= kFp32Residual;
-    if (nf == 64 && p.output.channels == 32 && residual(p.q[4]) && residual(p.q[5]) &&
+    if ((nf == 64 || nf == 32) && p.output.channels == nf / 2 && residual(p.q[4]) && residual(p.q[5]) &&
         fits(3, nf, nf / 2, 4, 128u << p.q[4].residualShift, 128u << p.q[5].residualShift))
         result |= kFp32Transpose;
     return result;

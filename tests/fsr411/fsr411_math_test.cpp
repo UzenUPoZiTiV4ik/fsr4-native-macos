@@ -61,6 +61,36 @@ int main() {
     equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), p), fsr411::kFp32Expansion, "FP32 rejects inexact bias");
     equal(fsr411::prove_fp32_epilogues(blob.data(), 512, p), 0, "FP32 rejects truncated tables");
 
+    // Check the packed low byte independently against the rational oracle.
+    for (u32 shift : {6u, 7u, 8u, 9u}) {
+        for (i32 q = -130; q <= 130; ++q) for (i32 delta : {-1, 0, 1}) {
+            const i32 n = q * (1 << shift) + (1 << (shift-1)) + delta;
+            constexpr float base = 12582912.f;
+            float rounded = std::fma(float(n), std::ldexp(1.f, -int(shift)), base);
+            for (i32 lo : {-128, 0}) {
+                float clamped = std::fmin(base + 127, std::fmax(base + lo, rounded));
+                u32 bits;
+                std::memcpy(&bits, &clamped, sizeof(bits));
+                i32 want = fsr411::clamp_s8(rational_round(n, shift));
+                equal(bits & 255u, u32(want < lo ? lo : want) & 255u, "packed tie and clamp");
+            }
+        }
+    }
+    fsr411::PassParams banked{};
+    banked.input.channels = 64;
+    banked.q[0].rightShift = 7;
+    banked.biases[0] = 2 * 144 * 16;
+    std::array<std::int8_t, 2 * 144 * 16 + 128> banks{};
+    auto eligible = [&]() {
+        return fsr411::prove_fp32_epilogues(banks.data(), banks.size(), banked) & fsr411::kFp32FirstConv;
+    };
+    equal(eligible(), fsr411::kFp32FirstConv, "both first convolution banks fit");
+    banked.q[0].flags = fsr411::kFirstTapBias;
+    equal(eligible(), 0, "border bias requires integer path");
+    banked.q[0].flags = 0;
+    std::memcpy(banks.data() + banked.biases[0] + 64, &unsafeBias, sizeof(unsafeBias));
+    equal(eligible(), 0, "reject unsafe second bank");
+
     for (u32 shift : {1u, 6u, 7u, 8u, 9u, 15u, 30u}) {
         for (i32 value = -131072; value <= 131072; ++value) {
             equal(fsr411::round_shift_even(value, shift), rational_round(value, shift), "RNE rational");
