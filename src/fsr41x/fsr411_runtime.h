@@ -501,8 +501,16 @@ public:
             if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
+        // Only the RG graph bypasses POST, the sole consumer of PRE's
+        // reprojected color. Never change the shared session for other views.
+        const bool rgPre = rgGeom.active && options.modelLite && session->kernels.count("pre_rg") &&
+            rgGeom.netTier == 1080 && !rgGeom.ultraPerformance && p.lowResMV && p.depthReversed &&
+            !p.jitteredMV && !p.autoExposure && options.colorspace == 0 &&
+            !options.reducedGrid.frameSkip && !options.reducedGrid.useColorTile &&
+            options.reducedGrid.gridDiv == 0 && p.rw * 3u <= p.uw * 2u && p.rw * 3u + 3u >= p.uw * 2u &&
+            p.rh * 3u <= p.uh * 2u && p.rh * 3u + 3u >= p.uh * 2u;
         bool rgZeroTargets = false;
-        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error)) return fail(error);
+        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgPre, rgZeroTargets, metal4Buffer, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
@@ -537,10 +545,10 @@ public:
             rgSkipRuleMask = fsr41x_rg::resolve_skip_rule_mask(options.reducedGrid.skipRules, !supportsApple10_);
             const bool rgSkipParticle = rgSkip && (rgSkipRuleMask & fsr41x_rg::kSkipRuleParticle) != 0u;
             const bool rgFinalPreTonemapped = rgGeom.usePreTonemapped
-                || (!rgSkip && !rgGeom.nonLinear && session->preparedColor);
+                || (!rgPre && !rgSkip && !rgGeom.nonLinear && session->preparedColor);
             const uint32_t mask = rg_function_mask(options.reducedGrid, p, rgSkip, rcas,
                 rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle);
-            rgFinal = rg_final_pso(mask, error);
+            rgFinal = rg_final_pso(mask | (uint32_t(rgPre) << kRgLiteDepth), error);
             if (!rgFinal) return fail(error);
             if (rgSkip) {
                 rgWarp = rg_warp_pso(mask, error);
@@ -656,7 +664,7 @@ public:
             }
             // prepare_color depends only on color and exposure. With direct
             // color and a stable neutral exposure it can overlap depth/MV copies.
-            const bool needNetPrepare = !rgSkip && session->preparedColor;
+            const bool needNetPrepare = !rgPre && !rgSkip && session->preparedColor;
             const bool earlyPrepare = needNetPrepare && copied && b.color == frame.color &&
                 neutral && !updateExposure && !slot->snapshot && !slot->stageProfiler;
             if (earlyPrepare)
@@ -755,7 +763,8 @@ public:
                     std::string stage = name;
                     if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
-                        if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
+                        if (rgPre) stage = "pre_rg";
+                        else if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                         view.preTensorProjection=session->kernels.at(stage).preTensorProjection &&
                             pNet.alignedUW>=16u && pNet.alignedUH>=16u;
                     } else if (name == "post") {
@@ -790,7 +799,7 @@ public:
                 }
                 auto finalColor = rgGeom.usePreTonemapped
                     ? view.rgPreparedColor
-                    : ((!rgSkip && !rgGeom.nonLinear && session->preparedColor) ? view.preparedColor : b.color);
+                    : ((!rgPre && !rgSkip && !rgGeom.nonLinear && session->preparedColor) ? view.preparedColor : b.color);
                 rg_dispatch(enc, m4, *slot, "rg_final", rgFinal, {{slot->constants, kRgFinal}},
                             {bNet.history, b.motion, b.depth, finalColor, b.exposure,
                              view.rgHeads, view.autoExposure, histCur, b.output},
@@ -1073,7 +1082,7 @@ private:
         return target != nil;
     }
     bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o,
-                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4, std::string &error) {
+                        const fsr41x_rg::Geometry &rg, bool rgPre, bool &rgZeroTargets, bool metal4, std::string &error) {
         // Only transient targets use explicit Metal 4 ordering. Classic
         // can span encoders (profiling) and depends on automatic tracking.
         // Recreate temporaries on a switch back, preserving temporal state.
@@ -1111,7 +1120,8 @@ private:
         if (rg.active) {
             rgZeroTargets = v.rgIW != rg.iw || v.rgIH != rg.ih || !v.rgRecurrent[0] || !v.rgRecurrent[1] || !v.rgHeads;
             ok &= fit(v.rgHeads, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, false);
-            ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
+            if (rgPre) v.rgPreReproj = nil;
+            else ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
             if (rg.usePreTonemapped) ok &= fit(v.rgPreparedColor, MTLPixelFormatRGBA16Float, p.rw, p.rh, metal4);
             else v.rgPreparedColor = nil;
             if (!p.lowResMV) ok &= fit(v.rgMotionRender, MTLPixelFormatRG16Float, p.rw, p.rh, metal4);
@@ -1125,7 +1135,8 @@ private:
                 v.zeroTargets = true;
             ok &= fit(v.recurrent, MTLPixelFormatRGBA8Unorm, p.alignedUW, p.alignedUH, false);
         }
-        if (s.preparedColor) {
+        if (rgPre) v.preparedColor = nil;
+        else if (s.preparedColor) {
             // Lite Lossy's prepared colour is consumed only by its own PRE/
             // POST pair. Half-float storage halves the bandwidth of all three
             // passes; exact Int8Lite keeps float32 for bit-exact parity.
@@ -1249,6 +1260,7 @@ private:
 
     // Match function_constant(0..11) in fsr41x_reduced_grid.metal.
     static constexpr unsigned kRgFlagCount = 12;
+    static constexpr unsigned kRgLiteDepth = 13;
     static uint32_t rg_function_mask(const fsr41x_rg::Config &config, const Fsr4InputPrepared &p,
                                      bool skip, bool rcas, bool preTonemapped, bool nonLinear, bool skipParticle) {
         const bool flags[kRgFlagCount] = {config.depth5Tap, config.history5Tap, skip, config.useColorTile,
@@ -1269,6 +1281,8 @@ private:
             [constants setConstantValue:&enabled type:MTLDataTypeBool atIndex:i];
         }
         NSError *detail = nil;
+        const bool liteDepth = (mask & (1u << kRgLiteDepth)) != 0;
+        [constants setConstantValue:&liteDepth type:MTLDataTypeBool atIndex:kRgLiteDepth];
         auto function = [rgLib_ newFunctionWithName:name constantValues:constants error:&detail];
         auto descriptor = [MTLComputePipelineDescriptor new];
         descriptor.computeFunction = function;
@@ -1763,7 +1777,8 @@ private:
         if (rgHeadsTable) {
             if (v.rgPreparedColor) slot.resources.push_back(v.rgPreparedColor);
             if (v.rgMotionRender) slot.resources.push_back(v.rgMotionRender);
-            slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgPreReproj,
+            if (v.rgPreReproj) slot.resources.push_back(v.rgPreReproj);
+            slot.resources.insert(slot.resources.end(), {v.rgHeads,
                                                         v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
         }
         for(const auto &k:s.kernels) if(k.second.literalTables) slot.resources.push_back(k.second.literalTables);
@@ -1900,7 +1915,7 @@ private:
         else if(name=="InitializerBuffer" || name=="t18_initializer") kind=KernelBufferBinding::Initializer;
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
-                stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
+                stage=="pre" || stage=="pre_rg" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
                 stage=="post" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
@@ -1981,7 +1996,7 @@ private:
     void dispatch(id __strong &enc,bool m4,FrameSlot &slot,const Session &s,const std::string &name,MTLSize groups,const Bindings &b,bool publish=true) {
         if(slot.stageProfiler) {
             const std::string profiled =
-                (name=="pre_tile" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
+                (name=="pre_tile" || name=="pre_rg" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
                 (name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);

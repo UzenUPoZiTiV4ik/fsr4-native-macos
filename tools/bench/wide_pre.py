@@ -165,3 +165,37 @@ def widen(source, manifest):
     elif tier == 2160:
         source = depth_index(source)
     return source
+
+
+def rg_projection(source, prepare):
+    """Stage an untiled Lite PRE for a 1080-tier reduced grid only."""
+    def once(text, old, new):
+        if text.count(old) != 1:
+            raise ValueError(f'Unexpected Lite RG shader site: {old}')
+        return text.replace(old, new)
+
+    # PRE consumes the same manual exposure as prepare_color. RG reads
+    # the output tensor directly and never invokes the reprojected-color POST.
+    source = once(source, '        rw_reprojected_color.write(half3(_712).xyzx, uint2(_193));\n', '')
+    source = once(source, 'texture2d<half, access::write> rw_reprojected_color [[texture(7)]], ', '')
+    source = once(source, 'texture2d<float> r_prepared_color [[texture(8)]], ', '')
+    formula = re.search(r'float3 value = (.+);', prepare)[1]
+    if 'float _220 = _217 / MLSR_Optimized_Constants.preExposure;' not in source or '15392u' not in source:
+        raise ValueError('Expected 1080-tier manual exposure')
+    source, count = re.subn(r'r_prepared_color\.read\((.*?), 0u\)\.xyz',
+                            lambda m: formula.replace('pixel', m[1]).replace('exposure', '_220'), source)
+    if count != 4 or 'r_prepared_color' in source or 'rw_reprojected_color' in source:
+        raise ValueError('Unexpected Lite RG color taps')
+    source = once(source, '#include <metal_stdlib>', '#include <metal_stdlib>\n#include <metal_tensor>\n'
+                  '#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>')
+    source = once(source, 'kernel void ', WIDE.replace('ROW_BYTES', '15392u') + 'kernel void ')
+    source = once(source, '[[thread_position_in_threadgroup]])\n{',
+                  '[[thread_position_in_threadgroup]], device half *Fsr411Tables [[buffer(7)]])\n'
+                  '{\n    threadgroup half4 mppFeatures[512];')
+    return once(source, '        const uint4 fsr412AcrossX =', '''        const uint2 origin = gl_WorkGroupID.xy * 16u;
+        if (all(origin + 16u <= uint2(MLSR_Optimized_Constants.width, MLSR_Optimized_Constants.height))) {
+            projectWide(fsr412Local, gl_LocalInvocationID.x, gl_WorkGroupID.xy,
+                        Fsr411Tables, mppFeatures, InitializerBuffer._m0, ScratchBuffer._m0);
+            break;
+        }
+        const uint4 fsr412AcrossX =''')

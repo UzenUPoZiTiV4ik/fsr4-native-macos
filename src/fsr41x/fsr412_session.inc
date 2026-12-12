@@ -11,7 +11,7 @@ bool load_kernel_entry(const std::string &dir,NSDictionary *entry,const std::str
                        const char *family,const std::string &wgError,Kernel &k,std::string &error,
                        bool descriptorPso=true) {
     k.preTensorProjection=[entry[@"experimental_pre_tensor_projection"] boolValue];
-    if (k.preTensorProjection && (!supportsApple10_ || (stage!="pre" && stage!="pre_tile"))) {
+    if (k.preTensorProjection && (!supportsApple10_ || (stage!="pre" && stage!="pre_tile" && stage!="pre_rg"))) {
         error="Experimental tensor PRE requires Apple GPU family 10 and a PRE kernel";return false;
     }
     NSError *e=nil;
@@ -158,6 +158,10 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
     NSDictionary *entries=manifest[@"kernels"];
     for(NSString *name in entries) {
         NSDictionary *entry=entries[name];Kernel k;const std::string stage=utf8(name);
+        if (stage == "pre_rg" && (lossy || tier != 1080 || !s->preparedColor ||
+                ![entry[@"experimental_pre_tensor_projection"] boolValue] || !entry[@"literal_tables"])) {
+            error="invalid reduced-grid Lite PRE";return nullptr;
+        }
         k.tensorSlot=entry[@"tensor_slot"]?[entry[@"tensor_slot"] intValue]:-1;
         if([entry[@"tile"] count]==2) {k.tileX=[entry[@"tile"][0] unsignedIntValue];k.tileY=[entry[@"tile"][1] unsignedIntValue];}
         if((stage.rfind("pad",0)==0 || stage.rfind("pass",0)==0) && (k.tensorSlot<0 || k.tensorSlot>=9 || !k.tileX || !k.tileY)) {

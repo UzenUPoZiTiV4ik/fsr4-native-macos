@@ -3,10 +3,27 @@ import json
 from pathlib import Path
 import unittest
 
-from wide_pre import widen
+from wide_pre import widen, rg_projection
 
 
 class WidePreTests(unittest.TestCase):
+    def test_rg_projection(self):
+        base = Path(__file__).resolve().parents[2] / 'build'
+        caches = list(base.glob('fsr412_1080_di1_lm1_jm0_cs0_ae0_o1_up0_pc1_v*/pre.metal'))
+        if not caches:
+            self.skipTest('Stage a manual-exposure Lite cache first')
+        for pre in caches:
+            source = pre.read_text()
+            prepare = pre.with_name('prepare_color.metal').read_text()
+            result = rg_projection(source, prepare)
+            self.assertNotIn('rw_reprojected_color', result)
+            self.assertNotIn('r_prepared_color', result)
+            self.assertEqual(result.count('r_input_color.read('), 4)
+            self.assertIn('fsr412AcrossX', result)
+            self.assertIn('projectWide(fsr412Local', result)
+            with self.assertRaises(ValueError):
+                rg_projection(source.replace('15392u', '30752u'), prepare)
+
     def test_mapping(self):
         # 256 feature vectors form 64 cells, each receiving 16 distinct bytes.
         for stride in (15392, 30752):

@@ -133,7 +133,7 @@ def metal_options(kernel, lite):
     return ['-O3'] if lite else [kernel['metal_optimization'], *kernel['metal_math_flags']]
 
 
-def stage_cache(baseline, output, initializer, *, wide=False):
+def stage_cache(baseline, output, initializer, *, wide=False, rg=False):
     manifest = json.loads((baseline / 'bindings.json').read_text())
     lite = manifest['version'] == '4.1.2'
     if lite:
@@ -153,6 +153,8 @@ def stage_cache(baseline, output, initializer, *, wide=False):
         raise ValueError('Unexpected PRE geometry or binding layout')
     transform = lite_projection if lite else full_projection
     source = transform((baseline / f'{stage}.metal').read_text())
+    if rg and not (wide and lite and manifest['key'].startswith('fsr412_1080_')):
+        raise ValueError('--lite-rg requires --wide and a normal Lite 1080-tier cache')
     if wide:
         from wide_pre import widen
         source = widen(source, manifest)
@@ -178,6 +180,30 @@ def stage_cache(baseline, output, initializer, *, wide=False):
                       library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
                       source_sha256=hashlib.sha256(metal.read_bytes()).hexdigest(),
                       experimental_pre_tensor_projection=True)
+        if rg:
+            from wide_pre import rg_projection
+            import sys
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from fsr412.compile_fsr412 import reflect_bindings
+            pre = manifest['kernels']['pre']
+            if pre['wgsize'] != [256, 1, 1] or 'literal_tables' in pre:
+                raise ValueError('Unexpected untiled Lite PRE')
+            text = rg_projection((cache / 'pre.metal').read_text(), (cache / 'prepare_color.metal').read_text())
+            buffers, textures, samplers = reflect_bindings(text, pre['entry'])
+            if buffers != pre['buffers'] + [[7, 'Fsr411Tables']] or textures != pre['textures'][:7]:
+                raise ValueError('Unexpected RG bindings')
+            src = cache / 'pre_rg.metal'
+            lib = cache / 'pre_rg.metallib'
+            src.write_text(text)
+            subprocess.run(['xcrun', 'metal', '-std=metal4.0', '-O3', f'-fmodules-cache-path={tmp}/modules',
+                            '-c', src, '-o', src.with_suffix('.air')], check=True)
+            subprocess.run(['xcrun', 'metallib', src.with_suffix('.air'), '-o', lib], check=True)
+            manifest['kernels']['pre_rg'] = dict(
+                pre, stage='pre_rg', library=lib.name, buffers=buffers, textures=textures, samplers=samplers,
+                experimental_pre_tensor_projection=True, literal_tables=PRE_MPP_WEIGHTS,
+                literal_tables_sha256=kernel['literal_tables_sha256'],
+                source_sha256=hashlib.sha256(src.read_bytes()).hexdigest(),
+                library_sha256=hashlib.sha256(lib.read_bytes()).hexdigest())
         (cache / 'bindings.json').write_text(json.dumps(manifest, indent=2) + '\n')
         cache.rename(output)
 
@@ -188,5 +214,6 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('initializer', type=Path)
     parser.add_argument('--wide', action='store_true', help='Project 16 cells per SIMD group on M5')
+    parser.add_argument('--lite-rg', action='store_true', help='Also stage untiled reduced-grid Lite PRE')
     args = parser.parse_args()
-    stage_cache(args.baseline.resolve(), args.output.resolve(), args.initializer.read_bytes(), wide=args.wide)
+    stage_cache(args.baseline.resolve(), args.output.resolve(), args.initializer.read_bytes(), wide=args.wide, rg=args.lite_rg)

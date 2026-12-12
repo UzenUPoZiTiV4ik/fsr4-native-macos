@@ -14,6 +14,7 @@ constant bool kRcas [[function_constant(8)]];
 constant bool kUsePreTonemapped [[function_constant(9)]];
 constant bool kNonLinear [[function_constant(10)]];
 constant bool kSkipParticleRule [[function_constant(11)]];
+constant bool kLiteDepth [[function_constant(13)]];
 
 struct RgMotionDisplayConstants {
     uint renderWidth;
@@ -180,6 +181,20 @@ static int2 dilatedPixel(texture2d<float, access::read> depth, float2 pos,
     int2 center = renderPixel(pos, scale);
     int2 lo = renderPixel(pos - 1.0f, scale);
     int2 hi = renderPixel(pos + 1.0f, scale);
+    if (kLiteDepth && kDepth5Tap && kInvertedDepth && !kUseColorTile) {
+        // Preserve the original x-major order on ties. Invalid taps have
+        // depth zero, and the center wins unless a corner is strictly nearer.
+        float dc = loadDepth(depth, center, renderMax, nullptr, origin);
+        float4 z = float4(loadDepth(depth, lo, renderMax, nullptr, origin),
+                          loadDepth(depth, int2(lo.x, hi.y), renderMax, nullptr, origin),
+                          loadDepth(depth, int2(hi.x, lo.y), renderMax, nullptr, origin),
+                          loadDepth(depth, hi, renderMax, nullptr, origin));
+        float2 columns = max(z.xz, z.yw);
+        bool right = columns.y > columns.x;
+        bool bottom = right ? z.w > z.z : z.y > z.x;
+        int2 winner = int2(right ? hi.x : lo.x, bottom ? hi.y : lo.y);
+        return max(columns.x, columns.y) > dc ? winner : center;
+    }
     int2 best = center;
     float nearest = loadDepth(depth, center, renderMax, tile, origin);
     int3 xs = int3(lo.x, center.x, hi.x);
