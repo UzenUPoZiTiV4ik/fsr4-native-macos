@@ -435,9 +435,13 @@ public:
         Fsr4InputPrepared p = {};
         auto status = fsr4_input_prepare(&frame.input, &view.inputHistory, 0, &p);
         if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
-        const auto rgGeom = fsr41x_rg::compute(p.rw, p.rh, p.uw, p.uh,
+        auto rgGeom = fsr41x_rg::compute(p.rw, p.rh, p.uw, p.uh,
             requested.colorspace, requested.modelLite, requested.reducedGrid,
             p.lowResMV != 0, p.jitteredMV != 0);
+        const bool inlineResolve = supportsApple10_ && !p.autoExposure &&
+            std::abs(p.jitter[0]) <= 1.f && std::abs(p.jitter[1]) <= 1.f &&
+            fsr41x_rg::inline_resolve(requested.reducedGrid, rgGeom, p.rw, p.rh, p.uw, p.uh);
+        if (inlineResolve) rgGeom.usePreTonemapped = false;
         Options netOpts;
         if (requested.reducedGrid.enabled) {
             netOpts = requested;
@@ -533,10 +537,10 @@ public:
             pNet.alignedUH = rgGeom.ih;
             rgSkipRuleMask = fsr41x_rg::resolve_skip_rule_mask(options.reducedGrid.skipRules, !supportsApple10_);
             const bool rgSkipParticle = rgSkip && (rgSkipRuleMask & fsr41x_rg::kSkipRuleParticle) != 0u;
-            const bool rgFinalPreTonemapped = rgGeom.usePreTonemapped
-                || (!rgSkip && !rgGeom.nonLinear && session->preparedColor);
+            const bool rgFinalPreTonemapped = rgGeom.usePreTonemapped ||
+                (!inlineResolve && !rgSkip && !rgGeom.nonLinear && session->preparedColor);
             const uint32_t mask = rg_function_mask(options.reducedGrid, p, rgSkip, rcas,
-                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle);
+                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle, inlineResolve);
             rgFinal = rg_final_pso(mask, error);
             if (!rgFinal) return fail(error);
             if (rgSkip) {
@@ -783,9 +787,12 @@ public:
                                 {{slot->constants, kRgHeads}, {rgHeadsTable, 0}, {view.scratch, 0}},
                                 {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16);
                 }
-                auto finalColor = rgGeom.usePreTonemapped
-                    ? view.rgPreparedColor
-                    : ((!rgSkip && !rgGeom.nonLinear && session->preparedColor) ? view.preparedColor : b.color);
+                // Lite PRE may still need its FP32 cache. The inline resolve
+                // reads the original color and rounds to half in the tile.
+                auto finalColor = b.color;
+                if (rgGeom.usePreTonemapped) finalColor = view.rgPreparedColor;
+                else if (!inlineResolve && !rgSkip && !rgGeom.nonLinear && session->preparedColor)
+                    finalColor = view.preparedColor;
                 rg_dispatch(enc, m4, *slot, "rg_final", rgFinal, {{slot->constants, kRgFinal}},
                             {bNet.history, b.motion, b.depth, finalColor, b.exposure,
                              view.rgHeads, view.autoExposure, histCur, b.output},
@@ -1243,12 +1250,13 @@ private:
     }
 
     // Match function_constant(0..11) in fsr41x_reduced_grid.metal.
-    static constexpr unsigned kRgFlagCount = 12;
+    static constexpr unsigned kRgFlagCount = 13;
     static uint32_t rg_function_mask(const fsr41x_rg::Config &config, const Fsr4InputPrepared &p,
-                                     bool skip, bool rcas, bool preTonemapped, bool nonLinear, bool skipParticle) {
+                                     bool skip, bool rcas, bool preTonemapped, bool nonLinear, bool skipParticle,
+                                     bool inlineResolve) {
         const bool flags[kRgFlagCount] = {config.depth5Tap, config.history5Tap, skip, config.useColorTile,
             p.depthReversed != 0, p.lowResMV != 0, p.jitteredMV != 0, p.autoExposure != 0, rcas,
-            preTonemapped, nonLinear, skipParticle};
+            preTonemapped, nonLinear, skipParticle, inlineResolve};
         uint32_t mask = 0;
         for (unsigned i = 0; i < kRgFlagCount; ++i) mask |= uint32_t(flags[i]) << i;
         return mask;
