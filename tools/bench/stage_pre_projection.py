@@ -180,6 +180,12 @@ def stage_cache(baseline, output, initializer, *, wide=False, rg=False):
                       library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
                       source_sha256=hashlib.sha256(metal.read_bytes()).hexdigest(),
                       experimental_pre_tensor_projection=True)
+        # Rebuild the optional inline pair when its PRE source changes.
+        if wide and lite and 'pre_tile_inline' in manifest['kernels']:
+            import sys
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from fsr412.compile_fsr412 import register_inline_tiles
+            register_inline_tiles(manifest['kernels'], cache)
         if rg:
             from wide_pre import rg_projection
             import sys

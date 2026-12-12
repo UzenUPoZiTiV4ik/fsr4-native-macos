@@ -11,7 +11,7 @@ bool load_kernel_entry(const std::string &dir,NSDictionary *entry,const std::str
                        const char *family,const std::string &wgError,Kernel &k,std::string &error,
                        bool descriptorPso=true) {
     k.preTensorProjection=[entry[@"experimental_pre_tensor_projection"] boolValue];
-    if (k.preTensorProjection && (!supportsApple10_ || (stage!="pre" && stage!="pre_tile" && stage!="pre_rg"))) {
+    if (k.preTensorProjection && (!supportsApple10_ || (stage!="pre" && stage!="pre_tile" && stage!="pre_tile_inline" && stage!="pre_rg"))) {
         error="Experimental tensor PRE requires Apple GPU family 10 and a PRE kernel";return false;
     }
     NSError *e=nil;

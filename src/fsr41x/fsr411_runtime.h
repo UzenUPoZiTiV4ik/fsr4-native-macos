@@ -765,8 +765,6 @@ public:
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (rgPre) stage = "pre_rg";
                         else if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
-                        view.preTensorProjection=session->kernels.at(stage).preTensorProjection &&
-                            pNet.alignedUW>=16u && pNet.alignedUH>=16u;
                     } else if (name == "post") {
                         const bool tileFits = lite_post_tile_fits(*session, p);
                         if (liteLossy && !partial) {
@@ -778,6 +776,10 @@ public:
                         } else if (tileFits && session->kernels.count("post_tile")) {
                             stage = "post_tile";
                         }
+                    }
+                    if (name == "pre") {
+                        view.preTensorProjection=session->kernels.at(stage).preTensorProjection &&
+                            pNet.alignedUW>=16u && pNet.alignedUH>=16u;
                     }
                     // Lite pad1 and pad1b clear disjoint planes. Diagnostic
                     // captures read the entire arena, so keep their barrier.
