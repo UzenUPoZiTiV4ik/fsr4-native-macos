@@ -133,7 +133,7 @@ def metal_options(kernel, lite):
     return ['-O3'] if lite else [kernel['metal_optimization'], *kernel['metal_math_flags']]
 
 
-def stage_cache(baseline, output, initializer):
+def stage_cache(baseline, output, initializer, *, wide=False):
     manifest = json.loads((baseline / 'bindings.json').read_text())
     lite = manifest['version'] == '4.1.2'
     if lite:
@@ -153,6 +153,10 @@ def stage_cache(baseline, output, initializer):
         raise ValueError('Unexpected PRE geometry or binding layout')
     transform = lite_projection if lite else full_projection
     source = transform((baseline / f'{stage}.metal').read_text())
+    if wide:
+        from wide_pre import widen
+        source = widen(source, manifest)
+        kernel['experimental_wide_pre'] = True
     weights = pre_mpp_weights_k32(initializer, lite=lite)
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -183,5 +187,6 @@ if __name__ == '__main__':
     parser.add_argument('baseline', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('initializer', type=Path)
+    parser.add_argument('--wide', action='store_true', help='Project 16 cells per SIMD group on M5')
     args = parser.parse_args()
-    stage_cache(args.baseline.resolve(), args.output.resolve(), args.initializer.read_bytes())
+    stage_cache(args.baseline.resolve(), args.output.resolve(), args.initializer.read_bytes(), wide=args.wide)
