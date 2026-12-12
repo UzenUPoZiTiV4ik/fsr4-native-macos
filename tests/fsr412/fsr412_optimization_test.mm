@@ -124,7 +124,10 @@ void check_post_tiles(fsr412::Runtime &runtime, id<MTLDevice> device, id<MTLComm
             setenv("FSR4_LITE_POST_TILE","1",1);
             encode(runtime,device,queue,tiled,b,options,metal4);
             const MTLPixelFormat expectedCache = mode ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float;
-            require(plain.preparedColor.pixelFormat == expectedCache && tiled.preparedColor.pixelFormat == expectedCache,
+            require(!plain.inlineTileColor && plain.preparedColor.pixelFormat == expectedCache,
+                    "untiled POST needs prepared color");
+            require(tiled.inlineTileColor ? (!mode && !tiled.preparedColor)
+                                          : tiled.preparedColor.pixelFormat == expectedCache,
                     "unexpected prepared color precision for Lite profile");
             if (mode && index == 1) require(tiled.skippedInference,"reuse POST was not exercised");
             std::printf("checking tiled POST mode=%u frame=%u\n",mode,index);
@@ -181,7 +184,9 @@ int main(int argc,char **argv) {
                 compare(reference.recurrent,optimized.recurrent,4,"recurrent");compare(reference.autoExposure,optimized.autoExposure,4,"exposure");
                 if(backend==fsr412::Backend::Simd)
                     require(reference.backendLabel=="int8-simd" && optimized.backendLabel=="int8-simd","requested SIMD backend was not used");
-                require(optimized.preparedColor && !reference.preparedColor,"color cache mode not selected");
+                require(!reference.preparedColor && !reference.inlineTileColor &&
+                        (optimized.inlineTileColor ? mode == 0 : optimized.preparedColor != nil),
+                        "unexpected Lite color path");
                 require(!optimized.skippedInference && optimized.neuralRuns==index+1,"Lite inference was reused");
             }
             std::printf("FSR 4.1.2 %s: mode %u, 6 frames match DLL shaders and the color cache\n",metal4?"Metal 4":"classic",mode);

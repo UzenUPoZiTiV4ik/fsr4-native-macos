@@ -365,6 +365,7 @@ struct View {
     uint64_t encodes = 0;
     uint64_t neuralRuns = 0, reusedFrames = 0, partialFrames = 0;
     bool widePost = false;
+    bool inlineTileColor = false;
     bool cacheValid = false, skippedInference = false, partialInference = false;
     bool qualityValid = false, retrainedWeights = false;
     bool zeroScratch = true, zeroTargets = true;
@@ -502,7 +503,15 @@ public:
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
         bool rgZeroTargets = false;
-        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error)) return fail(error);
+        // Decide once per frame. Either untiled stage and the linear RG
+        // resolve can still need the shared prepared-color texture.
+        const bool inlineColor = supportsApple10_ && options.modelLite && !rgGeom.active &&
+            options.profile == Profile::Int8Lite && !options.ultraPerformance && !p.autoExposure &&
+            session->preparedColor && session->kernels.count("pre_tile_inline") &&
+            session->kernels.count("post_tile_inline") && lite_pre_tile_fits(*session, p) &&
+            lite_post_tile_fits(*session, p);
+        const bool prepareColor = session->preparedColor && !inlineColor;
+        if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgZeroTargets, metal4Buffer, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
@@ -656,7 +665,7 @@ public:
             }
             // prepare_color depends only on color and exposure. With direct
             // color and a stable neutral exposure it can overlap depth/MV copies.
-            const bool needNetPrepare = !rgSkip && session->preparedColor;
+            const bool needNetPrepare = !rgSkip && prepareColor;
             const bool earlyPrepare = needNetPrepare && copied && b.color == frame.color &&
                 neutral && !updateExposure && !slot->snapshot && !slot->stageProfiler;
             if (earlyPrepare)
@@ -753,7 +762,9 @@ public:
                     // kernels (with optional tiled colour taps) while partial
                     // tiled mode stays on the unified POST.
                     std::string stage = name;
-                    if (name == "pre") {
+                    if (inlineColor && (name == "pre" || name == "post")) {
+                        stage += "_tile_inline";
+                    } else if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                     } else if (name == "post") {
@@ -769,14 +780,20 @@ public:
                             stage = "post_tile";
                         }
                     }
-                    if (name == "post" && (stage == "post_mpp" || stage == "post_tile") &&
+                    if (name == "post" && (stage == "post_mpp" || stage == "post_tile" || stage == "post_tile_inline") &&
                         session->kernels.count("post_wide") && !p.autoExposure && p.depthReversed &&
                         p.lowResMV && !p.jitteredMV && p.uw == p.alignedUW && p.uh == p.alignedUH &&
                         std::abs(p.jitter[0]) <= 1.f && std::abs(p.jitter[1]) <= 1.f &&
                         wide_post_fits(p.rw, p.rh, p.uw, p.uh, session->modelLite)) {
-                        stage = "post_wide";
-                        groups = MTLSizeMake(p.uw / (session->modelLite ? 64u : 32u), ceil_div(p.uh,16), 1);
-                        view.widePost = true;
+                        // Older wide Lite libraries still require the shared color texture.
+                        const auto &textures = session->kernels.at("post_wide").textures;
+                        const bool needsPrepared = std::any_of(textures.begin(), textures.end(),
+                            [](const KernelTexture &t) { return t.kind == KernelTextureBinding::PreparedColor; });
+                        if (!needsPrepared || prepareColor) {
+                            stage = "post_wide";
+                            groups = MTLSizeMake(p.uw / (session->modelLite ? 64u : 32u), ceil_div(p.uh,16), 1);
+                            view.widePost = true;
+                        }
                     }
                     // Lite pad1 and pad1b clear disjoint planes. Diagnostic
                     // captures read the entire arena, so keep their barrier.
@@ -852,6 +869,7 @@ public:
         } else if (options.reducedGrid.enabled) {
             ++view.rgFallbackFrames;
         }
+        view.inlineTileColor = inlineColor;
         view.skippedInference = skip || rgSkip;
         view.partialInference=partial;
         if (partial) ++view.partialFrames;
@@ -1080,7 +1098,7 @@ private:
             target = texture(format,w,h,MTLStorageModePrivate,untracked);
         return target != nil;
     }
-    bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o,
+    bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o, bool prepareColor,
                         const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4, std::string &error) {
         // Only transient targets use explicit Metal 4 ordering. Classic
         // can span encoders (profiling) and depends on automatic tracking.
@@ -1133,7 +1151,7 @@ private:
                 v.zeroTargets = true;
             ok &= fit(v.recurrent, MTLPixelFormatRGBA8Unorm, p.alignedUW, p.alignedUH, false);
         }
-        if (s.preparedColor) {
+        if (prepareColor) {
             // Lite Lossy's prepared colour is consumed only by its own PRE/
             // POST pair. Half-float storage halves the bandwidth of all three
             // passes; exact Int8Lite keeps float32 for bit-exact parity.
@@ -1932,8 +1950,8 @@ private:
         else if(name=="InitializerBuffer" || name=="t18_initializer") kind=KernelBufferBinding::Initializer;
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
-                stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_wide" || stage=="post_mpp" || stage=="post_tile" ||
+                stage=="pre" || stage=="pre_tile" || stage=="pre_tile_inline" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
+                stage=="post" || stage=="post_wide" || stage=="post_mpp" || stage=="post_tile" || stage=="post_tile_inline" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
@@ -2013,8 +2031,8 @@ private:
     void dispatch(id __strong &enc,bool m4,FrameSlot &slot,const Session &s,const std::string &name,MTLSize groups,const Bindings &b,bool publish=true) {
         if(slot.stageProfiler) {
             const std::string profiled =
-                (name=="pre_tile" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_wide" || name=="post_mpp" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
+                (name=="pre_tile" || name=="pre_tile_inline" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
+                (name=="post_wide" || name=="post_mpp" || name=="post_tile" || name=="post_tile_inline" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }

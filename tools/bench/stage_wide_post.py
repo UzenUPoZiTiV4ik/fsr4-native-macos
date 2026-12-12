@@ -60,6 +60,27 @@ ROUTE = """
 
 
 def full(source, pitch):
+    # The dense color variant emits a single-pass branch before the general
+    # fill. The 32-wide tile needs the general loop even at Quality scale.
+    if 'Fsr411PostColor[_202]' in source:
+        begin = source.index('        uint _142 =')
+        end = source.index('        uint2 _145 =')
+        source = source[:begin] + source[end:]
+        begin = source.index('            uint2 _166 =')
+        end = source.index('        const uint2 headStart =')
+        size = 'uint2(ceil(MLSR_Optimized_Constants.inv_scale * 16.0)) + uint2(4u)'
+        if 'uint2 _166 = ' + size + ';' not in source[begin:end]:
+            raise ValueError('Unexpected dense tile extent')
+        loop = source[source.index('                #pragma clang loop', begin):end]
+        loop = loop.removesuffix('            }\n        }\n')
+        loop = ''.join(line[4:] for line in loop.splitlines(True))
+        loop = loop.replace('_202', '_164').replace('_208', '_170').replace('_210', '_172')
+        loop = once(loop, '< _166)', '< (' + size + '))')
+        source = source[:begin] + loop + '        }\n' + source[end:]
+        # The additional branch shifts generated IDs in the epilogue by 34.
+        start = source.index('        float _379 =')
+        source = source[:start] + re.sub(r'\b_(\d+)\b',
+            lambda m: '_' + str(int(m[1])-34) if int(m[1]) >= 270 else m[0], source[start:])
     offset = re.search(r'const uint offset = \((\d+u) \+ headStart.y \* (\d+u) \+ headStart.x \* 16u\)', source)
     if not offset or offset[2] != pitch:
         raise ValueError('Unknown Full POST tensor layout')
@@ -220,6 +241,12 @@ def stage(base, output):
         entry['name'] = 'post_wide'
     if is_lite or tier == 2160:
         source = gaussian(source, is_lite)
+    if is_lite and 'post_tile_inline' in manifest['kernels']:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from fsr412.optimization import inline_tile_color
+        source = inline_tile_color(source, (base / 'prepare_color.metal').read_text(), 'post')
+        entry['textures'] = [binding for binding in entry['textures'] if binding[0] != 8]
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         cache = Path(tmp) / base.name

@@ -37,6 +37,11 @@ class WidePostTests(unittest.TestCase):
             if is_lite or pitch == '30720u':
                 body = gaussian(body, is_lite)
                 self.assertIn('const float2 skew', body)
+            if is_lite and 'post_tile_inline' in manifest['kernels']:
+                import sys
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+                from fsr412.optimization import inline_tile_color
+                body = inline_tile_color(body, (cache / 'prepare_color.metal').read_text(), 'post')
             self.assertTrue(file.read_text().startswith(body))
 
 
