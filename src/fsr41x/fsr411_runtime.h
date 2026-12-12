@@ -191,7 +191,7 @@ inline bool shader_bundle_files_ready(const std::string &directory) {
     // Requiring generated pass files permits fallback when a native pass is
     // absent. POST MPP has its own fallback to the required standard POST.
     for(NSString *name in entries) {
-        if ([name isEqualToString:@"post_mpp"]) continue;
+        if ([name isEqualToString:@"post_mpp"] || [name isEqualToString:@"post_wide"]) continue;
         NSDictionary *entry=entries[name];
         if(![entry isKindOfClass:[NSDictionary class]] || !readyFile(entry[@"library"]) ||
            ![entry[@"entry"] isKindOfClass:[NSString class]] || ![entry[@"entry"] length]) return false;
@@ -364,6 +364,7 @@ struct View {
     uint32_t width = 0, height = 0;
     uint64_t encodes = 0;
     uint64_t neuralRuns = 0, reusedFrames = 0, partialFrames = 0;
+    bool widePost = false;
     bool cacheValid = false, skippedInference = false, partialInference = false;
     bool qualityValid = false, retrainedWeights = false;
     bool zeroScratch = true, zeroTargets = true;
@@ -505,6 +506,7 @@ public:
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
+        view.widePost = false;
         slot->snapshot = options.snapshot;
         slot->stageProfiler = options.stageProfiler;
         const bool rcas = options.rcas && options.sharpness > 0;
@@ -766,6 +768,15 @@ public:
                         } else if (tileFits && session->kernels.count("post_tile")) {
                             stage = "post_tile";
                         }
+                    }
+                    if (name == "post" && (stage == "post_mpp" || stage == "post_tile") &&
+                        session->kernels.count("post_wide") && !p.autoExposure && p.depthReversed &&
+                        p.lowResMV && !p.jitteredMV && p.uw == p.alignedUW && p.uh == p.alignedUH &&
+                        std::abs(p.jitter[0]) <= 1.f && std::abs(p.jitter[1]) <= 1.f &&
+                        wide_post_fits(p.rw, p.rh, p.uw, p.uh, session->modelLite)) {
+                        stage = "post_wide";
+                        groups = MTLSizeMake(p.uw / (session->modelLite ? 64u : 32u), ceil_div(p.uh,16), 1);
+                        view.widePost = true;
                     }
                     // Lite pad1 and pad1b clear disjoint planes. Diagnostic
                     // captures read the entire arena, so keep their barrier.
@@ -1625,6 +1636,12 @@ private:
             // Native stages never execute the generated scalar shader. Avoid
             // compiling unused PSOs (and their large constant-folding graphs).
             const std::string stage=utf8(name);
+            if (stage=="post_wide") {
+                if (descriptorPso && s->postCnbAlias && s->profile == Profile::ExactFast &&
+                    !s->ultraPerformance && s->postPixelsPerGroup == 16 && tier <= 2160)
+                    load_wide_post(*s, key, entry);
+                continue;
+            }
             if (stage=="post_mpp") {
                 if (!descriptorPso || !s->postCnbAlias || s->profile!=Profile::ExactFast ||
                     s->ultraPerformance || s->postPixelsPerGroup!=16) continue;
@@ -1916,7 +1933,7 @@ private:
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_mpp" || stage=="post_tile" ||
+                stage=="post" || stage=="post_wide" || stage=="post_mpp" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
@@ -1997,7 +2014,7 @@ private:
         if(slot.stageProfiler) {
             const std::string profiled =
                 (name=="pre_tile" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_mpp" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
+                (name=="post_wide" || name=="post_mpp" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }

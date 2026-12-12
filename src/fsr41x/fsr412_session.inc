@@ -54,6 +54,44 @@ bool load_kernel_entry(const std::string &dir,NSDictionary *entry,const std::str
     return true;
 }
 
+// Probe the same cooperative tensor shape compiled into this optional
+// library. Any load, execution or layout failure leaves the old POST intact.
+void load_wide_post(Session &s, const std::string &key, NSDictionary *entry) {
+    if (!supportsApple10_ || ![entry isKindOfClass:NSDictionary.class] ||
+        ![entry[@"library"] isEqual:@"post_wide.metallib"] ||
+        ![entry[@"literal_tables"] isEqual:@"post_wide.bin"]) return;
+    const std::string dir = buildDir_ + "/" + key;
+    Kernel kernel;
+    std::string detail;
+    if (!load_kernel_entry(dir, entry, "post_wide", "Wide POST", "missing threads", kernel, detail) ||
+        kernel.threads.width != 256 || kernel.threads.height != 1 || kernel.threads.depth != 1 ||
+        kernel.pso.threadExecutionWidth != 32 || kernel.pso.maxTotalThreadsPerThreadgroup < 256 ||
+        kernel.literalTables.length != (s.modelLite ? 512u : 640u) ||
+        ![entry[@"literal_tables_sha256"] isEqual:ns(sha256_bytes(kernel.literalTables.contents,
+                                                                 kernel.literalTables.length))]) return;
+    NSError *error = nil;
+    auto lib = [device_ newLibraryWithURL:[NSURL fileURLWithPath:ns(dir + "/post_wide.metallib")] error:&error];
+    auto fn = [lib newFunctionWithName:@"wide_post_layout"];
+    auto probe = fn ? [device_ newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!probe || probe.threadExecutionWidth != 32) return;
+    auto layout = [device_ newBufferWithLength:512 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    auto queue = [device_ newCommandQueue];
+    auto cb = [queue commandBuffer];
+    auto enc = [cb computeCommandEncoder];
+    if (!layout || !enc) return;
+    [enc setComputePipelineState:probe];
+    [enc setBuffer:kernel.literalTables offset:0 atIndex:0];
+    [enc setBuffer:kernel.literalTables offset:0 atIndex:1];
+    [enc setBuffer:layout offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted &&
+        wide_post_layout(static_cast<const uint32_t *>(layout.contents)))
+        s.kernels.emplace("post_wide", std::move(kernel));
+}
+
 Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &o,Kernels kind,std::string &error) {
     const bool lossy=o.profile==Profile::Int8LiteLossy;
     if(o.temporalQuality) {error="Lite does not support legacy temporal quality";return nullptr;}
@@ -154,6 +192,11 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
     NSDictionary *entries=manifest[@"kernels"];
     for(NSString *name in entries) {
         NSDictionary *entry=entries[name];Kernel k;const std::string stage=utf8(name);
+        if (stage == "post_wide") {
+            if (kind == Kernels::Mpp && mpp_tuning_enabled() && !lossy && s->preparedColor &&
+                !o.ultraPerformance && !o.pixelFix && tier <= 2160) load_wide_post(*s, key, entry);
+            continue;
+        }
         k.tensorSlot=entry[@"tensor_slot"]?[entry[@"tensor_slot"] intValue]:-1;
         if([entry[@"tile"] count]==2) {k.tileX=[entry[@"tile"][0] unsignedIntValue];k.tileY=[entry[@"tile"][1] unsignedIntValue];}
         if((stage.rfind("pad",0)==0 || stage.rfind("pass",0)==0) && (k.tensorSlot<0 || k.tensorSlot>=9 || !k.tileX || !k.tileY)) {

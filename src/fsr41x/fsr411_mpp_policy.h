@@ -5,6 +5,40 @@
 #include <cstring>
 
 namespace fsr411 {
+// Each lane emits two pixels. Adjacent lanes supply the other half of
+// each eight-channel result. Verify all 512 coordinates, including coverage.
+inline bool wide_post_layout(const u32 *layout) {
+    bool seen[64] = {};
+    for (unsigned lane = 0; lane < 32; ++lane) {
+        for (unsigned slot = 0; slot < 8; slot += 4) {
+            u32 tag = layout[lane * 16 + slot];
+            u32 cell = tag / 32, feature = tag % 32;
+            if (cell >= 16 || feature >= 16 || (feature & 3)) return false;
+            u32 odd = (feature >> 2) & 1;
+            u32 phase = (feature >> 3) + 2 * odd;
+            if (seen[cell * 4 + phase]) return false;
+            seen[cell * 4 + phase] = true;
+            for (unsigned j = 0; j < 4; ++j) {
+                u32 i = slot + j + 8 * odd;
+                u32 first = cell * 32 + phase * 8 + j;
+                if (layout[(lane ^ odd) * 16 + i] != first ||
+                    layout[(lane ^ odd ^ 1) * 16 + i] != first + 4) return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool wide_post_fits(u32 rw, u32 rh, u32 width, u32 height, bool lite) {
+    // The staged kernels read complete 16-cell rows. Bottom groups mask
+    // excess rows after every lane has reached the color tile barrier.
+    auto quality = [](u32 input, u32 output) {
+        return input && 3ull * input <= 2ull * output && 2ull * output - 3ull * input <= 3;
+    };
+    return width % (lite ? 64u : 32u) == 0 && !(height & 1u) &&
+           quality(rw, width) && quality(rh, height);
+}
+
 struct MppDispatch {
     const char *function;
     u32 tileX, tileY, threads;
