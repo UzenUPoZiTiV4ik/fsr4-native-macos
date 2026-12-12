@@ -209,6 +209,21 @@ inline Geometry compute(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
     return geom;
 }
 
+// Seven output steps span at most 4 2/3 render pixels at Quality.
+// Rounding adds at most one, so an 8-wide tile covers all centers plus
+// a one-pixel halo on each side. Keep the measured grid and filter defaults.
+inline bool inline_resolve(const Config &cfg, const Geometry &g, uint32_t rw, uint32_t rh,
+                           uint32_t ow, uint32_t oh) {
+    auto quality = [](uint32_t input, uint32_t output) {
+        return 3ull * input <= 2ull * output && 2ull * output - 3ull * input <= 3;
+    };
+    return g.active && g.usePreTonemapped && !cfg.frameSkip && !cfg.useColorTile &&
+           !cfg.history5Tap && cfg.gridDiv == 0 && cfg.filterWidth == 0 &&
+           // Bound the positive cross-term exponent even on tiny grids.
+           g.iw * g.effectiveKu <= 1.5f * rw && g.ih * g.effectiveKu <= 1.5f * rh &&
+           quality(rw, ow) && quality(rh, oh);
+}
+
 inline bool should_skip(const Config &cfg, const Geometry &geom, bool reset,
                         uint32_t rw, uint32_t rh, uint32_t prevRw, uint32_t prevRh,
                         uint32_t ow, uint32_t oh, uint32_t framesSinceReset, bool exposureStable) {
@@ -240,6 +255,38 @@ struct alignas(16) RgHeadsTable {
     float scaleLog2E;
     uint32_t pad[3];
 };
+
+struct alignas(16) RgHeadsMppTable {
+    int8_t weights[16][32];
+    int32_t biases[32];
+    float scaleLog2E;
+    uint32_t pad[3];
+};
+
+static_assert(sizeof(RgHeadsMppTable) == 656 && alignof(RgHeadsMppTable) == 16);
+
+// Repack the existing stock table in memory. The stock float dot products
+// are exact when every input, weight, bias and partial sum is an exact int.
+inline bool pack_mpp_heads(const RgHeadsTable &source, RgHeadsMppTable &out) {
+    if (!std::isfinite(source.scaleLog2E) || source.scaleLog2E <= 0.0f) return false;
+    RgHeadsMppTable packed{};
+    for (unsigned channel = 0; channel < 32; ++channel) {
+        const int64_t bias = source.biases[channel];
+        int64_t bound = bias < 0 ? -bias : bias;
+        for (unsigned input = 0; input < 16; ++input) {
+            const float value = source.weights[channel * 16u + input];
+            if (!(value >= -128.0f && value <= 127.0f) || value != std::trunc(value)) return false;
+            const int32_t weight = int32_t(value);
+            bound += 128 * (weight < 0 ? -weight : weight);
+            packed.weights[input][channel] = int8_t(weight);
+        }
+        if (bound > (1 << 24)) return false;
+        packed.biases[channel] = source.biases[channel];
+    }
+    packed.scaleLog2E = source.scaleLog2E;
+    out = packed;
+    return true;
+}
 
 struct alignas(8) RgFinalConstants {
     uint32_t outputWidth, outputHeight, renderWidth, renderHeight;

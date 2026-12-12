@@ -28,10 +28,13 @@ from fsr411.fsr411_msl import buffer_integer_constants
 from fsr411.lossy import apply_hlsl_lossy
 from fsr411.lossy2 import apply_source as apply_lossy2_source, load as load_lossy2_weights
 from fsr411.lossy_shaders import apply_lossy_pre, apply_lossy_post, apply_lossy_post_cells, reuse_only_pre
-from fsr411.post_optimization import apply_post_optimization, POST_PIXELS_PER_GROUP
+from fsr411.post_optimization import (apply_post_adaptive_color_fill, apply_post_dense_color_fill, apply_post_direct_output, apply_post_optimization, apply_rcas_history_load,
+                                      apply_rcas_history_post, POST_PIXELS_PER_GROUP)
+from fsr411.pre_optimization import prepare_depth_tile, sample_integer_history, select_depth_values, tile_depth_reads
 from fsr411.temporal_quality import apply_temporal_quality_pre, apply_temporal_quality_post
 from fsr411.autoexposure import split_autoexposure
 from fsr411.scratch_alias import alias_post_cnb_cache, post_cnb_layout
+from fsr411.post_mpp import lower_projection, pack_projection_weights, projection_placeholder
 
 TIERS = {1080: "reimpl411", 2160: "reimpl2160", 4320: "reimpl4320"}
 
@@ -59,7 +62,7 @@ def portability_source(text: str, keep_unroll: bool = False) -> str:
     return text if keep_unroll else re.sub(r"\[\s*unroll[^\]]*\]", "[loop]", text)
 
 
-def quad_routing(text: str, tier: int) -> str:
+def quad_routing(text: str, tier: int, *, absolute_lanes: bool = False) -> str:
     """Route the already-rounded half inputs, then compute one packed word/lane.
 
     Each lane evaluates four channels with the original dot2add chain and
@@ -107,6 +110,14 @@ def quad_routing(text: str, tier: int) -> str:
         uint sx = (gid.x << 3u) | (tileStartX >> 1u);
         uint sy = ((gid.y << 3u) | 1u) + (LocalThreadId.x >> 5u);
         ScratchBuffer.Store(sy * STRIDEu + (sx + 1u) * 16u + lane * 4u, packed);"""
+    if absolute_lanes:
+        first_swap = replacement.index("        uint4 acrossX =")
+        sums = replacement.index("        float4 sums;", first_swap)
+        replacement = replacement[:first_swap] + """        uint4 inputs[4] = {
+            QuadReadLaneAt(local, 0u), QuadReadLaneAt(local, 1u),
+            QuadReadLaneAt(local, 2u), QuadReadLaneAt(local, 3u)
+        };
+""" + replacement[sums:]
     return text[:start] + replacement.replace("STRIDEu", str(stride) + "u") + text[end:]
 
 
@@ -143,6 +154,8 @@ def math_flags(name: str, profile: str, strict: bool = False) -> list[str]:
     """
     if name == "pre_reuse":
         name = "pre"
+    elif name in ("post_direct", "post_dense", "post_mpp", "post_rcas_history"):
+        name = "post"
     if name not in ("pre", "post", "ae", "ae_finalize"):
         return []
     if name in ("pre", "post") and profile in FAST_MATH_PROFILES:
@@ -159,6 +172,8 @@ def input_hash(root: Path, options: dict) -> str:
              root / "tools/fsr411/post_optimization.py", root / "tools/fsr411/autoexposure.py"]
     paths.append(root / "tools/fsr411/scratch_alias.py")
     paths.append(root / "tools/fsr411/temporal_quality.py")
+    paths.append(root / "tools/fsr411/pre_optimization.py")
+    paths.append(root / "tools/fsr411/post_mpp.py")
     for directory in ("third_party/fsr411/shaders", "third_party/fsr411/ultraperformance", "third_party/fsr4/dx12",
                       "third_party/fsr4/include/gpu", "third_party/fsr4/api/internal/gpu"):
         paths.extend(p for p in (root / directory).rglob("*") if p.is_file())
@@ -237,6 +252,7 @@ def build(args) -> dict:
         if not (overlay / "reimpl411/reimpl_pass1.hlsl").exists():
             raise ValueError("Ultra Performance source overlay has not been imported")
         directories += [overlay / folder for folder in dict.fromkeys(("reimpl411", TIERS[tier]))]
+    optimized_full_pre = args.profile == "exact-fast" and args.optimize and not args.ultra_performance
     for directory in directories:
         for path in directory.glob("*"):
             if path.suffix in (".h", ".hlsl", ".hlsli"):
@@ -247,7 +263,13 @@ def build(args) -> dict:
                     if lossy2_weights and logical in lossy2_weights.layers:
                         source = apply_lossy2_source(source, logical, lossy2_weights.layers[logical])
                 if path.name.startswith("pre_rev_") and path.suffix == ".hlsl" and args.optimize:
-                    source = quad_routing(source, tier)
+                    source = quad_routing(source, tier, absolute_lanes=optimized_full_pre)
+                    if optimized_full_pre:
+                        source = sample_integer_history(source)
+                        if args.low_res_mv:
+                            source = prepare_depth_tile(source)
+                if optimized_full_pre and args.low_res_mv and path.name == "mlsr_optimized_includes.hlsli":
+                    source = tile_depth_reads(select_depth_values(source))
                 if path.name.startswith("post_rev_") and path.suffix == ".hlsl" and args.external_post_cnb:
                     source = external_post_cnb(source, tier)
                 if args.profile in LOSSY_PROFILES and path.suffix == ".hlsl":
@@ -297,12 +319,39 @@ def build(args) -> dict:
     stages += [{"name": "ae", "index": -1, "source": "ae_tiles.hlsl"},
                {"name": "ae_finalize", "index": -1, "source": "ae_finalize.hlsl"},
                {"name": "rcas", "index": 27, "source": "rcas.hlsl"}]
+    dense_post = args.profile == "exact-fast" and args.optimize and args.external_post_cnb and not args.ultra_performance
+    if dense_post:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_dense.hlsl").write_text(apply_post_dense_color_fill((hlsl / post["source"]).read_text()))
+        stages.append({"name": "post_dense", "index": -1, "source": "post_dense.hlsl"})
     # Ultra Performance never reuses inference. Keep optimize=0 as the
     # original shared PRE for numerical and timing comparisons.
     separate_reuse_pre = args.profile in LOSSY_PROFILES and args.optimize and not args.ultra_performance
     if separate_reuse_pre:
         (hlsl / "pre_reuse.hlsl").write_text(reuse_only_pre((hlsl / stages[0]["source"]).read_text()))
         stages.append({"name": "pre_reuse", "index": -1, "source": "pre_reuse.hlsl"})
+    direct_output = (args.profile == "exact-fast" and not args.ultra_performance
+                     and args.optimize and args.external_post_cnb)
+    if direct_output:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_direct.hlsl").write_text(apply_post_direct_output(apply_post_adaptive_color_fill((hlsl / post["source"]).read_text())))
+        stages.append({"name": "post_direct", "index": -1, "source": "post_direct.hlsl"})
+    rcas_history = (args.profile == "exact-fast" and not args.ultra_performance
+                    and args.optimize and args.external_post_cnb)
+    if rcas_history:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_rcas_history.hlsl").write_text(apply_rcas_history_post(apply_post_adaptive_color_fill((hlsl / post["source"]).read_text())))
+        (hlsl / "rcas_history.hlsl").write_text(apply_rcas_history_load((hlsl / "rcas.hlsl").read_text()))
+        stages.extend((
+            {"name": "post_rcas_history", "index": -1, "source": "post_rcas_history.hlsl"},
+            {"name": "rcas_history", "index": -1, "source": "rcas_history.hlsl"},
+        ))
+    post_mpp = (args.profile == "exact-fast" and not args.ultra_performance
+                and args.optimize and alias_post_cnb)
+    if post_mpp:
+        post = next(stage for stage in stages if stage["name"] == "post")
+        (hlsl / "post_mpp.hlsl").write_text(projection_placeholder(apply_post_adaptive_color_fill((hlsl / post["source"]).read_text())))
+        stages.append({"name": "post_mpp", "index": -1, "source": "post_mpp.hlsl"})
     toolroot = root / "tools/bin"
     kernels = previous.get("kernels", {})
     def save_manifest():
@@ -325,14 +374,26 @@ def build(args) -> dict:
     def kernel_cache_dir(stage, source):
         name = stage["name"]
         relevant = ({k: options[k] for k in ("tier", "depth_inverted", "low_res_mv", "jittered_mv", "colorspace", "auto_exposure", "optimize")}
-                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name == "post"
-                    else {"colorspace": args.colorspace, "auto_exposure": args.auto_exposure} if name == "rcas" else {})
+                    if name in ("pre", "pre_reuse") else {"colorspace": args.colorspace} if name in ("post", "post_direct", "post_dense", "post_mpp", "post_rcas_history")
+                    else {"colorspace": args.colorspace, "auto_exposure": args.auto_exposure} if name in ("rcas", "rcas_history") else {})
+        if name == "post_mpp":
+            relevant["post_cnb_layout"] = post_cnb_layout(tier, alias_post_cnb)
         identity = (shared_digest + name + json.dumps(relevant, sort_keys=True) + source
                     + json.dumps(math_flags(name, args.profile, strict)))
         return kernel_cache / hashlib.sha256(identity.encode()).hexdigest()
     only = set(args.only or [s["name"] for s in stages])
     if separate_reuse_pre and "pre" in only:
         only.add("pre_reuse")
+    if direct_output and "post" in only:
+        only.add("post_direct")
+    if rcas_history and "post" in only:
+        only.add("post_rcas_history")
+    if rcas_history and "rcas" in only:
+        only.add("rcas_history")
+    if dense_post and "post" in only:
+        only.add("post_dense")
+    if post_mpp and "post" in only:
+        only.add("post_mpp")
     unknown = only - {s["name"] for s in stages}
     if unknown:
         raise ValueError(f"unknown stages: {sorted(unknown)}")
@@ -394,6 +455,9 @@ def build(args) -> dict:
         if renamed != 1:
             raise ValueError(f"missing Metal entry for {name}")
         msl, table_bytes = buffer_integer_constants(msl)
+        if name == "post_mpp":
+            msl = lower_projection(msl, post_cnb_layout(tier, alias_post_cnb))
+            table_bytes = pack_projection_weights((hlsl / "post_rev_411_tables.hlsli").read_text(), table_bytes)
         tables_path = output / f"{name}.tables.bin"
         if table_bytes:
             tables_path.write_bytes(table_bytes)
@@ -411,7 +475,8 @@ def build(args) -> dict:
         # which the network amplifies. Use the same ordered arithmetic in the
         # original and optimized PRE/POST, preserving half products as well.
         stage_math = math_flags(name, args.profile, strict)
-        run(["xcrun", "metal", "-std=macos-metal2.3", optimization, *stage_math,
+        language = "-std=metal4.0" if name == "post_mpp" else "-std=macos-metal2.3"
+        run(["xcrun", "metal", language, optimization, *stage_math,
              "-c", metal, "-o", air], output / f"{name}.metal.log")
         run(["xcrun", "metallib", air, "-o", lib_path])
         buffers, textures, samplers = parse_signature(msl, metal_entry)

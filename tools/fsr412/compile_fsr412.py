@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse, fcntl, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fsr412.optimization import (REVISION, POST_TILE_SIDE, input_color_cache, color_cache_source, pixelization_fix,
+from fsr412.optimization import (REVISION, POST_TILE_SIDE, inline_tile_color, input_color_cache, color_cache_source, pixelization_fix,
                                  ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing)
 from fsr412.model_data import initializer_for, patch_post_tail, load_lossy_initializer, patch_post_biases_by_tap
 from fsr412.pre_opt import pre_exposure, register_pre_tile
@@ -216,6 +216,27 @@ def reflect_bindings(src: str, entry: str):
     return bufs, tex, sam
 
 
+def register_inline_tiles(kernels, out):
+    prepare = (out / "prepare_color.metal").read_text()
+    for stage in ("pre", "post"):
+        tile = stage + "_tile"
+        info = kernels[tile]
+        name = tile + "_inline"
+        source = out / (name + ".metal")
+        text = inline_tile_color((out / (tile + ".metal")).read_text(), prepare, stage)
+        source.write_text(text)
+        air = source.with_suffix(".air")
+        lib = source.with_suffix(".metallib")
+        std = "metal4.0" if info.get("experimental_pre_tensor_projection") else "macos-metal2.3"
+        run(["xcrun", "metal", "-std=" + std, "-O3", "-c", source, "-o", air])
+        run(["xcrun", "metallib", air, "-o", lib])
+        buffers, textures, samplers = reflect_bindings(text, info["entry"])
+        kernels[name] = dict(info, stage=name, library=lib.name, buffers=buffers,
+                             textures=textures, samplers=samplers,
+                             source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                             library_sha256=hashlib.sha256(lib.read_bytes()).hexdigest())
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument("--root",default=str(ROOT)); ap.add_argument("--builddir",default="build")
@@ -354,7 +375,10 @@ def main():
     if prepared:
         for stage in ("pre", "pre_reuse"):
             if stage in kernels:
-                register_pre_tile(kernels, out, stage, run)
+                register_pre_tile(kernels, out, stage, run,
+                                  integer_history=stage == "pre" and not a.lossy and not a.ultra_performance)
+        if a.res <= 2160 and not (a.lossy or a.ultra_performance or a.auto_exposure):
+            register_inline_tiles(kernels, out)
         base=out/"prepare_color"
         run(["xcrun","metal","-std=macos-metal2.3","-O3","-c",base.with_suffix(".metal"),"-o",base.with_suffix(".air")])
         run(["xcrun","metallib",base.with_suffix(".air"),"-o",base.with_suffix(".metallib")])

@@ -408,3 +408,19 @@ def pre_quad_routing(text: str) -> str:
     text = text[:match.start()] + code + text[match.end():]
     kernel = text.index("kernel void ")
     return text[:kernel] + _PRE_QUAD_HELPER + "\n" + text[kernel:]
+
+
+def inline_tile_color(text: str, prepare: str, stage: str) -> str:
+    """Use the same FP32 transform at the single cooperative tile load."""
+    binding = "texture2d<float> r_prepared_color [[texture(8)]], "
+    load = re.search(r"r_prepared_color\.read\((uint2\(clamp\(.*?\)\)), 0u\)\.xyz", text)
+    formula = re.search(r"float3 value = (.+);", prepare)
+    if not load or not formula or text.count(binding) != 1 or text.count("r_prepared_color") != 2:
+        raise ValueError("Lite tiled color binding or load changed")
+    # With manual exposure, POST already normalizes zero to one just like
+    # fsr411_exposure. Auto exposure uses a different source and stays cached.
+    gain = {"pre": "r_auto_exposure_texture.read(uint2(0u), 0u).x",
+            "post": "fsr412Exposure"}[stage]
+    expression = formula[1].replace("pixel", load[1]).replace(
+        "exposure", f"({gain} / MLSR_Optimized_Constants.preExposure)")
+    return text.replace(binding, "").replace(load[0], expression)

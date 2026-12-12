@@ -129,14 +129,69 @@ def pre_tile(text):
     return text[:header.start()] + helper + text[header.start():header.end()] + fill + text[header.end():]
 
 
-def register_pre_tile(kernels, out, stage, run):
+def _history_filter_span(source):
+    start = source.find('                float3 _678 = ')
+    if start == -1:
+        return None
+    end = source.find('\n', start)
+    if end == -1:
+        return None
+    end += 1
+    stock = source[start:end]
+    # Check the exact tap order, weights and sample coordinates of the
+    # generated kernel before replacing the history color expression.
+    taps = (('_578', '_589', '_591'), ('float2(_580.x, _584)', '_601', '_591'),
+            ('float2(_607, _584)', '_613', '_591'), ('float2(_583, _580.y)', '_589', '_626'),
+            ('_580', '_601', '_626'), ('float2(_607, _580.y)', '_613', '_626'),
+            ('float2(_583, _650)', '_589', '_657'), ('float2(_580.x, _650)', '_601', '_657'),
+            ('_579', '_613', '_657'))
+    def weighted_sample(uv, x, y):
+        return f'((float3(r_history_color.sample(g_history_sampler, {uv}, level(0.0)).xyz) * {x}) * {y})'
+
+    expected = weighted_sample(*taps[0])
+    for tap in taps[1:-1]:
+        expected = f'({expected} + {weighted_sample(*tap)})'
+    expected = f'                float3 _678 = {expected} + {weighted_sample(*taps[-1])};\n'
+    if stock != expected or source.count('r_history_color.sample(') != 9:
+        return None
+    return start, end
+
+
+def sample_integer_history(source):
+    """Read only the center when the history coordinate lands exactly on a texel."""
+    span = _history_filter_span(source)
+    if span is None:
+        return source
+    start, end = span
+    weights = '                float2 _557 = _556 * 0.5;\n'
+    fraction = '                float2 _556 = _528 - _555;\n'
+    center = "                float2 _555 = _554 + float2(0.5);\n"
+    if source.count(center + fraction + weights) != 1 or source.index(weights) >= start:
+        return source
+    first = source.index(weights)
+    fractional_filter = source[first:end].replace('float3 _678 = ', '_678 = ', 1)
+    fast = '''                float3 _678;
+                if (all(_556 == float2(0.0f))) {
+                    const float2 center = _555 / MLSR_Optimized_Constants.tex_size;
+                    _678 = float3(r_history_color.sample(g_history_sampler, center, level(0.0)).xyz);
+                } else {
+'''
+    return (source[:first] + fast
+            + ''.join('    ' + line for line in fractional_filter.splitlines(keepends=True))
+            + '                }\n' + source[end:])
+
+
+def register_pre_tile(kernels, out, stage, run, *, integer_history=False):
     info = kernels[stage]
     if info["wgsize"] != [256, 1, 1]:
         raise ValueError("Lite PRE requires 256 threads")
     name = stage + "_tile"
     base = out / name
     source = base.with_suffix(".metal")
-    source.write_text(pre_tile((out / stage).with_suffix(".metal").read_text()))
+    text = pre_tile((out / stage).with_suffix(".metal").read_text())
+    if integer_history:
+        text = sample_integer_history(text)
+    source.write_text(text)
     air = base.with_suffix(".air")
     lib = base.with_suffix(".metallib")
     run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", source, "-o", air])

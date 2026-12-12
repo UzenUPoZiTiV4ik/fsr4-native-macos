@@ -41,6 +41,29 @@ void check(bool passed, const char *what) {
     }
 }
 
+void test_mpp_heads_table() {
+    RgHeadsTable original{};
+    original.scaleLog2E = 0.001f;
+    for (unsigned channel = 0; channel < 32; ++channel) {
+        original.biases[channel] = int32_t(channel) - 16;
+        for (unsigned input = 0; input < 16; ++input)
+            original.weights[channel * 16 + input] = float(int32_t((channel * 17 + input) & 255u) - 128);
+    }
+    RgHeadsMppTable packed{};
+    check(pack_mpp_heads(original, packed), "pack exact signed CT2D weights");
+    check(packed.scaleLog2E == original.scaleLog2E, "keep CT2D scale");
+    for (unsigned channel = 0; channel < 32; ++channel) {
+        check(packed.biases[channel] == original.biases[channel], "keep phase and channel biases");
+        for (unsigned input = 0; input < 16; ++input)
+            check(packed.weights[input][channel] == original.weights[channel * 16 + input], "transpose CT2D rows");
+    }
+    original.weights[0] = 0.5f;
+    check(!pack_mpp_heads(original, packed), "reject fractional weights");
+    original.weights[0] = -128.0f;
+    original.biases[0] = std::numeric_limits<int32_t>::min();
+    check(!pack_mpp_heads(original, packed), "reject dot product outside exact FP32 range");
+}
+
 void test_settings() {
     const Config cfg;
     check(!cfg.enabled && cfg.gridDiv == 0 && cfg.filterWidth == 0 && cfg.frameSkip == 0, "default settings");
@@ -243,6 +266,61 @@ void test_geometry() {
     }
 }
 
+void test_reversed_depth_ties() {
+    // Quantized depth combinations include center, column and diagonal ties.
+    // A zero also represents an out-of-bounds tap.
+    for (int code = 0; code < 1024; ++code) {
+        int d[5];
+        int best = 0;
+        for (int i = 0; i < 5; ++i) {
+            d[i] = (code >> (2*i)) & 3;
+            if (d[i] > d[best]) best = i;
+        }
+        int left = d[2] > d[1] ? 2 : 1;
+        int right = d[4] > d[3] ? 4 : 3;
+        int corner = d[right] > d[left] ? right : left;
+        check((d[corner] > d[0] ? corner : 0) == best, "reversed depth tie order");
+    }
+}
+
+void test_inline_resolve() {
+    Config cfg;
+    cfg.enabled = true;
+    for (bool lite : {false, true}) {
+        auto fits = [&](unsigned rw, unsigned rh, unsigned ow, unsigned oh, int cs = 0) {
+            auto g = compute(rw, rh, ow, oh, cs, lite, cfg);
+            return inline_resolve(cfg, g, rw, rh, ow, oh);
+        };
+        check(fits(1280, 720, 1920, 1080), "1080p Quality");
+        check(fits(1706, 960, 2560, 1440), "1440p Quality");
+        check(!fits(1281, 720, 1920, 1080), "over tile scale");
+        check(!fits(960, 540, 1920, 1080), "Performance retains prepared color");
+        check(!fits(1280, 720, 1920, 1080, 1), "nonlinear");
+        check(!fits(2560, 1440, 3840, 2160), "direct 4K");
+        cfg.frameSkip = 2;
+        check(!fits(1280, 720, 1920, 1080), "skip cadence");
+        cfg.frameSkip = 0;
+        cfg.useColorTile = true;
+        check(!fits(1280, 720, 1920, 1080), "explicit 16x16 tile");
+        cfg.useColorTile = false;
+        cfg.filterWidth = 1.6f;
+        check(!fits(1280, 720, 1920, 1080), "custom filter");
+        cfg.filterWidth = 0;
+    }
+    for (unsigned width : {1919u, 1920u, 2560u}) {
+        float scale = float(width * 2 / 3) / float(width);
+        for (float jitter : {-1.f, -.5f, 0.f, .5f, 1.f}) {
+            auto center = [&](unsigned x) {
+                return std::rint((scale * .5f - .5f) + scale * float(x) + jitter);
+            };
+            for (unsigned x = 0; x < width; ++x) {
+                float offset = center(x) - center(x & ~7u);
+                check(offset >= 0 && offset + 2 < 8, "inline halo fits");
+            }
+        }
+    }
+}
+
 void test_pretonemapped() {
     check(use_pretonemapped(2560, 1440, 1280, 720), "inclusive 1440p / 2x boundary");
     check(!use_pretonemapped(2561, 1440, 1600, 900), "width above 2560");
@@ -323,9 +401,12 @@ void test_frame_skip() {
 } // namespace
 
 int main() {
+    test_mpp_heads_table();
     test_settings();
     test_eligibility();
     test_geometry();
+    test_reversed_depth_ties();
+    test_inline_resolve();
     test_pretonemapped();
     test_overrides();
     test_frame_skip();

@@ -14,6 +14,8 @@ constant bool kRcas [[function_constant(8)]];
 constant bool kUsePreTonemapped [[function_constant(9)]];
 constant bool kNonLinear [[function_constant(10)]];
 constant bool kSkipParticleRule [[function_constant(11)]];
+constant bool kLiteDepth [[function_constant(13)]];
+constant bool kInlineResolve [[function_constant(12)]];
 
 struct RgMotionDisplayConstants {
     uint renderWidth;
@@ -180,6 +182,20 @@ static int2 dilatedPixel(texture2d<float, access::read> depth, float2 pos,
     int2 center = renderPixel(pos, scale);
     int2 lo = renderPixel(pos - 1.0f, scale);
     int2 hi = renderPixel(pos + 1.0f, scale);
+    if (kLiteDepth && kDepth5Tap && kInvertedDepth && !kUseColorTile) {
+        // Preserve the original x-major order on ties. Invalid taps have
+        // depth zero, and the center wins unless a corner is strictly nearer.
+        float dc = loadDepth(depth, center, renderMax, nullptr, origin);
+        float4 z = float4(loadDepth(depth, lo, renderMax, nullptr, origin),
+                          loadDepth(depth, int2(lo.x, hi.y), renderMax, nullptr, origin),
+                          loadDepth(depth, int2(hi.x, lo.y), renderMax, nullptr, origin),
+                          loadDepth(depth, hi, renderMax, nullptr, origin));
+        float2 columns = max(z.xz, z.yw);
+        bool right = columns.y > columns.x;
+        bool bottom = right ? z.w > z.z : z.y > z.x;
+        int2 winner = int2(right ? hi.x : lo.x, bottom ? hi.y : lo.y);
+        return max(columns.x, columns.y) > dc ? winner : center;
+    }
     int2 best = center;
     float nearest = loadDepth(depth, center, renderMax, tile, origin);
     int3 xs = int3(lo.x, center.x, hi.x);
@@ -372,6 +388,13 @@ static float3 loadColor(texture2d<float, access::read> color, uint2 pos, float g
     return (kNonLinear || kUsePreTonemapped) ? sample : tm(sample, gain);
 }
 
+static float3 readHistory(texture2d<float, access::sample> history, Reprojection hp,
+                          float2 pos, float2 size) {
+    // Clamp slightly off-screen history to the edge during camera pans.
+    return hp.zeroMotion ? float3(history.sample(linClamp, (pos + 0.5f) / size, level(0.0f)).rgb)
+                         : sampleHistory(history, clamp(hp.pos, 0.0f, size - 1.0f), size);
+}
+
 kernel void fsr41x_rg_final(
     constant RgFinalConstants &c [[buffer(0)]],
     texture2d<float, access::sample> r_history [[texture(0)]],
@@ -387,7 +410,7 @@ kernel void fsr41x_rg_final(
     uint2 lid [[thread_position_in_threadgroup]],
     uint2 groupSize [[threads_per_threadgroup]]) {
     uint2 size = uint2(c.outputWidth, c.outputHeight);
-    if (!kUseColorTile && any(gid >= size)) return;
+    if (!kInlineResolve && !kUseColorTile && any(gid >= size)) return;
     float2 outSize = float2(size);
     int2 renderSize = int2(c.renderWidth, c.renderHeight);
     int2 renderMax = renderSize - 1;
@@ -398,13 +421,20 @@ kernel void fsr41x_rg_final(
     float gain = k * 150.0f;
 
     // Endpoints bound every rounded centre in the group plus its one-texel halo.
+    threadgroup half3 inlineTile[8][8];
     threadgroup float3 colorTile[16][16];
     threadgroup float depthTile[16][16];
     int2 tileOrigin = 0;
     int2 depthOrigin = 0;
     bool tiled = false;
     bool depthTiled = false;
-    if (kUseColorTile && all(groupSize == 16u)) {
+    if (kInlineResolve) {
+        // All 64 lanes participate, including the padded output edges.
+        tileOrigin = int2(rint(jitteredPosition(gid - lid, scale, c.jitter))) - 1;
+        int2 src = clamp(tileOrigin + int2(lid), int2(0), renderMax);
+        inlineTile[lid.y][lid.x] = half3(tm(r_color.read(uint2(src)).xyz, gain));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (kUseColorTile && all(groupSize == 16u)) {
         uint2 first = min(gid - lid, size - 1u);
         uint2 last = min(first + 15u, size - 1u);
         int2 firstCenter = int2(rint(jitteredPosition(first, scale, c.jitter)));
@@ -444,6 +474,12 @@ kernel void fsr41x_rg_final(
     float sx = 2.0f / (exp2(-q.y) + 1.0f);
     float sy = 2.0f / (exp2(-q.z) + 1.0f);
     float alpha = 1.0f / (exp2(-q.w) + 1.0f);
+    // Inline resolution excludes skipped frames, so no ghost rule can
+    // change alpha. Start the history reads before computing filter weights.
+    float3 sampled = 0.0f;
+    if (kInlineResolve && hp.valid && !c.reset && alpha > 0.0f) {
+        sampled = readHistory(r_history, hp, pos, outSize);
+    }
     float cross = corr * 2.0f * sx * sy;
     float sx2 = sx * sx;
     float sy2 = sy * sy;
@@ -453,18 +489,32 @@ kernel void fsr41x_rg_final(
     int2 center = int2(rint(j));
     int2 topLeft = int2(floor(j));
 
-    // Factorized 3x3 elliptical Gaussian (algebraically identical to per-tap ellipse).
-    float3 dx = float3(center.x - 1, center.x, center.x + 1) - j.x;
-    float3 dy = float3(center.y - 1, center.y, center.y + 1) - j.y;
-    float3 scaledX = dx * c.kuScale.x;
-    float3 scaledY = dy * c.kuScale.y;
-    float3 gx = scaledX * scaledX * (gaussian * sx2);
-    float3 gy = scaledY * scaledY * (gaussian * sy2);
-    float gxy = gaussian * cross * c.kuScale.x * c.kuScale.y;
     float3 filterRows[3];
-    #pragma clang loop unroll(full)
-    for (int y = 0; y < 3; ++y) {
-        filterRows[y] = exp2(gx + gy[y] + dx * (dy[y] * gxy));
+    if (kInlineResolve) {
+        // Divide the stencil by the center weight, which cancels in filtSum/filtNorm.
+        float2 frac = float2(center) - j;
+        float2 quadratic = gaussian * float2(sx2,sy2) * c.kuScale * c.kuScale;
+        float xy = gaussian * cross * c.kuScale.x * c.kuScale.y;
+        float2 slope = (2.0f * quadratic) * frac + xy * frac.yx;
+        float4 edge = exp2(quadratic.xxyy + float4(-slope.x,slope.x,-slope.y,slope.y));
+        float2 skew = exp2(float2(xy,-xy));
+        float4 corner = (edge.xyxy * skew.xyyx) * edge.zzww;
+        filterRows[0] = float3(corner.x, edge.z, corner.y);
+        filterRows[1] = float3(edge.x, 1.0f, edge.y);
+        filterRows[2] = float3(corner.z, edge.w, corner.w);
+    } else {
+        // Factorized 3x3 elliptical Gaussian (algebraically identical to per-tap ellipse).
+        float3 dx = float3(center.x - 1, center.x, center.x + 1) - j.x;
+        float3 dy = float3(center.y - 1, center.y, center.y + 1) - j.y;
+        float3 scaledX = dx * c.kuScale.x;
+        float3 scaledY = dy * c.kuScale.y;
+        float3 gx = scaledX * scaledX * (gaussian * sx2);
+        float3 gy = scaledY * scaledY * (gaussian * sy2);
+        float gxy = gaussian * cross * c.kuScale.x * c.kuScale.y;
+        #pragma clang loop unroll(full)
+        for (int y = 0; y < 3; ++y) {
+            filterRows[y] = exp2(gx + gy[y] + dx * (dy[y] * gxy));
+        }
     }
 
     // Factorized 2x2 current-frame Gaussian aligned with the rounded 3x3 stencil.
@@ -491,9 +541,15 @@ kernel void fsr41x_rg_final(
         #pragma clang loop unroll(full)
         for (int x = 0; x < 3; ++x) {
             int2 tap = center + int2(x, y) - 1;
-            int2 source = clamp(tap, int2(0), renderMax);
-            int2 offset = source - tileOrigin;
-            float3 color = tiled ? colorTile[offset.y][offset.x] : loadColor(r_color, uint2(source), gain);
+            float3 color;
+            if (kInlineResolve) {
+                int2 offset = tap - tileOrigin;
+                color = float3(inlineTile[offset.y][offset.x]);
+            } else {
+                int2 source = clamp(tap, int2(0), renderMax);
+                int2 offset = source - tileOrigin;
+                color = tiled ? colorTile[offset.y][offset.x] : loadColor(r_color, uint2(source), gain);
+            }
             boxMin = min(boxMin, color);
             boxMax = max(boxMax, color);
             if (kSkipParticleRule) {
@@ -553,11 +609,9 @@ kernel void fsr41x_rg_final(
             if (cov) alpha = 0.0f;
         }
         if (alpha > 0.0f) {
-            // Beta 3 EDGEH: clamp slightly off-screen history lookups to the nearest edge
-            // instead of substituting black (eliminates dark edge lines during camera pans).
-            float2 hpS = clamp(hp.pos, 0.0f, outSize - 1.0f);
-            float3 sampled = hp.zeroMotion ? float3(r_history.sample(linClamp, (pos + 0.5f) / outSize, level(0.0f)).rgb)
-                                           : sampleHistory(r_history, hpS, outSize);
+            if (!kInlineResolve) {
+                sampled = readHistory(r_history, hp, pos, outSize);
+            }
             float3 hc = max(sampled, 0.0f);
             float3 mapped = hc;
             if (!kNonLinear) {
