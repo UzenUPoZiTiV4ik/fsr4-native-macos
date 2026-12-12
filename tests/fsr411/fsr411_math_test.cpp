@@ -56,6 +56,14 @@ int main() {
           expansionAndResidual, "FP32 flags preserve static output offset");
     equal(fsr411::specialize_metadata(p, true, expansionAndResidual).values[3][3],
           expansionAndResidual | fsr411::kDynamicOutputOffset, "FP32 flags compose with dynamic output offset");
+    auto lite = p;
+    lite.q[1].rightShift = 9;
+    lite.q[2].residualShift = lite.q[3].residualShift = 5;
+    equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), lite), 0, "Full shift limits unchanged");
+    equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), lite, true), expansionAndResidual, "Lite shifts");
+    lite.q[2].residualShift = 4;
+    lite.q[1].rightShift = 10;
+    equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), lite, true), 0, "unsupported Lite shifts");
     const i32 unsafeBias = (1 << 24) + 1;
     std::memcpy(blob.data() + p.biases[2], &unsafeBias, sizeof(unsafeBias));
     equal(fsr411::prove_fp32_epilogues(blob.data(), blob.size(), p), fsr411::kFp32Expansion, "FP32 rejects inexact bias");

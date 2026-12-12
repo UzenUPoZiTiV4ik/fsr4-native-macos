@@ -1479,10 +1479,11 @@ private:
             np.offset=[entry[@"parameter_offset"] unsignedIntValue];
             if (np.offset+sizeof(PassParams)>params.length || kNative+np.offset+sizeof(PassParams)>8192) { error="native parameter region overflow"; return false; }
             memcpy(&np.parameters,(const uint8_t *)params.bytes+np.offset,sizeof(PassParams));
-            if (useMpp && !s.modelLite && !s.ultraPerformance && s.profile==Profile::ExactFast &&
+            if (useMpp && !s.ultraPerformance &&
+                s.profile==(s.modelLite ? Profile::Int8Lite : Profile::ExactFast) &&
                 mpp_tuning_enabled() && name.find("_coop_fast_") != std::string::npos &&
                 ![entry[@"kind"] isEqual:@"ds"])
-                np.fp32Epilogues=prove_fp32_epilogues(weights.bytes,weights.length,np.parameters);
+                np.fp32Epilogues=prove_fp32_epilogues(weights.bytes,weights.length,np.parameters,s.modelLite);
             const bool winogradWide = (name=="fsr411_simd_cnb" || name=="fsr411_simd_fnb32" || name=="fsr411_simd_ct32")
                 && [dispatch[@"tile"][0] unsignedIntValue]==32 && [dispatch[@"tile"][1] unsignedIntValue]==4
                 && [dispatch[@"threads"] unsignedIntValue]==128;

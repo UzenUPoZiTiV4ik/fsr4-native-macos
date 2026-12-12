@@ -185,7 +185,7 @@ struct PassSpecialization {
 
 // Prove against the actual cache bytes. The conservative bound covers
 // every signed INT8 operand, all partial sums, and the residual numerator.
-inline u32 prove_fp32_epilogues(const void *blob, std::size_t size, const PassParams &p) {
+inline u32 prove_fp32_epilogues(const void *blob, std::size_t size, const PassParams &p, bool lite = false) {
     const u32 nf = p.input.channels;
     if (nf != 16 && nf != 32 && nf != 64) return 0;
     const auto *weights = static_cast<const std::int8_t *>(blob);
@@ -210,8 +210,8 @@ inline u32 prove_fp32_epilogues(const void *blob, std::size_t size, const PassPa
         }
         return true;
     };
-    auto residual = [](Epilogue q) {
-        return !q.accumulatorShift && !q.flags && q.residualShift >= 6 && q.residualShift <= 8 &&
+    auto residual = [lite](Epilogue q) {
+        return !q.accumulatorShift && !q.flags && q.residualShift >= (lite ? 5u : 6u) && q.residualShift <= 8 &&
                q.rightShift >= 6 && q.rightShift <= 9;
     };
 
@@ -225,7 +225,7 @@ inline u32 prove_fp32_epilogues(const void *blob, std::size_t size, const PassPa
         result |= kFp32FirstConv;
     const auto expansion = p.q[1];
     if (!expansion.accumulatorShift && !expansion.residualShift &&
-        expansion.rightShift >= 6 && expansion.rightShift <= 8 && expansion.flags == kReluBeforeRound &&
+        expansion.rightShift >= 6 && expansion.rightShift <= (lite ? 9u : 8u) && expansion.flags == kReluBeforeRound &&
         fits(1, nf, 2 * nf, 1, 0, 0)) result |= kFp32Expansion;
     if (residual(p.q[2]) && residual(p.q[3]) &&
         fits(2, 2 * nf, nf, 1, 128u << p.q[2].residualShift, 128u << p.q[3].residualShift))
