@@ -193,6 +193,9 @@ int main() { @autoreleasepool { try {
     Fsr4LiveFrameV2 input = {}; input.frame.rw = 1280; input.frame.uw = 1920;
     test_grid_validation();
     test_grid_live_and_cli(input);
+    // New-look and neural tiling belong to legacy Lossy. Reduced Grid is
+    // enabled by default and deliberately clears both (tested above).
+    setenv("FSR4_LOSSY_GRID", "0", 1);
     for (int id : {5, 6, 7, 8}) {
         fsr412::Frame frame; fsr412::Options live;
         selectedProfile = id;
