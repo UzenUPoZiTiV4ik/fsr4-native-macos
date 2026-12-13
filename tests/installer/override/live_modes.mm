@@ -64,10 +64,11 @@ int main(int argc, char **argv) {
                 auto clean = readback(queue,output,8,true);
                 require(first == clean, "switch failed to reset: " + std::string(mode.UTF8String));
                 NSData *record = [NSData dataWithContentsOfFile:[cache stringByAppendingPathComponent:file]];
-                uint64_t fields[6] = {};
+                uint64_t fields[9] = {}; // Upscaling, Steam identity and frame generation.
                 require(record.length == sizeof(fields), "unexpected activity record");
                 [record getBytes:fields length:sizeof(fields)];
                 require(fields[0] && fields[1], "missing activity");
+                require(!fields[6] && !fields[7] && !fields[8], "unexpected frame generation activity");
                 NSData *bytes = [NSData dataWithBytes:clean.data() length:clean.size()];
                 if (outputs[mode]) require([outputs[mode] isEqual:bytes], "return to mode changed output");
                 outputs[mode] = bytes;
