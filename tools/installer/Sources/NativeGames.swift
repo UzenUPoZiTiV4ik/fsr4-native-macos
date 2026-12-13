@@ -103,7 +103,18 @@ enum NativeGames {
         return id == "notproton" || id.hasPrefix("notproton_") || id.hasPrefix("notproton-")
     }
 
-    static func notProtonGames(_ steam: URL = steam) -> [NotProtonGame] {
+    // Only Super Resolution is relevant here. DLSS-G and Ray Reconstruction ship separate DLLs.
+    private static func detectsDLSS(in folder: URL) -> Bool {
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+                                                        options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                                                        errorHandler: { _, _ in true }) else { return false }
+        for case let file as URL in files where file.lastPathComponent.lowercased() == "nvngx_dlss.dll" {
+            if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { return true }
+        }
+        return false
+    }
+
+    static func notProtonGames(_ steam: URL = steam, scanForDLSS: Bool = true) -> [NotProtonGame] {
         guard let tools = compatibilityTools(steam) else { return [] }
         var seen = Set<String>()
         return installations(steam).compactMap { id, file, install -> NotProtonGame? in
@@ -111,7 +122,7 @@ enum NativeGames {
                   id != "0", FileManager.default.fileExists(atPath: install.path),
                   seen.insert(id).inserted else { return nil }
             return NotProtonGame(id: id, name: fields(file, "name").first ?? install.lastPathComponent,
-                                 installation: install)
+                                 installation: install, dlssDetected: scanForDLSS && detectsDLSS(in: install))
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 

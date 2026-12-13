@@ -136,7 +136,7 @@ struct ContentView: View {
     // MARK: Games and bottles
 
     private var items: [LibraryItem] {
-        LibraryItem.sorted(games: library.visible, steam: library.notProtonGames, bottles: model.bottles)
+        LibraryItem.sorted(games: library.visible, steam: library.visibleNotProtonGames, bottles: model.bottles)
     }
 
     private var librarySection: some View {
@@ -258,8 +258,10 @@ struct ContentView: View {
                             case .ordinary, .hardenedWithExceptions: EmptyView()
                             }
                         }
-                    case .notProton:
+                    case .notProton(let game):
                         Text("NotProton · Steam")
+                        fieldSeparator
+                        Text(game.dlssDetected ? "DLSS detected" : "Upscaler unknown")
                     case .bottle(let bottle):
                         Text("CrossOver bottle")
                         fieldSeparator

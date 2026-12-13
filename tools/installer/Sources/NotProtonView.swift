@@ -34,7 +34,7 @@ final class NotProtonController {
     func play(_ game: NotProtonGame) -> Bool {
         refresh()
         guard supported, state == .installed else { return false }
-        guard let url = game.launchURL, NativeGames.notProtonGames().contains(where: { $0.id == game.id }),
+        guard let url = game.launchURL, NativeGames.notProtonGames(scanForDLSS: false).contains(where: { $0.id == game.id }),
               NSWorkspace.shared.open(url) else {
             error = String(localized: "Could not open Steam.")
             library.refresh()
