@@ -508,6 +508,7 @@ static id hooked_new(id self, SEL _cmd, id device) {
     id scaler = ((id (*)(id, SEL, id))g_orig_new)(self, _cmd, device);
     if (scaler) {
         remember_flags(scaler, self, device);
+        if (getenv("FSR4_BOTTLE_ASSETS")) fsr4_panel_request();
         install_encode(object_getClass(scaler));
         Fsr4OwnerLifetime *lifetime=objc_getAssociatedObject(scaler,kLifetimeAssoc);
         lifetime->original=orig_encode(object_getClass(scaler));
@@ -520,6 +521,7 @@ static id hooked_new4(id self, SEL _cmd, id device, id compiler) {
     id scaler = ((id (*)(id, SEL, id, id))g_orig_new4)(self, _cmd, device, compiler);
     if (scaler) {
         remember_flags(scaler, self, device);
+        if (getenv("FSR4_BOTTLE_ASSETS")) fsr4_panel_request();
         install_encode(object_getClass(scaler));
         Fsr4OwnerLifetime *lifetime=objc_getAssociatedObject(scaler,kLifetimeAssoc);
         lifetime->original=orig_encode(object_getClass(scaler));
@@ -591,6 +593,7 @@ static UpscalerMode current_mode(void) {
 static void start_global_mode(void) {
     NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:
         @"Library/Application Support/fsr4-native-macos"];
+    if (getenv("FSR4_BOTTLE_ASSETS")) directory = @(getenv("FSR4_ROOT"));
     NSString *path = [directory stringByAppendingPathComponent:@"override-mode"];
     [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES
                                             attributes:nil error:NULL];

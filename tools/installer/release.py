@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tarfile
 import tempfile
 import zipfile
 
@@ -41,18 +40,14 @@ def check_payload(app, crossover, version):
         if not {"arm64", "x86_64"}.issubset(archs):
             raise ValueError(f"Missing Mac architecture in {lib} ({archs})")
         run("codesign", "--verify", "--strict", "--all-architectures", lib)
-    # The source ZIP and the installer's compressed bottle payload must agree.
-    with zipfile.ZipFile(crossover) as archive, tarfile.open(resources / "payload.tar.gz") as payload:
-        names = set()
-        for item in payload:
-            if not item.isfile():
-                raise ValueError(f"Unexpected payload entry {item.name}")
-            name = f"{crossover.stem}/{item.name}"
-            if payload.extractfile(item).read() != archive.read(name):
-                raise ValueError(f"CrossOver archives differ at {item.name}")
-            names.add(name)
-        if names != set(archive.namelist()) or len(names) != len(archive.namelist()):
-            raise ValueError("CrossOver archive file lists differ")
+    for name in ("fsr4-bottle", "FSR4 Panel.app", "dlopen_test"):
+        run("codesign", "--verify", "--strict", resources / "CrossOver" / name)
+    with zipfile.ZipFile(crossover) as archive:
+        for relative in installer.package_release.prebuilt_files(resources):
+            source = resources / relative
+            info = archive.getinfo(f"{crossover.stem}/{relative}")
+            if archive.read(info) != source.read_bytes() or (info.external_attr >> 16 ^ source.stat().st_mode) & 0o111:
+                raise ValueError(f"CrossOver file differs at {relative}")
 
 
 def release(version, out):
@@ -75,7 +70,7 @@ def release(version, out):
         extracted = stage / "extracted" / app.name
         run("codesign", "--verify", "--deep", "--strict", extracted)
         run(sys.executable, ROOT / "tools/crossover/package_release.py", version,
-            "--rev", commit, "--out", stage)
+            "--rev", commit, "--out", stage, "--prebuilt", extracted / "Contents/Resources")
         crossover = stage / f"fsr4-mac-{version}-crossover.zip"
         check_payload(extracted, crossover, version)
         run("bash", "tests/installer/override/test.sh", extracted)

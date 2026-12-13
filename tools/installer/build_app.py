@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
-"""Build "FSR4Mac.app" (and optionally a DMG) for a release.
-
-The app bundles the same FSR 4.1 files as the CrossOver release zip
-(tools/crossover/package_release.py) as Resources/payload.tar.gz. On install
-it unpacks them to ~/Library/Application Support/fsr4-native-macos and runs
-tools/crossover/crossover_fsr4.py there.
-
-  python3 tools/installer/build_app.py v1.3 [--rev HEAD] [--out dist/release] [--dmg]
-"""
+"""Build FSR4Mac with a prebuilt CrossOver installer and shared Mac runtime."""
 
 import argparse
-import hashlib
-import io
+import plistlib
 import json
 import os
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 from pathlib import Path
 
@@ -38,49 +28,21 @@ def run(cmd, **kw):
     subprocess.check_call([str(c) for c in cmd], **kw)
 
 
-# Include the launcher's mode routing even when the bottle baseline is a
-# release commit. Keep unrelated working-tree GPU experiments out of the tar.
-MODE_SOURCES = ("hook/anr_metalfx.mm", "src/anr/anr_live.mm", "hook/fsr4_metalfx.m", "hook/fsr4_temporal.h", "hook/fsr4_activity.h", "src/live/fsr4_live.mm",
-                "tools/crossover/crossover_fsr4.py")
-
-
-def build_payload(rev: str, dest: Path) -> int:
-    """Files of `rev` that the CrossOver install needs, as a tar.gz without a
-    top-level folder. Returns the file count."""
-    tar = subprocess.check_output(["git", "archive", "--format=tar", rev], cwd=ROOT)
-    count = 0
-    with tarfile.open(fileobj=io.BytesIO(tar)) as src, tarfile.open(dest, "w:gz", compresslevel=9) as dst:
-        for member in src.getmembers():
-            if not member.isfile() or member.name in MODE_SOURCES or not package_release.included(member.name):
-                continue
-            info = tarfile.TarInfo(member.name)
-            info.size = member.size
-            info.mode = member.mode
-            info.mtime = 1767225600  # 2026-01-01: reproducible archive
-            dst.addfile(info, src.extractfile(member))
-            count += 1
-        for name in MODE_SOURCES:
-            data = (ROOT / name).read_bytes()
-            info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(data), 0o755 if name.endswith(".py") else 0o644, 1767225600
-            dst.addfile(info, io.BytesIO(data))
-            count += 1
-        guide = (ROOT / "tools" / "crossover" / "INSTALL.md").read_bytes()
-        info = tarfile.TarInfo("INSTALL.md")
-        info.size, info.mode, info.mtime = len(guide), 0o644, 1767225600
-        dst.addfile(info, io.BytesIO(guide))
-        for path,data,mode in package_release.model_payload():
-            info=tarfile.TarInfo(path)
-            info.size,info.mode,info.mtime=len(data),mode,1767225600
-            dst.addfile(info,io.BytesIO(data))
-            count+=1
-    return count + 1
-
-
-def build_icon(resources: Path, scratch: Path):
-    """Same icon as the in-game FSR 4 panel (tools/crossover/panel_app.mm)."""
+def build_crossover(resources: Path, scratch: Path):
+    """Ship the panel, installer and Intel loader probe. Reuse the panel icon."""
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-    panel = scratch / "panel"
+    tools = resources / "CrossOver"
+    app = tools / "FSR4 Panel.app"
+    panel = app / "Contents/MacOS/FSR4 Panel"
+    panel.parent.mkdir(parents=True)
+    icons = app / "Contents/Resources"
+    icons.mkdir()
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
+        CFBundleName="FSR4 Panel", CFBundleExecutable="FSR4 Panel",
+        CFBundleIdentifier="org.fsr4mac.panel", CFBundlePackageType="APPL",
+        CFBundleVersion="1", CFBundleShortVersionString="1.0",
+        CFBundleIconFile="icon", LSMinimumSystemVersion=MIN_MACOS)))
+
     run(["clang++", "-O2", "-fobjc-arc", "-std=c++17", "-arch", "arm64", f"-mmacosx-version-min={MIN_MACOS}",
          "-isysroot", sdk, ROOT / "tools/crossover/panel_app.mm",
          "-framework", "Foundation", "-framework", "AppKit", "-framework", "QuartzCore", "-o", panel])
@@ -88,6 +50,18 @@ def build_icon(resources: Path, scratch: Path):
     iconset.mkdir()
     run([panel, "--make-icon", iconset])
     write_icon(iconset, resources / "AppIcon.icns")
+    shutil.copyfile(resources / "AppIcon.icns", icons / "icon.icns")
+    probe = tools / "dlopen_test"
+    run(["xcrun", "clang", "-arch", "x86_64", ROOT / "tools/crossover/dlopen_test.c", "-o", probe])
+    helper = tools / "fsr4-bottle"
+    shared = [HERE / "Sources" / (name + ".swift") for name in ("Shell", "SystemCheck", "Bottles", "Payload")]
+    run(["xcrun", "swiftc", "-O", "-swift-version", "6", "-parse-as-library",
+         "-target", f"arm64-apple-macos{MIN_MACOS}", *shared, HERE / "BottleTool/Install.swift", "-o", helper])
+    panelProbe = app / "Contents/Helpers/TemporalProbe"
+    panelProbe.parent.mkdir()
+    shutil.copy2(resources.parent / "Helpers/TemporalProbe", panelProbe)
+    for binary in (app, probe, helper):
+        run(["codesign", "--force", "--sign", "-", "--timestamp=none", binary])
 
 
 def write_icon(iconset: Path, output: Path):
@@ -210,10 +184,13 @@ def build_native(contents: Path, version: str):
     # depth, motion resolution, jitter and auto-exposure combination.
     variants = [f"{d},{m},{j},0,{e}" for d, m, j, e in product(range(2), repeat=4)]
     run([sys.executable, ROOT / "tools/native/build_runtime.py", contents / "Resources/NativeRuntime",
+         "--profiles", "exact-fast", "int8-lite", "int8-lite-pixfix",
          "--presets", "normal", "ultraperformance", "--variants", *variants])
 
 
 def build_app(version: str, rev: str, out: Path) -> Path:
+    if rev != "HEAD" and subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != rev:
+        raise ValueError("Check out the requested revision before building the launcher")
     app = out / f"{APP_NAME}.app"
     if app.exists():
         shutil.rmtree(app)
@@ -226,19 +203,13 @@ def build_app(version: str, rev: str, out: Path) -> Path:
     (app / "Contents" / "Info.plist").write_text(info_plist(version))
     for lproj in sorted(HERE.glob("Resources/*.lproj")):
         shutil.copytree(lproj, resources / lproj.name)
-    with tempfile.TemporaryDirectory() as scratch:
-        build_icon(resources, Path(scratch))
     build_native(app / "Contents", version)
+    with tempfile.TemporaryDirectory() as scratch:
+        build_crossover(resources, Path(scratch))
     run([sys.executable, ROOT / "tools/native/build_ios.py", resources / "NativeRuntime/iOS",
          "--runtime", resources / "NativeRuntime"])
     package_override(resources / "NativeRuntime", version)
     package_anr(resources)
-    commit = subprocess.check_output(["git", "rev-parse", "--short", rev], cwd=ROOT, text=True).strip()
-    count = build_payload(rev, resources / "payload.tar.gz")
-    commit += "-" + hashlib.sha256(b"".join((ROOT / name).read_bytes() for name in MODE_SOURCES)).hexdigest()[:12]
-    (resources / "payload.json").write_text(json.dumps({"version": version, "commit": commit}) + "\n")
-    print(f"payload: {count} files from {commit}, "
-          f"{(resources / 'payload.tar.gz').stat().st_size / 1e6:.1f} MB")
     # Ad-hoc signature: required to run on Apple Silicon. Not notarized.
     run(["codesign", "--force", "--sign", "-", "--timestamp=none", app])
     run(["codesign", "--verify", "--strict", app])

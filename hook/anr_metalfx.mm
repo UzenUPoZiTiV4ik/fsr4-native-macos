@@ -181,7 +181,7 @@ static id<MTLRenderPipelineState> getPresentPSO(id<MTLDevice> device, MTLPixelFo
     auto it = res.renderPSOs.find(fmt);
     if (it != res.renderPSOs.end()) return it->second;
     if (!res.helperLib) {
-        const char *root = getenv("FSR4_ROOT");
+        const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
         if (!root || !*root) return nil;
         NSString *path = [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
         NSError *err = nil;
@@ -1052,11 +1052,12 @@ __attribute__((constructor)) static void initializeFG() {
 #ifdef FSR4_NATIVE_OVERRIDE
         if (!getenv("FSR4_ROOT")) fsr4_configure_provider();
         if (!getenv("FSR4_GLOBAL_MODE")) return;
-        setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
+        if (!getenv("FSR4_BOTTLE_ASSETS")) setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
 #endif
         if (getenv("FSR4_GLOBAL_MODE")) {
             NSString *support = [NSHomeDirectory() stringByAppendingPathComponent:
                 @"Library/Application Support/fsr4-native-macos"];
+            if (getenv("FSR4_BOTTLE_ASSETS")) support = @(getenv("FSR4_ROOT"));
             NSString *runtime = [support stringByAppendingPathComponent:@"ANR/current"];
             if (!getenv("FSR4_ANR_RUNTIME")) {
                 if (![NSFileManager.defaultManager isReadableFileAtPath:

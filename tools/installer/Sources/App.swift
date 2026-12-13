@@ -30,7 +30,7 @@ struct FSR4MacApp: App {
                 }
                 .frame(minWidth: 600, minHeight: 560)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    // Pick up Xcode, CrossOver or bottles installed meanwhile.
+                    // Pick up CrossOver or bottles installed meanwhile.
                     overrides.syncRegistration()
                     if !model.busy { model.refresh() }
                 }

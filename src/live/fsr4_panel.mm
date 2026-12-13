@@ -12,6 +12,7 @@
 #include <string.h>
 #include <string>
 #include <mutex>
+#include <atomic>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,9 +31,8 @@ static double mono_ms() {
 }
 
 void fsr4_panel_request(void) {
-    static bool done = false;
-    if (done) return;
-    done = true;
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
     const char *e = getenv("FSR4_PANEL");
     if (!e || e[0] != '1') return;
     const std::string directory = dist_dir();

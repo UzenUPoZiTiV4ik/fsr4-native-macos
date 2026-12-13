@@ -111,58 +111,17 @@ do {
     check(Bottles.list(in: [base, external]).count == 1, "external symlink is listed once")
 }
 
-// MARK: Payload unpack and update
-
-@MainActor
-func makeArchive(_ files: [String: String]) -> URL {
-    let source = temporaryDirectory()
-    for (path, text) in files { write(text, source.appendingPathComponent(path)) }
-    let archive = scratch.appendingPathComponent("payload-\(UUID().uuidString).tar.gz")
-    let tar = runCommand("/usr/bin/tar", ["-czf", archive.path, "-C", source.path, "."])
-    check(tar.ok, "tar: \(tar.output)")
-    try? FileManager.default.removeItem(at: source)
-    return archive
-}
-
 do {
-    let root = scratch.appendingPathComponent("Application Support/fsr4-native-macos")
-    let v1 = BundledPayload(info: PayloadInfo(version: "v1", commit: "aaa"), archive: makeArchive([
-        "tools/crossover/crossover_fsr4.py": "print('v1')\n",
-        "shaders/old.metal": "old\n",
-    ]))
-    check((try? Payload.ensure(root: root, payload: v1)) == true, "fresh root is unpacked")
-    check(exists(Payload.script(in: root)) && exists(root.appendingPathComponent("shaders/old.metal")), "v1 files")
-    check(Payload.installed(at: root) == v1.info, "marker records v1")
-    check((try? Payload.ensure(root: root, payload: v1)) == false, "same version is not unpacked again")
-
-    write("cache\n", root.appendingPathComponent("build/shader.metallib"))
-    write("log\n", root.appendingPathComponent("dist/crossover/hook.log"))
-    write("{}", root.appendingPathComponent("ANR/current/manifest.json"))
-    write("liteRG", root.appendingPathComponent("override-mode"))
-    let v2 = BundledPayload(info: PayloadInfo(version: "v2", commit: "bbb"), archive: makeArchive([
-        "tools/crossover/crossover_fsr4.py": "print('v2')\n",
-        "shaders/new.metal": "new\n",
-    ]))
-    check((try? Payload.ensure(root: root, payload: v2)) == true, "new version is unpacked")
-    check(!exists(root.appendingPathComponent("shaders/old.metal")), "files of the old version are removed")
-    check(exists(root.appendingPathComponent("shaders/new.metal")), "new files")
-    check(NativeMode.saved(in: root.deletingLastPathComponent()) == .liteRG, "global mode survives updates")
-    try? FileManager.default.removeItem(at: root.appendingPathComponent("override-mode"))
-    check(exists(root.appendingPathComponent("ANR/current/manifest.json")), "imported ANR survives updates")
-    check(exists(root.appendingPathComponent("build/shader.metallib")), "shader cache is kept")
-    check(exists(root.appendingPathComponent("dist/crossover/hook.log")), "dist is kept")
-    check((try? String(contentsOf: Payload.script(in: root), encoding: .utf8)) == "print('v2')\n", "script updated")
-
-    // A folder without our marker is never cleaned.
-    let foreign = scratch.appendingPathComponent("foreign")
-    write("keep\n", foreign.appendingPathComponent("user-file.txt"))
-    check((try? Payload.ensure(root: foreign, payload: v2)) == true, "unpacks into a folder without a marker")
-    check(exists(foreign.appendingPathComponent("user-file.txt")), "unrelated files are not deleted")
-
-    let broken = BundledPayload(info: PayloadInfo(version: "v3", commit: "ccc"), archive: scratch.appendingPathComponent("missing.tar.gz"))
-    var threw = false
-    do { try Payload.ensure(root: root, payload: broken) } catch { threw = true }
-    check(threw, "a missing archive is reported")
+    let original = "[EnvironmentVariables]\r\n\"D3DM_ENABLE_METALFX\" = \"0\"\r\n[Other]\r\n\"FSR4_PANEL\" = \"0\"\r\n"
+    let settings = ["FSR4_ROOT": "/tmp/\"Game\"\\Test", "FSR4_GLOBAL_MODE": "1"]
+    let installed = Bottles.updating(original, with: settings)
+    check(Bottles.values(in: installed)["FSR4_ROOT"] == settings["FSR4_ROOT"], "escaped root")
+    check(Bottles.values(in: installed)["D3DM_ENABLE_METALFX"] == "1", "MetalFX enabled")
+    check(Bottles.updating(installed, with: settings) == installed, "idempotent bottle update")
+    check(Bottles.updating(installed, with: [:]) == original, "restore user fields")
+    let stale = "[EnvironmentVariables]\n\"FSR4_PROFILE\" = \"lossy\"\n\"FSR4_PANEL\" = \"1\"\n"
+    let migrated = Bottles.values(in: Bottles.updating(stale, with: settings))
+    check(migrated["FSR4_PROFILE"] == nil && migrated["FSR4_PANEL"] == nil, "remove stale settings")
 }
 
 // MARK: Shell helpers
@@ -204,9 +163,8 @@ do {
 
 // MARK: Step names and requirements
 
-check(InstallerModel.describe("python3 /x/tools/fsr411/compile_fsr411.py --root /x") != nil, "shader step")
 check(InstallerModel.describe("codesign -f -s - /x/dist/crossover/D3DMetal.framework/Versions/A/D3DMetal") != nil, "D3DMetal step")
-check(InstallerModel.describe("arch -x86_64 /x/dist/crossover/live_test /x/testcases/t /x/ref") != nil, "live test step")
+check(InstallerModel.describe("/x/CrossOver/dlopen_test D3DMetal --require-hook") != nil, "live test step")
 check(InstallerModel.describe("unrelated") == nil, "unknown command has no step")
 
 // MARK: Finding CrossOver (issue #9: renamed copies in ~/Applications)
@@ -278,7 +236,7 @@ do {
     let conf = directory.appendingPathComponent("Test/cxbottle.conf")
     write("[EnvironmentVariables]", conf)
     setenv(variable, directory.path, 1)
-    let payload = BundledPayload(info: PayloadInfo(version: "test", commit: "test"), archive: scratch)
+    let payload = BundledPayload(version: "test", installer: scratch)
     let discovery = InstallerModel(payload: payload) {
         [Requirement(kind: .crossover, title: "Missing", ok: false, detail: "Unavailable")]
     }
@@ -293,10 +251,10 @@ do {
 }
 
 let requirements = SystemCheck.bottleRequirements()
-check(requirements.map(\.kind) == [.xcode, .metal, .rosetta, .crossover], "requirement order")
+check(requirements.map(\.kind) == [.rosetta, .crossover], "requirement order")
 for requirement in requirements {
     print("  \(requirement.ok ? "ok  " : "todo") \(requirement.title): \(requirement.detail)")
-    check(requirement.ok || requirement.kind == .metal && !requirements[0].ok || requirement.fix != nil,
+    check(requirement.ok || requirement.fix != nil,
           "\(requirement.title) offers a fix")
     if requirement.kind == .crossover {
         check(requirement.ok == (requirement.location.map { SystemCheck.d3dmetal(in: $0) != nil } ?? false),
@@ -729,7 +687,7 @@ do {
 }
 
 // MARK: End to end (opt-in, a few minutes)
-//   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/payload.tar.gz" \
+//   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/CrossOver/fsr4-bottle" \
 //   FSR4_INSTALLER_CROSSOVER="/path/to/a/CrossOver copy.app" build/tests/installer_test
 // Runs InstallerModel.install() and restore() on a fake bottle. Set
 // FSR4_INSTALLER_ROOT and FSR4_INSTALLER_BOTTLES to temporary folders.
@@ -737,15 +695,14 @@ do {
 // D3DMetal inside the selected app, so the test must use a copy, never the
 // app in /Applications.
 
-if let archive = ProcessInfo.processInfo.environment["FSR4_E2E"] {
+if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
     if SystemCheck.crossoverOverride == nil {
         print("  end to end: skipped (set FSR4_INSTALLER_CROSSOVER to a CrossOver copy)")
     } else {
         let bottles = Bottles.directory
         let conf = bottles.appendingPathComponent("E2E Bottle/cxbottle.conf")
         write("[EnvironmentVariables]\n\"WINEDEBUG\" = \"-all\"\n", conf)
-        let model = InstallerModel(payload: BundledPayload(info: PayloadInfo(version: "e2e", commit: "test"),
-                                                           archive: URL(fileURLWithPath: archive)))
+        let model = InstallerModel(payload: BundledPayload(version: "e2e", installer: URL(fileURLWithPath: tool)))
         model.refresh()
         wait(60) { !model.checking }
         model.selectedID = model.bottles.first { $0.name == "E2E Bottle" }?.id
@@ -753,14 +710,15 @@ if let archive = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         model.panel = false
         model.install()
         var steps = Set<String>()
-        wait(1800) { if !model.step.isEmpty { steps.insert(model.step) }; return !model.busy }
+        wait(120) { if !model.step.isEmpty { steps.insert(model.step) }; return !model.busy }
         check(model.banner?.style == .success, "install: \(String(describing: model.banner))\n\(model.log.suffix(2000))")
         print("  steps: \(steps.sorted())")
         let installed = Bottles.list(in: bottles).first { $0.name == "E2E Bottle" }
         check(installed?.installed == true && installed?.globalMode == true && installed?.panel == false,
               "bottle after install: \(String(describing: installed))")
         check(installed.map(model.ownsInstall) == true, "installed from the app's root")
-        check(Payload.installed(at: model.root)?.version == "e2e", "payload marker")
+        check(exists(model.root.appendingPathComponent("BottleRuntime/build/runtime-msl-v1")), "prebuilt shaders")
+        check(exists(model.root.appendingPathComponent("dist/crossover/FSR4 Panel.app/Contents/MacOS/FSR4 Panel")), "panel")
         let installedValues = Bottles.values(in: (try? String(contentsOf: conf, encoding: .utf8)) ?? "")
         if let framework = installedValues["FSR4_FRAMEWORK"] {
             check(FileManager.default.fileExists(atPath: framework + ".fsr4-original"),

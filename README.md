@@ -23,9 +23,9 @@ Full numbers: [v4.7](docs/releases/v4.7.md) · [v4.6](docs/releases/v4.6.md) · 
 | **Mac** | Apple Silicon. Fastest on M5; M1-M4 use the `simd` backend, not benchmarked on those chips yet ([hardware](docs/HARDWARE.md)) |
 | **macOS** | 26 or newer |
 
-The [native runtime package](docs/NATIVE_RUNTIME.md) uses the Metal compiler built into
-macOS for Full and Lite. Its build tools stay on the developer's Mac. The existing
-standalone source build and bottle installer use Xcode 26+, the Metal Toolchain and Python 3.
+FSR4Mac and the prebuilt CrossOver installer use the [shared Mac runtime](docs/NATIVE_RUNTIME.md).
+They include the hook, panel and generated shaders. macOS builds GPU pipelines on the device.
+Only developers rebuilding these components need Xcode and Python.
 
 ---
 
@@ -139,21 +139,20 @@ launch option for these games.
 
 ### CrossOver bottles
 
-1. Use the current launcher or download the bottle-only installer from the
-   [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7).
-   Drag **FSR4Mac** to Applications.
-2. First launch: the app is not notarized. Open **System Settings → Privacy & Security → Open Anyway**
-   (or `xattr -dr com.apple.quarantine "/Applications/FSR4Mac.app"`).
-3. Find the **CrossOver bottle** row in **Games and bottles**. Use **Add → Choose bottle folder…** for other locations.
-4. Quit the game and close its bottle. Choose a mode, click **Install** next to the bottle and confirm installation. Use **Setup** for an installed bottle.
-   The source installer checks the build tools, CrossOver 24+ with D3DMetal and the
-   ability to run its Intel tests (usually via Rosetta 2) at this step. Older releases
-   may show these checks at startup. Start the game and turn on **DLSS**.
+1. Open the current FSR4Mac build and find the **CrossOver bottle** row in **Games and bottles**.
+   Use **Add → Choose bottle folder…** for other locations.
+2. Close all games and bottles sharing the CrossOver app. Choose **Install** or use **Setup** to reinstall an older bottle.
+   The installer checks for CrossOver 24+ with D3DMetal and Rosetta 2.
+3. Enable the optional panel for in-game controls. The panel and launcher share upscaling and frame generation.
+   Import ANR separately in FSR4Mac to enable ANR choices.
+4. Launch the game through CrossOver and select **DLSS**.
+
+The CrossOver release ZIP also includes a [prebuilt Terminal installer](tools/crossover/INSTALL.md).
 
 > **What gets changed.** Files live in `~/Library/Application Support/fsr4-native-macos`.
 > CrossOver 24/25: `CrossOver.app` is never touched, the bottle points at a patched copy of D3DMetal.
 > CrossOver 26: the app patches `D3DMetal.framework/Versions/A/D3DMetal` in place, keeps the original as
-> `D3DMetal.fsr4-original` and may ask for **App Management**. **Remove…** restores everything.
+> `D3DMetal.fsr4-original` and may ask for **App Management**. **Remove…** restores the original after the last bottle using that copy is removed.
 
 Step-by-step: [GUIDE.md](docs/GUIDE.md) (Russian) · [INSTALL.md](tools/crossover/INSTALL.md) (English)
 

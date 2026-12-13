@@ -29,6 +29,32 @@ struct Status {
 };
 
 static std::string g_root;
+static bool g_managed = false;
+
+// Managed bottles share the launcher's atomic preference, even in passthrough.
+// These tags match the runtime profiles for the four FSR modes.
+struct GlobalMode { int profile; const char *key; const char *title; };
+static constexpr GlobalMode globalModes[] = {
+    {5, "lite", "FSR 4 Lite"}, {2, "full", "FSR 4 Full"}, {-1, "system", "Use system default"},
+    {7, "liteRG", "FSR 4 Lite RG"}, {4, "fullRG", "FSR 4 Full RG"},
+    {-3, "V3", "MetalFX V3"}, {-4, "V4", "MetalFX V4"}, {-5, "BBR", "MetalFX BBR"}
+};
+static NSString *mode_path() { return [@(g_root.c_str()) stringByAppendingPathComponent:@"override-mode"]; }
+static int global_profile() {
+    NSString *value = [NSString stringWithContentsOfFile:mode_path() encoding:NSUTF8StringEncoding error:NULL];
+    for (auto mode : globalModes) if ([value isEqualToString:@(mode.key)]) return mode.profile;
+    return 2;
+}
+static bool set_global_profile(int profile) {
+    for (auto mode : globalModes) if (profile == mode.profile)
+        return [@(mode.key) writeToFile:mode_path() atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    return false;
+}
+static void notify_launcher() {
+    if (g_managed)
+        [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"org.fsr4mac.settingsChanged"
+            object:nil userInfo:nil deliverImmediately:YES];
+}
 static std::string dist_path(const char *name) { return g_root + "/dist/crossover/" + name; }
 
 static std::map<std::string, std::string> read_kv(const std::string &path, bool *opened = nullptr) {
@@ -191,9 +217,10 @@ static void read_settings(float &sharp, bool &rcas, int &profile, bool &pixelFix
     auto kv = read_kv(dist_path("panel.conf"));
     if (kv.count("sharpness")) sharp = (float)atof(kv["sharpness"].c_str());
     if (kv.count("rcas")) rcas = atoi(kv["rcas"].c_str()) != 0;
-    profile = profile_from_name(kv["profile"], profile);
+    profile = g_managed ? global_profile() : profile_from_name(kv["profile"], profile);
     // Remembered while another mode is selected; profile 6 implies it.
     if (kv.count("pixelization_fix")) pixelFix = atoi(kv["pixelization_fix"].c_str()) != 0;
+    if (g_managed && profile == 5 && pixelFix) profile = 6;
     if (profile == 6) pixelFix = true;
     if (kv.count("pixelization_strength")) strength = (float)atof(kv["pixelization_strength"].c_str());
     if (!std::isfinite(strength)) strength = .5f;
@@ -215,6 +242,7 @@ static fsr4_settings::LossyGrid read_lossy_grid() {
     for (const auto &entry : kv) grid.read(entry.first.c_str(), entry.second.c_str());
     const int pin = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
     grid.enabled = pin >= 0 ? pin == 1 : grid.enabled;
+    if (g_managed) grid.enabled = true;
     return grid;
 }
 
@@ -262,8 +290,9 @@ static bool write_settings(float sharp, bool rcas, int profile, bool pixelFix, f
     const std::string p = dist_path("panel.conf"), tmp = p + ".tmp." + std::to_string(getpid());
     FILE *f = fopen(tmp.c_str(), "w");
     if (!f) return false;
-    bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\nprofile=%s\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n",
-                      sharp, rcas ? 1 : 0, profile_label(profile), pixelFix ? 1 : 0, strength, newLook == 1 ? 1 : 0) > 0;
+    bool ok = fprintf(f, "sharpness=%.3f\nrcas=%d\npixelization_fix=%d\npixelization_strength=%.3f\nnew_look=%d\n",
+                      sharp, rcas ? 1 : 0, pixelFix ? 1 : 0, strength, newLook == 1 ? 1 : 0) > 0;
+    if (!g_managed) ok = ok && fprintf(f, "profile=%s\n", profile_label(profile)) > 0;
     // Round-trip untouched keys verbatim, including custom precision. Do not
     // persist an environment pin or create Auto keys when only the checkbox moved.
     auto keep = [&](const char *key) {
@@ -384,6 +413,7 @@ static bool write_capture_request(NSString **reason) {
 @property(nonatomic, strong) NSButton *lossyGrid, *fastHistory;
 @property(nonatomic, strong) NSSegmentedControl *gridPreset, *frameSkip, *skipRules;
 @property(nonatomic, strong) NSTextField *gridLabel, *frameSkipLabel, *skipRulesLabel;
+@property(nonatomic, strong) NSPopUpButton *globalPicker;
 @property(nonatomic, strong) NSSlider *modeSlider;
 @property(nonatomic, strong) NSMutableArray<NSTextField *> *modeLabels;
 @property(nonatomic, strong) NSTextField *modeValue, *modeExplanation, *profileHint;
@@ -532,33 +562,61 @@ static void title_color(NSButton *button, NSColor *color) {
 
     float sharp, strength; bool rc, fix; int profile;
     read_settings(sharp, rc, profile, fix, strength);
-    [v addSubview:label(@"FSR mode", 12, y, 74, YES)];
+    [v addSubview:label(g_managed ? @"Upscaler" : @"FSR mode", 12, y, 74, YES)];
     self.modeValue = label(@"", 90, y, W - 102, YES);
     self.modeValue.alignment = NSTextAlignmentRight;
     [v addSubview:self.modeValue]; y -= 28;
-    g_has402 = has_fsr402();
-    g_has_lossy2 = has_lossy2();
-    g_has_lite_lossy = has_lite_lossy();
-    int modes[8], count = panel_modes(modes);
-    self.savedProfile = profile;
-    [v addSubview:label(@"Quality", 18, y, 100, YES)];
-    NSTextField *performance = label(@"Performance", W - 138, y, 120, YES);
-    performance.alignment = NSTextAlignmentRight;
-    [v addSubview:performance]; y -= 30;
-    NSInteger stop = stop_for_profile(profile);
-    self.modeSlider = [NSSlider sliderWithValue:stop >= 0 ? stop : stop_for_profile(5)
-        minValue:0 maxValue:count - 1 target:self action:@selector(changed:)];
-    self.modeSlider.frame = NSMakeRect(64, y - 4, W - 128, 28);
-    self.modeSlider.numberOfTickMarks = count;
-    self.modeSlider.allowsTickMarkValuesOnly = YES;
-    self.modeSlider.tickMarkPosition = NSTickMarkPositionBelow;
-    // One change on release avoids recompiling every mode crossed while dragging.
-    self.modeSlider.continuous = NO;
-    self.modeSlider.toolTip = kModeExplanation;
-    self.modeSlider.accessibilityLabel = @"FSR processing mode, quality to performance";
-    [v addSubview:self.modeSlider];
-    y -= 50;
-    self.modeExplanation = [NSTextField wrappingLabelWithString:kModeExplanation];
+    if (g_managed) {
+        self.globalPicker = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(12, y - 12, W - 24, 30) pullsDown:NO];
+        self.globalPicker.target = self;
+        self.globalPicker.action = @selector(changed:);
+        self.globalPicker.autoenablesItems = NO;
+        self.globalPicker.accessibilityLabel = @"Global upscaler";
+        for (auto mode : globalModes) {
+            [self.globalPicker addItemWithTitle:@(mode.title)];
+            NSMenuItem *item = self.globalPicker.lastItem;
+            item.tag = mode.profile;
+            if (mode.profile >= -1) continue;
+            // Use the launcher's isolated hardware check, off the main thread.
+            item.enabled = NO;
+            NSString *variant = @(mode.key);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                NSTask *probe = [NSTask new];
+                probe.executableURL = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/Helpers/TemporalProbe"];
+                probe.arguments = @[variant];
+                probe.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+                if (![probe launchAndReturnError:NULL]) return;
+                [probe waitUntilExit];
+                dispatch_async(dispatch_get_main_queue(), ^{ item.enabled = probe.terminationStatus == 0; });
+            });
+        }
+        [v addSubview:self.globalPicker];
+        y -= 80;
+    } else {
+        g_has402 = has_fsr402();
+        g_has_lossy2 = has_lossy2();
+        g_has_lite_lossy = has_lite_lossy();
+        int modes[8], count = panel_modes(modes);
+        self.savedProfile = profile;
+        [v addSubview:label(@"Quality", 18, y, 100, YES)];
+        NSTextField *performance = label(@"Performance", W - 138, y, 120, YES);
+        performance.alignment = NSTextAlignmentRight;
+        [v addSubview:performance]; y -= 30;
+        NSInteger stop = stop_for_profile(profile);
+        self.modeSlider = [NSSlider sliderWithValue:stop >= 0 ? stop : stop_for_profile(5)
+            minValue:0 maxValue:count - 1 target:self action:@selector(changed:)];
+        self.modeSlider.frame = NSMakeRect(64, y - 4, W - 128, 28);
+        self.modeSlider.numberOfTickMarks = count;
+        self.modeSlider.allowsTickMarkValuesOnly = YES;
+        self.modeSlider.tickMarkPosition = NSTickMarkPositionBelow;
+        // One change on release avoids recompiling every mode crossed while dragging.
+        self.modeSlider.continuous = NO;
+        self.modeSlider.toolTip = kModeExplanation;
+        self.modeSlider.accessibilityLabel = @"FSR processing mode, quality to performance";
+        [v addSubview:self.modeSlider];
+        y -= 50;
+    }
+    self.modeExplanation = [NSTextField wrappingLabelWithString:g_managed ? @"Upscaling and frame generation are shared with FSR4Mac. Changing either setting affects all games using the launcher’s settings." : kModeExplanation];
     self.modeExplanation.frame = NSMakeRect(12, y - 48, W - 24, 48);
     self.modeExplanation.font = [NSFont systemFontOfSize:11];
     self.modeExplanation.textColor = NSColor.lightGrayColor;
@@ -682,6 +740,12 @@ static void title_color(NSButton *button, NSColor *color) {
 }
 
 - (void)changed:(id)sender {
+    if (g_managed && sender == self.globalPicker) {
+        self.settingsError = set_global_profile((int)self.globalPicker.selectedTag) ? nil : @"Could not save the global upscaler.";
+        if (!self.settingsError) notify_launcher();
+        [self refresh];
+        return;
+    }
     const bool fix = self.pixelFix.state == NSControlStateValueOn;
     const int profile = profile_after_change(self.savedProfile, (NSInteger)llround(self.modeSlider.doubleValue),
                                               sender == self.modeSlider, fix);
@@ -705,6 +769,7 @@ static void title_color(NSButton *button, NSColor *color) {
                     : selected == 1 ? fsr4_fg::Mode::ANR
                                     : fsr4_fg::Mode::MetalFX;
     self.fgSettingsError = write_frame_generation(mode) ? nil : @"! Could not save the frame generation mode.";
+    if (!self.fgSettingsError) notify_launcher();
     [self refresh];
 }
 
@@ -777,6 +842,13 @@ static void title_color(NSButton *button, NSColor *color) {
 }
 
 - (void)refreshFrameGeneration {
+    if (g_managed && access((g_root + "/ANR/current/manifest.json").c_str(), R_OK)) {
+        self.frameGeneration.enabled = NO;
+        self.frameGeneration.selectedSegment = 0;
+        self.fgWarning.stringValue = @"";
+        self.fgStatus.stringValue = @"Set up ANR in FSR4Mac to change frame generation.";
+        return;
+    }
     auto fg = read_kv(dist_path("fg-status.conf"));
     const auto requested = read_frame_generation();
     self.frameGeneration.selectedSegment = requested == fsr4_fg::Mode::ANR3x ? 2
@@ -881,7 +953,11 @@ static void title_color(NSButton *button, NSColor *color) {
     float s, strength; bool rc, fix; int profile;
     read_settings(s, rc, profile, fix, strength, st.ok && age <= 3.0 ? st.profile : -1);
     self.savedProfile = profile;
-    [self refreshModeStops];
+    if (g_managed) {
+        [self.globalPicker selectItemWithTag:(profile == 6 ? 5 : profile)];
+        self.modeValue.hidden = YES;
+        if (profile < 0) self.status.stringValue = @"MetalFX selected in FSR4Mac";
+    } else [self refreshModeStops];
     const NSInteger stop = stop_for_profile(profile);
     if (!self.modeSlider.highlighted)
         self.modeSlider.doubleValue = stop >= 0 ? stop : stop_for_profile(5);
@@ -919,8 +995,8 @@ static void title_color(NSButton *button, NSColor *color) {
     const bool showNewLook = profile == 7 && g_has_lite_lossy && !pinned && !reducedGrid;
     const bool showSkipQuality = showBetaControls && grid.frameSkip > 0;
 
-    self.lossyGrid.hidden = !showBeta;
-    self.lossyGrid.enabled = showBeta && gridPin < 0;
+    self.lossyGrid.hidden = g_managed || !showBeta;
+    self.lossyGrid.enabled = !g_managed && showBeta && gridPin < 0;
     self.lossyGrid.state = reducedGrid ? NSControlStateValueOn : NSControlStateValueOff;
     title_color(self.lossyGrid, self.lossyGrid.enabled ? NSColor.systemOrangeColor : NSColor.grayColor);
     self.lossyGrid.toolTip = gridPin < 0 ? betaTip : [NSString stringWithFormat:@"Set by FSR4_LOSSY_GRID=%d. %@", gridPin, betaTip];
@@ -987,6 +1063,7 @@ static void title_color(NSButton *button, NSColor *color) {
     }
     self.profileHint.stringValue = self.settingsError ?: (pinned
         ? @"The bottle pins FSR 4.0.2 (FSR4_VERSION)."
+        : g_managed && !reducedGrid ? @""
         : reducedGrid ? rgHint
         : (profile == 7 || profile == 8) && !g_has_lite_lossy
             ? @"Lite Lossy weights are missing. Run make lite-lossy-weights, or switch to another mode."
@@ -1100,6 +1177,7 @@ int main(int argc, char **argv) {
                 g_root = p;
             }
         }
+        g_managed = !access((g_root + "/BottleRuntime/build/runtime-msl-v1").c_str(), R_OK);
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         // minimal menu so Cmd+Q works

@@ -5,17 +5,33 @@ Replaces DLSS in Windows games running under CrossOver with AMD FSR 4.1.2
 the MetalFX upscaler that D3DMetal uses for DLSS. Русская инструкция:
 [docs/GUIDE.md](../../docs/GUIDE.md).
 
-**Easier:** the FSR4Mac app (`FSR4-Installer-<version>.dmg` on the
-[releases page](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest))
-finds bottles automatically. The current source installer checks prerequisites
-when you press **Install**. It is not
-notarized: on first launch open **System Settings → Privacy & Security →
-Open Anyway**, or run
-`xattr -dr com.apple.quarantine "/Applications/FSR4Mac.app"`.
-The app keeps its copy in `~/Library/Application Support/fsr4-native-macos`.
-This zip is the same thing for Terminal users.
+## Prebuilt installer
 
-## Installing into a bottle
+In FSR4Mac choose your bottle, enable the optional panel and click **Install**.
+Alternatively, unpack a release ZIP containing CrossOver/fsr4-bottle. Quit all
+bottles sharing the CrossOver app before installing, updating or removing.
+Run these commands from the unpacked directory, replacing Steam with the bottle name.
+
+~~~sh
+bottle="$HOME/Library/Application Support/CrossOver/Bottles/Steam/cxbottle.conf"
+./CrossOver/fsr4-bottle install --bottle "$bottle" --crossover "/Applications/CrossOver.app" --panel
+~~~
+
+Launch the game in CrossOver and select DLSS. Omit --panel to skip automatic
+panel launch. Repeat the install command after updating CrossOver or FSR4Mac.
+To remove the integration, run the following command.
+
+~~~sh
+./CrossOver/fsr4-bottle restore --bottle "$bottle"
+~~~
+
+The installer copies its runtime to ~/Library/Application Support/fsr4-native-macos.
+The panel shares the global upscaler and frame generation settings with FSR4Mac.
+Import ANR through FSR4Mac to enable the optional ANR modes. CrossOver 26 requires
+an in-place framework change and may request App Management permission. The last
+bottle to uninstall restores the backup. CrossOver 24/25 use a separate copy.
+
+## Requirements
 
 - Apple Silicon Mac, macOS 26 or newer. Tested on M5; M1–M4 use a
   half-matrix (`simd`) path with identical output, not benchmarked on
@@ -26,14 +42,19 @@ This zip is the same thing for Terminal users.
   CrossOver 26 is supported: see [CrossOver 26](#crossover-26-in-place-d3dmetal)
   below.
 - The installer runs x86_64 smoke tests on macOS. If they cannot run, the app offers Rosetta 2.
-- Xcode 26+ with the Metal Toolchain, and Python 3 (ships with Xcode).
+The prebuilt installer needs no Xcode, Metal Toolchain download or Python.
+
+## Optional source build
+
+The following legacy Python workflow builds its own hook and panel with
+Xcode 26+, the Metal Toolchain and Python 3. It keeps a separate model selection.
 
 ```sh
 xcode-select --install                       # if Xcode is not set up yet
 xcodebuild -downloadComponent MetalToolchain
 ```
 
-## Install
+### Install from source
 
 1. Unpack the zip to a permanent place, e.g. `~/fsr4-mac`. The bottle points
    at this folder, so don't move or delete it afterwards.

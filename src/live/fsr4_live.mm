@@ -232,7 +232,7 @@ static void select_global_profile_locked(int profile) {
     g_set.profile = profile;
     // The launcher exposes profiles 4 and 7 exclusively as Reduced Grid.
     if (profile == 4 || profile == 7) {
-        g_set.lossyGrid = fsr4_settings::LossyGrid{};
+        if (!getenv("FSR4_BOTTLE_ASSETS")) g_set.lossyGrid = fsr4_settings::LossyGrid{};
         g_set.lossyGrid.enabled = true;
         g_set.lossyGridOverride = -1;
     }
@@ -292,7 +292,7 @@ static void settings_read_file_locked() {
             g_set.pixelStrength = v < 0.f ? 0.f : v > 1.f ? 1.f : v;
         else if (sscanf(line, "profile=%23s", profile) == 1) {
             const int value = profile_from_name(profile);
-            if (value >= 0) g_set.profile = value;
+            if (value >= 0 && !getenv("FSR4_GLOBAL_MODE")) g_set.profile = value;
         } else if (char *equals = strchr(line, '=')) {
             *equals = '\0';
             lossyGrid.read(line, equals + 1);
@@ -304,6 +304,7 @@ static void settings_read_file_locked() {
     if (ok) {
         g_set.newLook = newLook;
         g_set.lossyGrid = lossyGrid;
+        if (getenv("FSR4_GLOBAL_MODE")) select_global_profile_locked(g_set.profile);
         g_set.mtime = st.st_mtime;
         g_set.mtimeNs = st.st_mtimespec.tv_nsec;
     }
@@ -396,7 +397,7 @@ extern "C" void fsr4_live_get_lossy_grid_beta2(int *fast_history, int *skip_rule
 extern "C" void fsr4_live_get_profile(int *profile) {
     std::lock_guard<std::mutex> lk(g_set_mu);
     settings_refresh_locked();
-    if (profile) *profile = g_set.profile;
+    if (profile) *profile = g_set.profile == 5 && g_set.pixelFix && getenv("FSR4_BOTTLE_ASSETS") ? 6 : g_set.profile;
 }
 
 // FSR4_VERSION=4.0.2 pins the legacy model. Named panel modes otherwise

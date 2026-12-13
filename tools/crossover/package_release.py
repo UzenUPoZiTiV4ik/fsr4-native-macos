@@ -87,11 +87,20 @@ def model_payload(root=ROOT):
     return files
 
 
+def prebuilt_files(resources):
+    for folder in ("CrossOver", "NativeRuntime/build", "NativeRuntime/src", "NativeRuntime/third_party"):
+        for path in sorted((resources / folder).rglob("*")):
+            if path.is_file():
+                yield path.relative_to(resources)
+    yield Path("NativeRuntime/libfsr4hook.dylib")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("version")
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--out", default=str(ROOT / "dist" / "release"))
+    p.add_argument("--prebuilt", type=Path, help="FSR4Mac.app/Contents/Resources")
     args = p.parse_args()
 
     name = f"fsr4-mac-{args.version}-crossover"
@@ -102,6 +111,10 @@ def main():
     model_files=model_payload()
     with tarfile.open(fileobj=io.BytesIO(tar)) as src, \
             zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as dst:
+        if args.prebuilt:
+            for relative in prebuilt_files(args.prebuilt):
+                dst.write(args.prebuilt / relative, f"{name}/{relative}")
+                count += 1
         for member in src.getmembers():
             if not member.isfile() or not included(member.name):
                 continue

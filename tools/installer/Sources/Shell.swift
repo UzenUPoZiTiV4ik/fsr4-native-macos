@@ -14,7 +14,6 @@ struct CommandResult: Sendable {
 func commandEnvironment() -> [String: String] {
     var environment = ProcessInfo.processInfo.environment
     environment["PATH"] = systemPath
-    environment["PYTHONUNBUFFERED"] = "1"  // stream installer output line by line
     return environment
 }
 
@@ -55,19 +54,14 @@ func runAdministrator(_ command: String) -> CommandResult {
 }
 
 /// A long-running command whose output is streamed to the UI.
-///
-/// The command starts in its own process group (python3 calls setpgrp and then
-/// execs it), so cancel() also stops the compilers and test tools it spawns.
 final class StreamingCommand: @unchecked Sendable {
-    private static let groupLeader = "import os, sys; os.setpgrp(); os.execv(sys.argv[1], sys.argv[1:])"
-
     private let process = Process()
     private let lock = NSLock()
     private var cancelled = false
 
     init(_ argv: [String], directory: URL? = nil) {
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-c", Self.groupLeader] + argv
+        process.executableURL = URL(fileURLWithPath: argv[0])
+        process.arguments = Array(argv.dropFirst())
         process.environment = commandEnvironment()
         process.standardInput = FileHandle.nullDevice
         if let directory { process.currentDirectoryURL = directory }

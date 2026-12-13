@@ -3,16 +3,15 @@
 The universal arm64/x86_64 hook can run FSR 4.1.1 Full and FSR 4.1.2 Lite from a
 relocatable folder. It requires Apple Silicon and macOS 26 or later.
 The game must allow loading the hook. Upscaling requires MetalFX Temporal. Frame generation independently requires MetalFX interpolation.
-This is a developer build of the runtime. The bottle installer still builds
-its own x86_64 hook and uses the existing offline compiler workflow.
+The CrossOver installer uses the x86_64 slice of the same prebuilt hook.
+The app copies generated shader sources and model data to ~/Library/Application Support/fsr4-native-macos/BottleRuntime.
+The panel, logs and shared settings stay under dist/crossover in the support folder.
+Metal compiles device-specific pipelines at runtime without external developer tools.
 
 ## Launcher build
 
-Run `python3 tools/installer/build_app.py 4.7 --out build/launcher` to build
-the SwiftUI app in a prepared checkout. The app packages the native runtime
-from the working tree alongside the bottle installer payload from the selected
-Git revision with the mode routing files in `MODE_SOURCES` taken from the
-working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
+Run python3 tools/installer/build_app.py 4.7 --out build/launcher in a prepared checkout.
+The app packages the current working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
 and Ultra Performance networks and all 16 combinations of the four binary
 input flags for linear color. The unified game and bottle list launches Mac games directly and
 offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
@@ -100,10 +99,11 @@ picks up atomic replacements of the preference file. At the next encode the
 hook consumes the in-memory mode, resets temporal history for each scaler
 that switches and starts a fresh FPS sample. No per-frame file polling is
 needed for this selection. A direct launch passes a fallback
-for games that cannot read the file. The CrossOver installer validates a baseline
-Full profile, then enables `FSR4_GLOBAL_MODE` in the bottle. The saved panel
-profile yields to the launcher at startup. Live panel adjustments remain available
-for FSR. Existing standalone command-line installs use their own settings.
+for games that cannot read the file. The installer stages and signs a copy of the local framework and tests that
+the Intel process can load the hook before enabling FSR4_GLOBAL_MODE.
+Managed panels write the same override-mode preference as FSR4Mac. Editing
+sharpness, pixelization or reduced-grid parameters leaves the upscaler unchanged.
+Standalone source installs keep their own panel profiles.
 
 Passthrough uses the original scaler and keeps the hook ready for later switches. An isolated helper requests a
 1280×720 → 1920×1080 temporal scaler and reports the class returned by macOS.

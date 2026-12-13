@@ -192,7 +192,7 @@ int encode_live_frame(const Fsr4LiveFrameV2 *input) {
         const auto &f=input->frame;
         if(!f.device || !f.commandBuffer || !f.color || !f.depth || !f.motion || !f.output)
             return failure(status,T::version,std::string("missing ")+T::model+" Metal input");
-        const char *root=env("FSR4_ROOT");
+        const char *root=env("FSR4_BOTTLE_ASSETS") ?: env("FSR4_ROOT");
         if(!root)return failure(status,T::version,std::string("FSR4_ROOT is required for ")+T::model);
         id<MTLDevice> dev=(__bridge id<MTLDevice>)f.device;
         auto &context=contexts<T>()[f.device];

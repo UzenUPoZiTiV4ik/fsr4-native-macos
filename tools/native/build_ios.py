@@ -37,6 +37,8 @@ def package_resources(runtime, dest):
         if not bindings:
             raise ValueError(f"Missing {family} shader graphs")
         for path in bindings:
+            if path.parent.name.endswith("_px2"):  # CrossOver panel only
+                continue
             graph = json.loads(path.read_text())
             target = graphs / path.parent.name
             target.mkdir()

@@ -90,10 +90,7 @@ enum Bottles {
         var result: [String: String] = [:]
         for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("\"") else { continue }
-            let parts = trimmed.split(separator: "=", maxSplits: 1)
-            guard parts.count == 2, let key = unquote(parts[0]), let value = unquote(parts[1]) else { continue }
-            result[key] = value
+            if let (key, value) = configField(trimmed) { result[key] = value }
         }
         return result
     }
@@ -142,9 +139,52 @@ enum Bottles {
         }
     }
 
-    private static func unquote(_ text: Substring) -> String? {
-        let value = text.trimmingCharacters(in: .whitespaces)
-        guard value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") else { return nil }
-        return String(value.dropFirst().dropLast())
+    // Keep other sections and user settings intact. Temporarily comment out
+    // any existing MetalFX switch and put it back verbatim on removal.
+    static func updating(_ text: String, with values: [String: String]) -> String {
+        let owned: Set<String> = ["FSR4_GLOBAL_MODE", "D3DMETAL_FRAMEWORK_PATH", "FSR4_HOOK_LOG",
+            "FSR4_ROOT", "FSR4_REPLACE", "FSR4_PANEL", "FSR4_VERSION", "FSR4_PROFILE",
+            "FSR4_FRAMEWORK", "FSR4_NETAL_RUNTIME", "FSR4_FG", "FSR4_ANR_RUNTIME",
+            "FSR4_BOTTLE_ASSETS", "FSR4_COMPILE"]
+        let newline = text.contains("\r\n") ? "\r\n" : "\n"
+        let saved = ";; fsr4-mac saved "
+        let metal = "D3DM_ENABLE_METALFX"
+        let generated = "\"D3DM_ENABLE_METALFX\" = \"1\" ; fsr4-mac"
+        var lines = [String]()
+        var insertion: Int?
+        var environment = false
+        var legacyBlock = false
+        for line in text.components(separatedBy: newline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                legacyBlock = false
+                environment = trimmed.lowercased().hasPrefix("[environmentvariables]")
+                if environment { insertion = lines.count + 1 }
+            }
+            // The source installer appended its marked block at EOF.
+            if trimmed == ";; fsr4-mac" { legacyBlock = true; continue }
+            if environment || legacyBlock {
+                if trimmed == generated { continue }
+                if line.hasPrefix(saved) {
+                    lines.append(values.isEmpty ? String(line.dropFirst(saved.count)) : line)
+                    continue
+                }
+                if let (key, _) = configField(trimmed) {
+                    if owned.contains(key) { continue }
+                    if key == metal && !values.isEmpty { lines.append(saved + line); continue }
+                }
+            }
+            lines.append(line)
+        }
+        if !values.isEmpty {
+            if insertion == nil { lines += ["[EnvironmentVariables]", ""]; insertion = lines.count - 1 }
+            var fields = [";; fsr4-mac", generated]
+            for (key, value) in values.sorted(by: { $0.key < $1.key }) where key != metal {
+                let escaped = value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                fields.append("\"\(key)\" = \"\(escaped)\"")
+            }
+            lines.insert(contentsOf: fields, at: insertion!)
+        }
+        return lines.joined(separator: newline)
     }
 }

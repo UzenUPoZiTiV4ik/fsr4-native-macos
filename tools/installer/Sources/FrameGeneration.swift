@@ -48,6 +48,9 @@ struct FrameGenerationPicker: View {
             if installed { picker.disabled(busy) }
         }
         .onAppear { refresh() }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("org.fsr4mac.settingsChanged"))) { _ in
+            refresh()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .sheet(isPresented: $showSetup, onDismiss: { failure = nil }) { setup }
     }

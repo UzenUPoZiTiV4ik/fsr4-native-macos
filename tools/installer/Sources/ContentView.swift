@@ -81,7 +81,11 @@ struct ContentView: View {
             }
         }
         .onChange(of: library.scanning) { if !plugin.busy { plugin.refresh() } }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("org.fsr4mac.settingsChanged"))) { _ in
+            library.mode = .saved()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            library.mode = .saved()
             if !plugin.busy { plugin.refresh() }
         }
         .task { plugin.refresh(); library.refresh(); model.refresh(); await library.probeModes() }
@@ -126,7 +130,7 @@ struct ContentView: View {
     }
 
     private var chipLine: String {
-        let version = model.payload?.info.version ?? "—"
+        let version = model.payload?.version ?? "—"
         let backend = Chip.hasNeuralAccelerators
             ? String(localized: "native INT8 on the neural accelerators")
             : String(localized: "half-matrix INT8 backend")
@@ -465,8 +469,6 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                Button("Cancel") { model.cancel() }
-                    .disabled(model.cancelling)
             }
             .accessibilityElement(children: .combine)
         } else {

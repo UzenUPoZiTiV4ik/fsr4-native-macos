@@ -192,6 +192,16 @@ int main() { @autoreleasepool { try {
     require(write_settings(.4f, false, 7, true, .7f, -1, 0, 0, 0, 0, 1, 0), "cannot restore Auto/Off");
     check_grid(false, 0, 0, 0);
     require(read_lossy_grid().fastHistory && read_lossy_grid().skipRules == 0, "beta 2 defaults not restored");
+    g_managed = true;
+    for (auto mode : globalModes) {
+        require(set_global_profile(mode.profile), "cannot set managed mode");
+        require(write_settings(.4f, true, 3, false, .5f), "cannot adjust sharpness");
+        int selected; float amount, power; bool enabled, fix;
+        read_settings(amount, enabled, selected, fix, power);
+        require(selected == mode.profile && !read_kv(dist_path("panel.conf")).count("profile"), "stale mode");
+    }
+    require(read_lossy_grid().enabled, "managed RG disabled");
+    unlink(mode_path().fileSystemRepresentation);
     unlink(dist_path("fg-settings.conf").c_str());
     unlink(dist_path("panel.conf").c_str());
     rmdir((g_root + "/dist/crossover").c_str()); rmdir((g_root + "/dist").c_str());

@@ -486,7 +486,7 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
     const char *coalesced = getenv("FSR4_ANR_COALESCED");
     v->runtime->set_coalesced(!coalesced || *coalesced != '0');
 
-    const char *root = getenv("FSR4_ROOT");
+    const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
     if (!root || !*root) {
         error = "FSR4_ROOT required for ANR helper shaders";
         return {};

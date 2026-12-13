@@ -4,15 +4,13 @@ import Metal
 
 /// One row of the requirements list.
 struct Requirement: Identifiable, Sendable {
-    enum Kind: String, Sendable { case xcode, metal, rosetta, crossover }
+    enum Kind: String, Sendable { case rosetta, crossover }
 
     /// How the user (or the app) fixes a missing requirement.
     enum Fix: Sendable {
         case open(URL)
         /// Shell command run with administrator privileges.
         case administrator(String)
-        /// Command run without privileges, output streamed to the log.
-        case stream([String])
         /// Let the user pick a CrossOver.app that was not found automatically.
         case chooseCrossOver
     }
@@ -32,8 +30,6 @@ struct Requirement: Identifiable, Sendable {
 }
 
 enum SystemCheck {
-    static let minimumXcode = 26
-    static let xcodeStore = URL(string: "macappstore://apps.apple.com/app/xcode/id497799835")!
     static let crossoverSite = URL(string: "https://www.codeweavers.com/crossover")!
     static let crossoverBundleID = "com.codeweavers.CrossOver"
     static let crossoverMarker = "Contents/SharedSupport/CrossOver"
@@ -127,89 +123,7 @@ enum SystemCheck {
     }
 
     static func bottleRequirements() -> [Requirement] {
-        let xcode = checkXcode()
-        return [xcode, checkMetal(xcodeReady: xcode.ok), checkRosetta(), checkCrossOver()]
-    }
-
-    // MARK: Xcode
-
-    static func installedXcodes() -> [URL] {
-        let fm = FileManager.default
-        let folders = [URL(fileURLWithPath: "/Applications"), fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
-        let apps = folders.flatMap { folder in
-            ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? [])
-                .filter { $0.hasPrefix("Xcode") && $0.hasSuffix(".app") }
-                .map { folder.appendingPathComponent($0) }
-        }
-        // Prefer a plain Xcode.app over betas.
-        return apps.sorted { ($0.lastPathComponent != "Xcode.app" ? 1 : 0, $0.path) < ($1.lastPathComponent != "Xcode.app" ? 1 : 0, $1.path) }
-    }
-
-    static func xcodeMajor(_ app: URL) -> Int? {
-        let plist = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
-        guard let version = plist?["CFBundleShortVersionString"] as? String else { return nil }
-        return Int(version.split(separator: ".").first ?? "")
-    }
-
-    /// The Xcode.app that xcode-select points at, if any.
-    static func selectedXcode() -> URL? {
-        let selected = runCommand("/usr/bin/xcode-select", ["-p"])
-        let path = selected.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard selected.ok, let range = path.range(of: ".app/Contents/Developer") else { return nil }
-        let app = URL(fileURLWithPath: String(path[..<range.lowerBound]) + ".app")
-        return FileManager.default.fileExists(atPath: app.path) ? app : nil
-    }
-
-    static func setupCommand(_ app: URL) -> String {
-        let developer = shellQuote(app.appendingPathComponent("Contents/Developer").path)
-        let xcodebuild = shellQuote(app.appendingPathComponent("Contents/Developer/usr/bin/xcodebuild").path)
-        return "/usr/bin/xcode-select -s \(developer) && \(xcodebuild) -license accept && \(xcodebuild) -runFirstLaunch"
-    }
-
-    static func checkXcode() -> Requirement {
-        let title = String(localized: "Xcode \(minimumXcode)+")
-        let installed = installedXcodes()
-        let suitable = installed.filter { (xcodeMajor($0) ?? 0) >= minimumXcode }
-        guard let candidate = suitable.first else {
-            let detail = installed.isEmpty
-                ? String(localized: "Needed to build the hook and FSR shaders. Free in the App Store.")
-                : String(localized: "Installed Xcode is too old. Update it in the App Store.")
-            return Requirement(kind: .xcode, title: title, ok: false, detail: detail,
-                               fix: .open(xcodeStore), fixTitle: String(localized: "Open App Store"))
-        }
-        let setup = Requirement(kind: .xcode, title: title, ok: false,
-                                detail: String(localized: "\(candidate.lastPathComponent) is installed but not set up for command-line tools."),
-                                fix: .administrator(setupCommand(candidate)), fixTitle: String(localized: "Set Up…"))
-        guard let selected = selectedXcode(), (xcodeMajor(selected) ?? 0) >= minimumXcode else { return setup }
-        let xcodebuild = selected.appendingPathComponent("Contents/Developer/usr/bin/xcodebuild").path
-        // Functional check: -checkFirstLaunchStatus can report pending extras
-        // while the compilers already work.
-        guard runCommand(xcodebuild, ["-license", "check"]).ok,
-              runCommand("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"]).ok,
-              runCommand("/usr/bin/xcrun", ["clang", "--version"]).ok else {
-            return Requirement(kind: .xcode, title: title, ok: false,
-                               detail: String(localized: "Accept the Xcode license and finish its first-launch setup."),
-                               fix: .administrator(setupCommand(selected)), fixTitle: String(localized: "Set Up…"))
-        }
-        let version = (NSDictionary(contentsOf: selected.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String) ?? ""
-        return Requirement(kind: .xcode, title: title, ok: true, detail: "\(selected.lastPathComponent) \(version)")
-    }
-
-    // MARK: Metal Toolchain
-
-    static func checkMetal(xcodeReady: Bool) -> Requirement {
-        let title = String(localized: "Metal Toolchain")
-        guard xcodeReady else {
-            return Requirement(kind: .metal, title: title, ok: false, detail: String(localized: "Set up Xcode first."))
-        }
-        let metal = runCommand("/usr/bin/xcrun", ["metal", "--version"])
-        if metal.ok, let line = metal.output.split(separator: "\n").first, line.contains("metal version") {
-            return Requirement(kind: .metal, title: title, ok: true, detail: String(line))
-        }
-        return Requirement(kind: .metal, title: title, ok: false,
-                           detail: String(localized: "Xcode component that compiles FSR shaders for each game."),
-                           fix: .stream(["/usr/bin/xcodebuild", "-downloadComponent", "MetalToolchain"]),
-                           fixTitle: String(localized: "Download"))
+        [checkRosetta(), checkCrossOver()]
     }
 
     // MARK: Rosetta
