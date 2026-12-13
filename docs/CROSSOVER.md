@@ -1,6 +1,12 @@
 # FSR4 вместо DLSS в CrossOver
 
-Текущий вариант по умолчанию — **FSR 4.1.2 INT8 Lite**. В панели можно
+В FSR4Mac и готовой утилите `fsr4-bottle` по умолчанию выбран **Full**.
+Приложение и панель меняют режим через общий файл `override-mode`.
+Ресурсы находятся в `~/Library/Application Support/fsr4-native-macos/BottleRuntime`.
+[Установка готовой версии](GUIDE.md)
+
+Далее описана отдельная установка из исходников через Python.
+Для неё вариант по умолчанию — **FSR 4.1.2 INT8 Lite**. В панели можно
 переключать **FSR 4.1.2 Exact / FSR 4 (4.0.2) / FSR 4.1.2 Lossy / FSR 4.1.2 Lite / FSR 4.1.2 Lite Lossy**,
 а для Lossy-режимов дополнительно включать **Fast Beta mode** (Reduced-Grid Beta 3 с `Beta grid`, `Frame skip` и `Skip quality`);
 новая настройка сбрасывает историю на следующем кадре. Краткие команды: [GUIDE.md](GUIDE.md). Преобразование входов:

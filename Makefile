@@ -425,7 +425,7 @@ clean:
 	rm -f $(BINDIR)/fsr4mac $(BINDIR)/gen_testcase $(BINDIR)/compare $(BINDIR)/bilin $(BINDIR)/bin2png
 	rm -f build/obj/fsr411_cli.o build/obj/fsr412_cli.o
 
-# Installer app (tools/installer): SwiftUI front end for crossover_fsr4.py.
+# Installer app (tools/installer): SwiftUI launcher with the shared Swift bottle installer.
 INSTALLER_CORE := $(filter-out %/App.swift %/ContentView.swift %/NotProtonView.swift %/FrameGeneration.swift,$(wildcard tools/installer/Sources/*.swift))
 INSTALLER_VERSION ?= dev
 

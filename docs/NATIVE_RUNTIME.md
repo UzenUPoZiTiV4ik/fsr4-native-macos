@@ -4,19 +4,20 @@ The universal arm64/x86_64 hook can run FSR 4.1.1 Full and FSR 4.1.2 Lite from a
 relocatable folder. It requires Apple Silicon and macOS 26 or later.
 The game must allow loading the hook. Upscaling requires MetalFX Temporal. Frame generation independently requires MetalFX interpolation.
 The CrossOver installer uses the x86_64 slice of the same prebuilt hook.
-The app copies generated shader sources and model data to ~/Library/Application Support/fsr4-native-macos/BottleRuntime.
-The panel, logs and shared settings stay under dist/crossover in the support folder.
+The app copies generated shader sources and model data to
+`~/Library/Application Support/fsr4-native-macos/BottleRuntime`.
+The panel, logs and shared settings stay under `dist/crossover` in the support folder.
 Metal compiles device-specific pipelines at runtime without external developer tools.
 
 ## Launcher build
 
-Run python3 tools/installer/build_app.py 4.7 --out build/launcher in a prepared checkout.
+Run `python3 tools/installer/build_app.py 4.7 --out build/launcher` in a prepared checkout.
 The app packages the current working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
 and Ultra Performance networks and all 16 combinations of the four binary
 input flags for linear color. The unified game and bottle list launches Mac games directly and
 offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
-requires no background process. Its launch option is experimental until
-verified with a native Steam game.
+replaces its process with the game and passes through Steam’s arguments. The launcher can be closed
+once setup is complete. See [Steam setup](../README.md#native-steam-games-experimental).
 
 ## Release build
 
@@ -39,18 +40,79 @@ DMG. It writes `FSR4-Installer-v4.7.dmg`, `FSR4-Mac-v4.7.zip`,
 The app in the DMG and Mac ZIP includes the iOS SDK. ANR assets are imported
 separately. Signing is ad hoc. The command does not notarize, tag or publish.
 
-Run `make test` separately for the broader suite. Test rendering with
-`tests/installer/override/live_modes.sh` against the extracted app on a Mac
-with Metal access. Device rendering and game compatibility require separate
-checks.
+## Release checks
+
+Use an isolated Python environment for tests. NumPy exercises the numeric
+reference checks. The optional zstandard package enables ANR archive tests.
+These dependencies stay on the development Mac.
+
+```sh
+python3 -m venv build/test-env
+source build/test-env/bin/activate
+python3 -m pip install numpy zstandard
+make test
+make test-fsr4-panel-ui
+```
+
+The AppKit test needs a GUI session. For GPU checks on Apple Silicon, run
+the following from the repository root. Set `app` to the extracted candidate.
+The live test changes modes on a single scaler in an isolated home directory.
+
+```sh
+app="$PWD/build/launcher/FSR4Mac.app"
+bash tests/installer/override/test.sh "$app"
+bash tests/installer/override/live_modes.sh "$app"
+make test-fsr41x-rg-gpu test-fsr411-reset test-fsr411-cache-gpu
+```
+
+- `make test-fsr412-optimization` needs the optional Lite Lossy fixtures
+  from `make lite-lossy-weights`. For additional source-only tests, run
+  `make lossy2-weights` and `make test-fsr412-new-look`. Keep the optional
+  weights out of release archives.
+- For ANR, set `ANR_RUNTIME` to the [built runtime](../tools/anr/README.md)
+  and export it before running `make test` and
+  `make test-anr-ui test-anr-live test-anr-motion`. The live test covers SDR and HDR.
+- To test installation and removal safely, use the temporary framework copy below.
+  This exercises the Swift installer and simulates missing Rosetta. The override
+  restricts discovery to the test copy. The example
+  uses the CrossOver 26 framework layout. Change `external` for other versions.
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  external=Contents/SharedSupport/CrossOver/lib64/apple_gptk/external
+  original="/Applications/CrossOver.app/$external"
+  copy="$tmp/Test.app/$external"
+  ditto "$original" "$copy"
+  FSR4_INSTALLER_CROSSOVER="$tmp/Test.app" FSR4_INSTALLER_ROOT="$tmp/support" \
+    FSR4_INSTALLER_BOTTLES="$tmp/Bottles" FSR4_E2E="$app/Contents/Resources/CrossOver" \
+    build/tests/installer_test
+  binary=D3DMetal.framework/Versions/A/D3DMetal
+  cmp "$original/$binary" "$copy/$binary"
+  echo "Test files are in $tmp"
+)
+```
+
+Before publishing, check a real native Steam game, a NotProton game and a
+standalone CrossOver bottle. Confirm that the launcher shows active upscaling
+and that switching models works during play. Verify the optional panel, ANR
+selection and removal on the bottle. The iOS packaging test links a device
+binary and checks resources. Rendering still needs a physical device.
 
 ## Live activity
 
-The launcher lists running hosts above the game library. A yellow dot and a
-MetalFX reminder appear until the first upscale. **Upscaling active** covers
-FSR 4 and MetalFX. After one second without an encode the solid green dot
-becomes a green ring and the row shows how long ago upscaling occurred.
-After 10 seconds the dot turns yellow. ANR alone does not count.
+The launcher shows hosts that loaded the hook above the game library.
+The dot reflects the latest activity from **either** upscaling or frame
+generation. A solid green dot means activity within the last second. A green
+ring covers the next nine seconds. Yellow means the library is loaded and
+neither feature has produced a frame in the past ten seconds.
+
+**Upscaling active** covers FSR 4 and MetalFX. A separate frame generation
+line identifies MetalFX, ANR 2×, ANR 3× or system fallback and reports GPU
+time when available. A paused game can retain its last measurements for
+one minute. For Steam games, the launcher remembers setup when the library
+loads, even before the first upscale.
 
 The optional menu bar icon shows the most active host’s indicator. Solid green
 takes priority over a green ring, then yellow. The indicator disappears when
@@ -63,7 +125,6 @@ measured over the trailing second after a half-second warmup. It excludes
 generated frames and counts encodes, so it can differ from presentation FPS.
 A gap longer than 100 ms and five normal frame intervals starts a new window.
 A brief transition retains the last stable reading while the window fills.
-Metrics stay visible for 10 seconds after the last published frame.
 
 On supported classic Metal command buffers the hook samples compute passes
 inside the upscale at most 20 times per second. The GPU cost is the mean of
@@ -74,7 +135,8 @@ when timestamps are unavailable, including Metal 4 command buffers.
 Each managed hook locks a private per-process record in
 `~/Library/Caches/fsr4-native-macos/activity-v1`. The shared record starts with
 a 64-bit monotonic timestamp. Updated hooks append the two resolutions, FPS,
-a fallback flag and mean upscale time in nanoseconds. Publication is limited
+a fallback flag, mean upscale time in nanoseconds, Steam metadata and
+frame generation activity. Publication is limited
 to 10 Hz per scaler. The launcher checks once a second and drops
 unlocked records after a crash. Hosts with isolated home directories may not
 be visible. Restart games after updating the hook.
@@ -100,11 +162,11 @@ hook consumes the in-memory mode, resets temporal history for each scaler
 that switches and starts a fresh FPS sample. No per-frame file polling is
 needed for this selection. A direct launch passes a fallback
 for games that cannot read the file. FSR4Mac runs the Swift bottle installer in process. The standalone CrossOver
-ZIP exposes the same installer through the fsr4-bottle command. Both stage and sign
+ZIP exposes the same installer through the `fsr4-bottle` command. Both stage and sign
 a copy of the local framework and verify the binary and hook signatures.
 When Rosetta is present, a separate Intel process also verifies that the hook loads.
 A failed load test blocks installation. Without Rosetta the installer skips this test.
-Managed panels write the same override-mode preference as FSR4Mac. Editing
+Managed panels write the same `override-mode` preference as FSR4Mac. Editing
 sharpness, pixelization or reduced-grid parameters leaves the upscaler unchanged.
 Standalone source installs keep their own panel profiles.
 
@@ -201,8 +263,8 @@ HLSL or SPIR-V variant on the player's machine.
 ## Discovery for other launchers
 
 Prefer [MetalFX Overrides v1](METALFX_OVERRIDES.md) when following the user's
-choice. The installer registers its bundled NativeRuntime directory. Its
-standard library symlink resolves to the same universal hook used by the app.
+choice. The launcher registers `NativeRuntime` by default and switches to `NativeRuntimeANR` after ANR import. Both
+providers use the same universal hook as the launcher.
 Without an explicit `FSR4_ROOT`, the packaged hook finds its assets relative
 to the loaded library. It reads `~/Library/Application Support/fsr4-native-macos/override-mode`
 at startup, follows changes during play and defaults to Full. The standalone builder omits the registration

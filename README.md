@@ -31,19 +31,24 @@ Only developers rebuilding these components need Xcode and Python.
 
 ## 02 / Play with FSR 4
 
-**Games and bottles** lists Mac games, Steam games and CrossOver bottles together.
-Select a row to see the actions for that type. Use **Add** to choose a game or
-bottle manually and **Refresh List** to rescan all sources.
+**Games and bottles** lists Mac games, Steam games and CrossOver bottles.
+Use the button on each row. **Add** lets you choose a game, scan a game folder or
+add a bottle. **Refresh List** rescans those locations. Choose **All** to include
+games where the launcher could not detect a supported upscaler.
 
-Published v4.7 builds predate the unified list. For Mac games, Steam launch
-options and the NotProton plugin, use a [current launcher build](docs/NATIVE_RUNTIME.md#launcher-build).
+These instructions cover the [upcoming FSR4Mac release](docs/releases/unreleased.md).
+Published v4.7 builds predate the unified list. For testing, use a
+[current launcher build](docs/NATIVE_RUNTIME.md#launcher-build).
 
-| Where you play | What to do |
-| --- | --- |
-| Native Mac app | Select the game and press **Launch**. |
-| Native Mac game on Steam | Choose **Launch** to set up and play through Steam. |
-| Windows game through NotProton | Install the plugin once, then enable it per game in Steam. |
-| Windows game in a CrossOver bottle | Install into the bottle and keep launching from CrossOver. |
+| Where you play | First use | In-game setting |
+| --- | --- | --- |
+| Mac app | Click **Launch**. If you see **Setup**, review the signing requirements. | MetalFX Temporal |
+| Native Mac game on Steam | Click **Setup** and copy the launch option into Steam. | MetalFX Temporal |
+| Windows game through NotProton | Click **Setup**, install the plugin and enable it in Steam for that game. | DLSS Super Resolution |
+| Windows game in a CrossOver bottle | Click **Install** on the bottle, then start the game in CrossOver. | DLSS Super Resolution |
+
+Windows games need a compatibility tool that routes DLSS through MetalFX. A
+**No upscaler detected** warning still allows setup, but the game must offer DLSS.
 
 The header menu switches the global upscaler during play. Choose
 **FSR 4 Lite**, **FSR 4 Full** (default), or **Use system default** to let macOS
@@ -55,7 +60,23 @@ Native games, compatible hosts, the plugin and launcher-managed bottles
 apply a change when they next upscale a frame. Restart games using a previous
 hook once after updating the launcher. Older plugins and bottle hooks need a one-time
 update for this behavior. Use **Update Plugin** or reinstall into the bottle.
-The bottle panel can still adjust FSR during play.
+The optional CrossOver panel and FSR4Mac share the same upscaler and frame
+generation choices. You can adjust sharpening in the panel without changing the model.
+
+### Check activity and frame generation
+
+A yellow dot means the library is loaded. Green means the game has recently
+upscaled or interpolated a frame. Check the individual activity lines to see
+which feature is running. A green ring marks a brief pause. Resolution, FPS
+and GPU timings remain visible for up to a minute. FPS counts upscales and
+excludes generated frames. [How activity is measured](docs/NATIVE_RUNTIME.md#live-activity)
+
+For optional ANR frame generation, [build the runtime](tools/anr/README.md)
+and choose **MetalFX Overrides → Set Up ANR… → Import Runtime Folder…**.
+Select the folder containing `manifest.json`. Choose **ANR 2×** or experimental
+**ANR 3×**, restart the game and enable frame generation in its settings.
+The game or compatibility layer must request MetalFX frame interpolation.
+**Use system default** in the Frame Generation menu returns to Apple's implementation.
 
 ### Share FSR 4 with other launchers and games
 
@@ -74,7 +95,7 @@ app. Reopening it registers it again and claims any empty default.
 
 ### Mac games
 
-Enable **View → Show FSR 4 in Menu Bar** to keep the launcher running when you
+Enable **View → Show FSR4Mac in Menu Bar** to keep the launcher running when you
 close its window. Click the menu bar icon to reopen the launcher. Use **Quit**
 to exit completely. The launcher remembers this preference across launches.
 
@@ -99,15 +120,16 @@ that the game will actually use MetalFX Temporal.
 
 ### Native Steam games (experimental)
 
-Put the launcher in its final location. Click **Launch** next to a native Steam
+Put the launcher in its final location. Click **Setup** next to a native Steam
 game and choose **Copy Launch Option**. In Steam, right-click the game, open
 **Properties → General** and save any existing launch options before pasting
 the command into **Launch Options**. Close Properties and click **Launch** in
-FSR 4 or **Play** in Steam. Select **MetalFX Temporal** in the game.
+FSR4Mac or **Play** in Steam. Select **MetalFX Temporal** in the game.
 
 FSR4Mac skips the instructions once it sees the hook load for this Steam game.
-Right-click the game in FSR 4 and choose **Steam Launch Options…** to reopen
-setup. Moving FSR 4 changes the command, so copy it again after a move.
+The row then changes to **Launch**. Right-click the game and choose
+**Steam Launch Options…** to reopen setup. If you move FSR4Mac, use
+**FSR4Mac → Copy Steam Launch Option** and replace the old command in Steam.
 Restore the previous options to undo setup or before switching to a Windows
 compatibility tool. Games assigned to NotProton use the plugin workflow.
 
@@ -122,13 +144,12 @@ a CrossOver bottle use the bottle workflow below.
 With [NotProton 1.3 or newer](https://github.com/NotProtonNot/NotProton/releases),
 click **Setup** next to the game and choose **Install Plugin**. The launcher shows
 **Update Plugin** when the installed plugin needs an update. All enabled games
-read the shared mode when they start. Choose **FSR4Mac → Uninstall NotProton Plugin…**
+follow the shared mode during play. Choose **FSR4Mac → Uninstall NotProton Plugin…**
 to remove the managed files.
 
 In Steam, open the game's **Properties → Compatibility** and scroll all the way
 to the bottom. Under **FSR4Mac**, turn on **FSR 4**.
-The launcher repeats these steps on **Launch** until it detects the plugin loaded
-for that Steam game. Right-click the game and choose **Steam Compatibility Settings…**
+The row shows **Setup** until the launcher detects the plugin loaded for that game. Right-click the game and choose **Steam Compatibility Settings…**
 to review the steps again. Turn the switch off in Steam to opt out. For
 D3DMetal, enable the DLSS bridge and select DLSS Super Resolution in the game.
 Only a renderer using MetalFX Temporal will benefit. Start the game in Steam
@@ -359,7 +380,7 @@ Output: PNG previews, RGBA16F `.bin` files and `run.json`.
 ## 07 / Tests
 
 ```sh
-make test                   # includes the installer app tests
+make test                   # includes installer tests, requires NumPy
 make test-fsr4-panel-ui     # native AppKit clicks/layout, needs a GUI session
 make build-fsr411-tests
 make test-fsr411-gpu
@@ -370,6 +391,7 @@ make test-fsr411-mpp-fast   # GPU-probed M5 kernels and forced fallback
 make test-fsr-pre-m5        # forced SIMD and exact Winograd
 ```
 
+See the [test environment and release checks](docs/NATIVE_RUNTIME.md#release-checks).
 Build the installer app and DMG with `make installer INSTALLER_VERSION=v4.7`.
 For the [verified release package](docs/NATIVE_RUNTIME.md#release-build), including
 the iOS SDK, Mac ZIP, DMG, CrossOver ZIP and checksums, run
