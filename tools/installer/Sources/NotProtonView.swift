@@ -20,11 +20,16 @@ final class NotProtonController {
         state = current
         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.notproton.NotProton")
         let version = url.flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String }
-        let tool = NativeGames.steam.deletingLastPathComponent().appendingPathComponent("compatibilitytools.d/notproton")
-        detected = url != nil || FileManager.default.fileExists(atPath: tool.path)
-        let runner = try? String(contentsOf: tool.appendingPathComponent("run"), encoding: .utf8)
-        supported = version.map(NotProtonPlugin.supportsPlugins) == true ||
-            runner?.contains("NOTPROTON_PLUGIN_LIBS") == true
+        let tools = NativeGames.steam.deletingLastPathComponent().appendingPathComponent("compatibilitytools.d")
+        let entries = (try? FileManager.default.contentsOfDirectory(at: tools, includingPropertiesForKeys: nil)) ?? []
+        let runners = entries.filter { NativeGames.isNotProtonTool($0.lastPathComponent) }
+        detected = url != nil || !runners.isEmpty ||
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.bridgeplay.Bridgeplay") != nil
+        // The alternate app has independent version numbers. Check runner support directly.
+        supported = version.map(NotProtonPlugin.supportsPlugins) == true || runners.contains { tool in
+            let runner = try? String(contentsOf: tool.appendingPathComponent("run"), encoding: .utf8)
+            return runner?.contains("NOTPROTON_PLUGIN_LIBS") == true
+        }
     }
 
     func play(_ game: NotProtonGame) {

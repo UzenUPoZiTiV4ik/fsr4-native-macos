@@ -98,11 +98,18 @@ enum NativeGames {
         return result
     }
 
+    static func isNotProtonTool(_ name: String) -> Bool {
+        let id = name.lowercased()
+        return ["notproton", "bridgeplay"].contains { base in
+            id == base || id.hasPrefix(base + "_") || id.hasPrefix(base + "-")
+        }
+    }
+
     static func notProtonGames(_ steam: URL = steam) -> [NotProtonGame] {
         guard let tools = compatibilityTools(steam) else { return [] }
         var seen = Set<String>()
         return installations(steam).compactMap { id, file, install -> NotProtonGame? in
-            guard let tool = tools[id], tool == "notproton" || tool.hasPrefix("notproton_") || tool.hasPrefix("notproton-"),
+            guard let tool = tools[id], isNotProtonTool(tool),
                   id != "0", FileManager.default.fileExists(atPath: install.path),
                   seen.insert(id).inserted else { return nil }
             return NotProtonGame(id: id, name: fields(file, "name").first ?? install.lastPathComponent)
