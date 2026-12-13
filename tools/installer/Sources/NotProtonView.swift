@@ -59,6 +59,7 @@ final class NotProtonController {
                     for game in library.notProtonGames {
                         UserDefaults.standard.removeObject(forKey: SteamSetupRoute.notProton.key(game.id))
                     }
+                    library.refreshConfirmations()
                 }
                 refresh()
             } catch let failure {

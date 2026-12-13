@@ -446,9 +446,14 @@ do {
     let refreshed = LibraryItem.sorted(games: [mac], steam: [windows, NotProtonGame(id: "1", name: "Alpha", installation: scratch)], bottles: [bottle])
     check(refreshed.first?.name == "Alpha", "sort across providers")
     func action(_ item: LibraryItem, ready: Bool = true, supported: Bool = true,
-                plugin: NotProtonPlugin.State = .installed) -> LibraryItem.Action {
-        item.action(runtimeReady: ready, supportsPlugins: supported, plugin: plugin)
+                plugin: NotProtonPlugin.State = .installed, confirmed: Bool = true) -> LibraryItem.Action {
+        item.action(runtimeReady: ready, supportsPlugins: supported, plugin: plugin, steamConfirmed: confirmed)
     }
+    check(action(.mac(mac), confirmed: false) == .setup, "unverified Steam game needs setup")
+    check(action(.notProton(windows), confirmed: false) == .setup, "plugin alone cannot confirm game setup")
+    let standalone = NativeGame(app: mac.app, executable: scratch, steamID: nil,
+                                signing: .ordinary, temporal: true, suggested: true)
+    check(action(.mac(standalone), confirmed: false) == .launch, "standalone Mac games launch directly")
     check(action(.mac(mac)) == .launch && action(.mac(mac), ready: false) == .setup, "Mac runtime readiness")
     let blocked = NativeGame(app: mac.app, executable: scratch, steamID: nil,
                              signing: .blocked(hardened: true, missing: []), temporal: true, suggested: false)

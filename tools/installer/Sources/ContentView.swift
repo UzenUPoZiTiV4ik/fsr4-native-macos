@@ -275,31 +275,26 @@ struct ContentView: View {
 
     @ViewBuilder
     private func primaryAction(_ item: LibraryItem) -> some View {
-        switch item.action(runtimeReady: library.launch.ready, supportsPlugins: plugin.supported, plugin: plugin.state) {
+        switch item.action(runtimeReady: library.launch.ready, supportsPlugins: plugin.supported,
+                           plugin: plugin.state, steamConfirmed: library.confirmedGames.contains(item.id)) {
         case .setup:
-            Button("Setup") { openSetup(item) }.buttonStyle(.bordered)
+            Button("Setup") {
+                if case .notProton(let game) = item, plugin.supported, plugin.state == .installed {
+                    plugin.error = nil
+                    launchGuide = game
+                } else { openSetup(item) }
+            }.buttonStyle(.bordered)
         case .install:
             Button("Install") { openSetup(item) }.buttonStyle(.borderedProminent)
         case .launch:
             Button("Launch") {
                 switch item {
                 case .mac(let game):
-                    if let id = game.steamID {
-                        let options = library.launch.steamOptions
-                        if SteamSetupRoute.native.confirmed(id, options: options) ||
-                            SteamSetupRoute.native.confirmed(game.executable.resolvingSymlinksInPath().path, options: options) {
-                            library.playInSteam(game)
-                        } else { openSetup(item) }
-                    } else { library.play(game) }
+                    if game.steamID != nil { library.playInSteam(game) }
+                    else { library.play(game) }
                 case .notProton(let game):
-                    plugin.refresh()
-                    if !plugin.supported || plugin.state != .installed {
+                    if !plugin.play(game) && (!plugin.supported || plugin.state != .installed) {
                         openSetup(item)
-                    } else if SteamSetupRoute.notProton.confirmed(game.id, options: library.launch.steamOptions) {
-                        plugin.play(game)
-                    } else {
-                        plugin.error = nil
-                        launchGuide = game
                     }
                 case .bottle: break
                 }
@@ -682,8 +677,7 @@ private struct SteamSetup: View {
                     .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
-                    NSPasteboard.general.clearContents()
-                    copied = NSPasteboard.general.setString(library.launch.steamOptions, forType: .string)
+                    copied = library.copySteamOption()
                 } label: {
                     if copied { Label("Copied", systemImage: "checkmark") }
                     else { Label("Copy Launch Option", systemImage: "doc.on.doc") }

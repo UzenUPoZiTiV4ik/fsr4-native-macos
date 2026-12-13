@@ -41,6 +41,30 @@ final class NativeLibrary {
     var visible: [NativeGame] { games.filter { showAll || $0.suggested } }
     var launch: NativeLaunch { NativeLaunch(contents: Bundle.main.bundleURL.appendingPathComponent("Contents"), mode: mode) }
 
+    private(set) var confirmedGames = Set<String>()
+
+    @discardableResult
+    func copySteamOption() -> Bool {
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(launch.steamOptions, forType: .string)
+    }
+
+    func refreshConfirmations() {
+        let options = launch.steamOptions
+        var confirmed = Set<String>()
+        for game in games {
+            guard let id = game.steamID else { continue }
+            if SteamSetupRoute.native.confirmed(id, options: options) ||
+                SteamSetupRoute.native.confirmed(game.executable.resolvingSymlinksInPath().path, options: options) {
+                confirmed.insert(LibraryItem.mac(game).id)
+            }
+        }
+        for game in notProtonGames where SteamSetupRoute.notProton.confirmed(game.id, options: options) {
+            confirmed.insert(LibraryItem.notProton(game).id)
+        }
+        confirmedGames = confirmed
+    }
+
     func refresh(validate path: String? = nil, addedFolder: String? = nil) {
         guard !scanning else { return }
         scanning = true
@@ -50,6 +74,7 @@ final class NativeLibrary {
         Task {
             (games, notProtonGames) = await Task.detached(priority: .utility) { (NativeGames.scan(added: added, folders: roots), NativeGames.notProtonGames()) }.value
             scanning = false
+            refreshConfirmations()
             if let addedFolder {
                 let prefix = addedFolder == "/" ? "/" : addedFolder + "/"
                 let matches = games.filter { $0.id.hasPrefix(prefix) }
@@ -177,10 +202,10 @@ enum LibraryItem: Identifiable {
 
     enum Action { case setup, launch, install }
 
-    func action(runtimeReady: Bool, supportsPlugins: Bool, plugin: NotProtonPlugin.State) -> Action {
+    func action(runtimeReady: Bool, supportsPlugins: Bool, plugin: NotProtonPlugin.State, steamConfirmed: Bool) -> Action {
         switch self {
-        case .mac(let game): runtimeReady && !game.signing.unsupported ? .launch : .setup
-        case .notProton: supportsPlugins && plugin == .installed ? .launch : .setup
+        case .mac(let game): runtimeReady && !game.signing.unsupported && (game.steamID == nil || steamConfirmed) ? .launch : .setup
+        case .notProton: supportsPlugins && plugin == .installed && steamConfirmed ? .launch : .setup
         case .bottle(let bottle): bottle.installed ? .setup : .install
         }
     }

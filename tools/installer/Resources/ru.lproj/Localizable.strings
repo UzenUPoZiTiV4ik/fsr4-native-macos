@@ -93,6 +93,7 @@
 "The bottle installer runs Intel smoke tests and needs x86_64 execution." = "Установщику для проверки бутылки нужно запускать тесты для x86_64.";
 "Add Game…" = "Добавить игру…";
 "Choose a Mac game with an Apple Silicon executable." = "Выберите игру для Mac с поддержкой Apple Silicon.";
+"Copy Steam Launch Option" = "Скопировать параметр запуска Steam";
 "Copy Launch Option" = "Скопировать параметр запуска";
 "Could not open Steam." = "Не удалось открыть Steam.";
 "FSR4Mac" = "FSR4Mac";

@@ -16,6 +16,9 @@ struct FSR4MacApp: App {
             ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup, plugin: plugin)
                 .modifier(LauncherWindow(delegate: delegate))
                 .onAppear { overrides.start() }
+                .onChange(of: delegate.activity.hosts.map(\.session), initial: true) {
+                    plugin.library.refreshConfirmations()
+                }
                 .onChange(of: plugin.library.notProtonGames, initial: true) { _, games in
                     delegate.updateGameTitles(games)
                 }
@@ -37,6 +40,8 @@ struct FSR4MacApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appSettings) {
+                Button("Copy Steam Launch Option") { plugin.library.copySteamOption() }
+                    .disabled(!plugin.library.launch.ready)
                 Button("Uninstall NotProton Plugin…") {
                     delegate.openLauncher?(id: "main")
                     confirmUninstall = true
