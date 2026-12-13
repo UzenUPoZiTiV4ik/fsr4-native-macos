@@ -16,6 +16,9 @@ struct FSR4MacApp: App {
             ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup, plugin: plugin)
                 .modifier(LauncherWindow(delegate: delegate))
                 .onAppear { overrides.start() }
+                .onChange(of: plugin.library.notProtonGames, initial: true) { _, games in
+                    delegate.updateGameTitles(games)
+                }
                 .alert("Uninstall the NotProton plugin?", isPresented: $confirmUninstall) {
                     Button("Uninstall", role: .destructive) { plugin.change(remove: true) }
                     Button("Cancel", role: .cancel) {}
@@ -91,6 +94,7 @@ private struct LauncherWindow: ViewModifier {
 @Observable
 final class ActivityMonitor {
     var hosts: [HookActivity] = []
+    var titles: [String: String] = [:]
 }
 
 @MainActor
@@ -124,6 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func updateGameTitles(_ games: [NotProtonGame]) {
+        activity.titles = Dictionary(uniqueKeysWithValues: games.map { ($0.id, $0.name) })
+        updateIndicator()
+    }
+
     private func updateIndicator() {
         guard let button = statusItem?.button, let dot = statusDot else { return }
         let state = HookActivity.indicator(for: activity.hosts)
@@ -133,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dot.layer?.backgroundColor = ring ? nil : color.cgColor
         dot.layer?.borderWidth = ring ? 1.5 : 0.5
         dot.layer?.borderColor = (ring ? color : NSColor.black.withAlphaComponent(0.35)).cgColor
-        let summary = activity.hosts.map { $0.name + " · " + $0.message }.joined(separator: "\n")
+        let summary = activity.hosts.map { $0.displayName(titles: activity.titles) + " · " + $0.message }.joined(separator: "\n")
         button.toolTip = summary.isEmpty ? "FSR4Mac" : summary
         button.setAccessibilityLabel(summary.isEmpty ? "FSR4Mac" : "FSR4Mac. " + summary)
     }

@@ -208,3 +208,4 @@
 "Uninstall the NotProton plugin?" = "Удалить плагин NotProton?";
 "This removes the FSR 4 plugin for all NotProton games. Your games and NotProton will stay installed." = "Плагин FSR 4 будет удалён для всех игр NotProton. Игры и приложение NotProton останутся установленными.";
 "Steam Compatibility Settings…" = "Настройки совместимости Steam…";
+"Loaded, but upscaling is not active. Select DLSS Super Resolution in the game." = "Библиотека загружена, но масштабирование не активно. Выберите DLSS Super Resolution в игре.";

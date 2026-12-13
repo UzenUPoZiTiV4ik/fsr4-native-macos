@@ -628,7 +628,8 @@ private struct HookActivitySection: View {
                         .frame(width: 9, height: 9)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: host.name).fontWeight(.medium).lineLimit(1)
+                        Text(verbatim: host.displayName(titles: activity.titles))
+                            .fontWeight(.medium).lineLimit(1).help(host.name)
                         Text(verbatim: host.message)
                             .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

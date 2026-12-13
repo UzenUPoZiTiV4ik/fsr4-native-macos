@@ -45,6 +45,42 @@ struct HookActivity: Identifiable, Equatable, Sendable {
         }
     }
 
+    // Wine also loads the plugin in its services and in game bootstrappers.
+    // A successful frame always takes precedence over executable-name heuristics.
+    private static let helpers: Set<String> = [
+        "steam.exe", "steamwebhelper.exe", "steamservice.exe", "services.exe",
+        "winedevice.exe", "explorer.exe", "plugplay.exe", "svchost.exe",
+        "rpcss.exe", "wineboot.exe", "winemenubuilder.exe", "conhost.exe",
+        "wineserver", "wineserver64", "crashreportclient.exe", "werfault.exe"
+    ]
+
+    private var isHelper: Bool {
+        let executable = name.lowercased()
+        // Expedition 33's Steam bootstrapper can outlive its shipping process.
+        return Self.helpers.contains(executable) ||
+            (steamRoute == .notProton && executable == "expedition33_steam.exe")
+    }
+    private var isShippingGame: Bool { name.lowercased().hasSuffix("-shipping.exe") }
+
+    static func gameHosts(_ hosts: [Self]) -> [Self] {
+        let gamesWithRenderer = Set(hosts.filter {
+            $0.steamRoute == .notProton && $0.steamID != 0 &&
+                ($0.isShippingGame || $0.secondsSinceFrame != nil)
+        }.map(\.steamID))
+        return hosts.filter { host in
+            if host.secondsSinceFrame != nil { return true }
+            if host.isHelper { return false }
+            return host.isShippingGame || host.steamRoute != .notProton ||
+                !gamesWithRenderer.contains(host.steamID)
+        }
+    }
+
+    func displayName(titles: [String: String]) -> String {
+        guard steamRoute == .notProton, steamID != 0, let title = titles[String(steamID)],
+              !title.isEmpty else { return name }
+        return isHelper ? "\(title) · \(name)" : title
+    }
+
     var active: Bool { (secondsSinceFrame ?? .max) < 1 }
     var recent: Bool { (secondsSinceFrame ?? .max) < 10 }
 
@@ -59,6 +95,9 @@ struct HookActivity: Identifiable, Equatable, Sendable {
 
     var message: String {
         guard let secondsSinceFrame else {
+            if steamRoute == .notProton {
+                return String(localized: "Loaded, but upscaling is not active. Select DLSS Super Resolution in the game.")
+            }
             return String(localized: "Loaded, but upscaling is not active. Make sure MetalFX is selected as the upscaler.")
         }
         var label: String
@@ -117,6 +156,6 @@ struct HookActivity: Identifiable, Equatable, Sendable {
             hosts[pid] = Self(id: pid, name: name, secondsSinceFrame: age, metrics: metrics, fallback: fallback != 0,
                               steamID: steamID, steamRoute: SteamSetupRoute(rawValue: route))
         }
-        return hosts.values.sorted { $0.id < $1.id }
+        return gameHosts(hosts.values.sorted { $0.id < $1.id })
     }
 }

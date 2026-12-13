@@ -461,6 +461,27 @@ do {
     }
 }
 
+// Wine injects the same plugin into the game and its helper processes.
+do {
+    func process(_ name: String, _ pid: pid_t, age: UInt64? = nil, app: UInt32 = 1903340) -> HookActivity {
+        HookActivity(id: pid, name: name, secondsSinceFrame: age, metrics: nil,
+                     fallback: false, steamID: app, steamRoute: .notProton)
+    }
+    let helpers = ["Steam.exe", "services.exe", "winedevice.exe", "explorer.exe", "plugplay.exe",
+                   "svchost.exe", "winedevice.exe", "rpcss.exe", "Expedition33_Steam.exe"]
+        .enumerated().map { process($0.element, pid_t($0.offset + 1)) }
+    let game = process("SandFall-Win64-Shipping.exe", 10)
+    let other = process("other.exe", 11, app: 123)
+    check(HookActivity.gameHosts(helpers).isEmpty, "helpers alone must not light the menu dot or confirm setup")
+    check(HookActivity.gameHosts(helpers + [game, other]) == [game, other], "show shipping game without Steam wrapper")
+    check(game.displayName(titles: ["1903340": "Clair Obscur: Expedition 33"]) == "Clair Obscur: Expedition 33" &&
+          game.displayName(titles: [:]) == game.name, "Steam title with executable fallback")
+    for age in [UInt64(0), 80] {
+        let renderers = [process("steam.exe", 1, age: age), process("Expedition33_Steam.exe", 9, age: age)]
+        check(HookActivity.gameHosts(renderers + [game, other]) == renderers + [game, other], "keep helpers that have rendered")
+    }
+}
+
 // MARK: Live hook state
 do {
     let dir = scratch.appendingPathComponent("activity")

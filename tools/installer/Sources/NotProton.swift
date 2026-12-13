@@ -1,6 +1,6 @@
 import Foundation
 
-struct NotProtonGame: Identifiable, Sendable {
+struct NotProtonGame: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
     var launchURL: URL? {
