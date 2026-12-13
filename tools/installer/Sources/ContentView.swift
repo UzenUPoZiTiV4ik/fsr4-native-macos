@@ -301,6 +301,14 @@ struct ContentView: View {
         setup = item
     }
 
+    private func setupHeight(_ item: LibraryItem) -> CGFloat {
+        switch item {
+        case .mac: 310
+        case .bottle: 520
+        case .notProton: plugin.supported && plugin.state == .installed ? 310 : 450
+        }
+    }
+
     private func setupSheet(_ item: LibraryItem) -> some View {
         VStack(spacing: 0) {
             Text(item.name).font(.title2.bold()).frame(maxWidth: .infinity, alignment: .leading).padding()
@@ -333,7 +341,7 @@ struct ContentView: View {
                     .disabled(model.busy || plugin.busy)
             }.padding()
         }
-        .frame(width: 560, height: item.isBottle ? 520 : 310)
+        .frame(width: 560, height: setupHeight(item))
         .interactiveDismissDisabled(model.busy || plugin.busy)
         .alert("A CrossOver bottle is running", isPresented: Binding(get: { confirmRunning != nil }, set: { if !$0 { confirmRunning = nil } }), presenting: confirmRunning) { bottle in
             Button("Install Anyway") {

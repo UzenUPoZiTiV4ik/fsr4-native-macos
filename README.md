@@ -124,7 +124,8 @@ click **Setup** next to the game and choose **Install Plugin**. **Update Plugin*
 refreshes the private runtime. All enabled games read the shared mode
 when they start. **Uninstall** removes the managed files.
 
-In Steam, open the game's **Properties → Compatibility → FSR4Mac** and enable **FSR 4**.
+In Steam, open the game's **Properties → Compatibility** and scroll all the way
+to the bottom. Under **FSR4Mac**, turn on **FSR 4**.
 Turn it off there to opt out. NotProton requires per-game activation. For
 D3DMetal, enable the DLSS bridge and select DLSS Super Resolution in the game.
 Only a renderer using MetalFX Temporal will benefit. Start the game in Steam

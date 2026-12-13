@@ -181,11 +181,6 @@ enum LibraryItem: Identifiable {
         }
     }
 
-    var isBottle: Bool {
-        if case .bottle = self { return true }
-        return false
-    }
-
     enum Action { case setup, launch, install }
 
     func action(runtimeReady: Bool, supportsPlugins: Bool, plugin: NotProtonPlugin.State) -> Action {

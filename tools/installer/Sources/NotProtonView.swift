@@ -64,58 +64,72 @@ struct NotProtonSection: View {
     let plugin: NotProtonController
     var game: NotProtonGame? = nil
 
-    private var showSection: Bool {
-        game != nil || plugin.state == .installed ||
-            (plugin.library.notProtonGames.isEmpty && (plugin.detected || plugin.state != .absent))
-    }
-
     var body: some View {
-        Group {
-            if showSection {
+        if let game {
+            if !plugin.supported || plugin.state != .installed {
                 Section("NotProton") {
-                    if let game, plugin.supported, plugin.state != .conflict {
-                        Text("After installation, enable FSR 4 in Steam → Properties → Compatibility → FSR4Mac for \(game.name), then launch the game.")
+                    if plugin.supported && plugin.state != .conflict {
+                        Text("Install the FSR 4 plugin once, then enable it separately for each game in Steam.")
                     }
-                    if !plugin.supported {
-                        Text("Install NotProton 1.3 or later to use the plugin.")
-                        Link("Get NotProton", destination: URL(string: "https://github.com/NotProtonNot/NotProton/releases")!)
-                    }
-                    if plugin.state == .conflict {
-                        Text("Existing plugin files are unmanaged. No files were changed.")
-                    } else {
-                        if plugin.supported || plugin.state != .absent {
-                            HStack {
-                                if plugin.state == .installed {
-                                    Text("FSR 4 plugin installed")
-                                } else {
-                                    Text("FSR 4 plugin")
-                                }
-                                Spacer()
-                                if plugin.supported && (game == nil || plugin.state != .installed) {
-                                    Button(plugin.state == .absent ? "Install Plugin" : "Update Plugin") { plugin.change() }
-                                        .disabled(!plugin.library.launch.ready)
-                                }
-                                if plugin.state != .absent {
-                                    Button("Uninstall", role: .destructive) { plugin.change(remove: true) }
-                                }
-                                if plugin.busy { ProgressView().controlSize(.small) }
-                            }
-                        }
-                        if game == nil && plugin.supported {
-                            Text("Turn FSR 4 on or off per game in Steam → Properties → Compatibility → FSR4Mac. Installation alone leaves it off.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    if !plugin.library.launch.ready && plugin.state != .installed {
-                        Text("The native runtime is missing. Rebuild the app with the native package.")
-                    }
-                    if let game, plugin.supported, plugin.state == .absent {
-                        Button("Launch Without Plugin") { plugin.play(game) }
-                    }
-                    if let error = plugin.error { Text(error).foregroundStyle(.red) }
+                    installationControls
                 }
-                .disabled(plugin.busy)
+            }
+            if plugin.supported && plugin.state != .conflict {
+                Section("Enable FSR 4 in Steam") {
+                    step(1, Text("In your Steam Library, right-click \(game.name) and choose **Properties**."))
+                    step(2, Text("Select **Compatibility** and scroll all the way to the bottom."))
+                    step(3, Text("Under **FSR4Mac**, turn on **FSR 4**."))
+                }
+            }
+        } else if plugin.state == .installed ||
+                    (plugin.library.notProtonGames.isEmpty && (plugin.detected || plugin.state != .absent)) {
+            Section("NotProton") {
+                installationControls
+                if plugin.supported && plugin.state == .installed {
+                    Text("For each game, open Properties → Compatibility in Steam. Scroll all the way to the bottom and turn on FSR 4 under FSR4Mac.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
+    }
+
+    private func step(_ number: Int, _ instruction: Text) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "\(number).circle.fill").foregroundStyle(.tint)
+            instruction.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var installationControls: some View {
+        if !plugin.supported {
+            Text("Install NotProton 1.3 or later to use the plugin.")
+            Link("Get NotProton", destination: URL(string: "https://github.com/NotProtonNot/NotProton/releases")!)
+        }
+        if plugin.state == .conflict {
+            Text("Existing plugin files are unmanaged. No files were changed.")
+        } else if plugin.supported || (game == nil && plugin.state != .absent) {
+            HStack {
+                if plugin.state == .installed {
+                    Text("FSR 4 plugin installed")
+                } else {
+                    Text("FSR 4 plugin")
+                }
+                Spacer()
+                if plugin.busy { ProgressView().controlSize(.small) }
+                if plugin.supported {
+                    Button(plugin.state == .absent ? "Install Plugin" : "Update Plugin") { plugin.change() }
+                        .disabled(!plugin.library.launch.ready)
+                }
+                if game == nil && plugin.state != .absent {
+                    Button("Uninstall", role: .destructive) { plugin.change(remove: true) }
+                }
+            }
+            .disabled(plugin.busy)
+        }
+        if !plugin.library.launch.ready && plugin.state != .installed {
+            Text("The native runtime is missing. Rebuild the app with the native package.")
+        }
+        if let error = plugin.error { Text(error).foregroundStyle(.red) }
     }
 }

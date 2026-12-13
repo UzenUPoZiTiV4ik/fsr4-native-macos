@@ -112,14 +112,11 @@
 "Copy instructions" = "Скопировать инструкции";
 "Copied" = "Скопировано";
 "Done" = "Готово";
-"After installation, enable FSR 4 in Steam → Properties → Compatibility → FSR4Mac for %@, then launch the game." = "После установки включите FSR 4 в Steam → Свойства → Совместимость → FSR4Mac для %@, затем запустите игру.";
 "Existing plugin files are unmanaged. No files were changed." = "Обнаружены сторонние файлы плагина. Файлы не изменены.";
 "FSR 4 plugin" = "Плагин FSR 4";
 "Install NotProton 1.3 or later to use the plugin." = "Для плагина установите NotProton версии 1.3 или новее.";
 "Install Plugin" = "Установить плагин";
-"Launch Without Plugin" = "Запустить без плагина";
 "NotProton" = "NotProton";
-"Turn FSR 4 on or off per game in Steam → Properties → Compatibility → FSR4Mac. Installation alone leaves it off." = "Включите или отключите FSR 4 для каждой игры в Steam → Свойства → Совместимость → FSR4Mac. После установки плагин выключен.";
 "Uninstall" = "Удалить";
 "Update Plugin" = "Обновить плагин";
 "Another entry uses the FSR4Mac provider ID. Check the registration in Finder." = "Идентификатор FSR4Mac уже занят. Проверьте регистрацию в Finder.";
@@ -203,3 +200,9 @@
 "Loaded, active %@." = "Библиотека загружена. Последняя активность — %@.";
 "Upscaler %@ ms" = "Масштабирование %@ мс";
 "This copy of FSR4Mac isn’t your default MetalFX override. Would you like to make it the default?" = "Эта копия FSR4Mac не используется по умолчанию для MetalFX. Сделать её вариантом по умолчанию?";
+"Install the FSR 4 plugin once, then enable it separately for each game in Steam." = "Установите плагин FSR 4 один раз, затем включите его отдельно для каждой игры в Steam.";
+"Enable FSR 4 in Steam" = "Включите FSR 4 в Steam";
+"In your Steam Library, right-click %@ and choose **Properties**." = "В библиотеке Steam нажмите правой кнопкой на %@ и выберите **Свойства**.";
+"Select **Compatibility** and scroll all the way to the bottom." = "Выберите **Совместимость** и прокрутите страницу до самого конца.";
+"Under **FSR4Mac**, turn on **FSR 4**." = "В разделе **FSR4Mac** включите **FSR 4**.";
+"For each game, open Properties → Compatibility in Steam. Scroll all the way to the bottom and turn on FSR 4 under FSR4Mac." = "Для каждой игры откройте Свойства → Совместимость в Steam. Прокрутите страницу до самого конца и включите FSR 4 в разделе FSR4Mac.";
