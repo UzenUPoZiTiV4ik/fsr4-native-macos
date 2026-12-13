@@ -1,14 +1,15 @@
-# FSR4Mac launcher
+# FSR4Mac manager
 
-FSR4Mac brings native Mac games, Steam, NotProton and CrossOver bottles into one
-library. Choose an upscaler once, then change it while playing. The launcher
-and CrossOver panel share the same upscaler and frame generation choices.
+FSR4Mac manages upscaling and frame generation across native Mac games,
+Steam, NotProton and CrossOver. Change the upscaler while playing from the
+manager or the CrossOver panel. Compatible launchers can use the selected
+provider through [MFXSwitch](../MFXSWITCH.md).
 
 ## Choose a download
 
 | Package | Contents |
 | --- | --- |
-| Installer DMG or Mac ZIP | FSR4Mac, universal Mac hook, Steam helper, bottle panel and iOS SDK |
+| Manager DMG or Mac ZIP | FSR4Mac, universal Mac hook, Steam helper, bottle panel and iOS SDK |
 | CrossOver ZIP | Standalone `CrossOver/fsr4-bottle` command, prebuilt Mac runtime, panel and optional source workflow |
 | SHA256SUMS | SHA-256 checksums for all three downloads |
 
@@ -19,7 +20,10 @@ ANR models or compiling from source requires developer tools.
 ## Upgrading
 
 1. Quit games and put FSR4Mac in its permanent location. Open the app to refresh
-   [MetalFX Overrides](../METALFX_OVERRIDES.md). An existing default stays selected.
+   its registration with [MFXSwitch](../MFXSWITCH.md). An existing MFXSwitch default stays selected.
+   Compatible hosts resolve
+   `~/Library/Application Support/MFXSwitch/default` and use the provider’s
+   `manifest.json` and `libMFXSwitch.dylib`.
 2. For native Steam games, use **Setup** to copy the launch option if the app
    moved. Save any existing Steam options before editing them.
 3. For NotProton, click **Update Plugin** if prompted. In Steam, scroll to the
@@ -33,13 +37,13 @@ ANR models or compiling from source requires developer tools.
 
 ## What to try
 
-- Switch between Full, Lite, Reduced Grid and the system default. The launcher
+- Switch between Full, Lite, Reduced Grid and the system default. FSR4Mac
   also checks which experimental MetalFX implementations the device can create.
 - Check the activity row for input and output resolution, upscaling FPS and GPU
-  time. The optional menu bar icon distinguishes loaded, active and recently
+  time. The menu bar icon distinguishes loaded, active and recently
   active games. Generated frames are excluded from the FPS count.
 - [Prepare ANR](../../tools/anr/README.md) separately and import the finished
-  folder through **MetalFX Overrides → Set Up ANR…**. Restart the game and enable
+  folder through **FSR4Mac → Set Up ANR…**. Restart the game and enable
   frame generation. Check the frame generation line for the active implementation.
   ANR 3× is experimental.
 - For iOS integrations, use the [static library and model API](../NATIVE_RUNTIME.md#selecting-a-model)

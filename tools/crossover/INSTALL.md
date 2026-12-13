@@ -228,7 +228,7 @@ case you set it yourself):
   `--crossover "$HOME/Applications/CrossOver_patched.app"`. In the app: **Choose…**.
 - If macOS blocks writes to `D3DMetal.framework/Versions/A`, quit CrossOver.
   In FSR4Mac, click **Open App Management** or open **System Settings →
-  Privacy & Security → App Management**. Allow **FSR4Mac** for the launcher
+  Privacy & Security → App Management**. Allow **FSR4Mac** for the manager
   or **Terminal** for the command-line installer. Reopen the app you allowed
   and retry. If it already has permission, check that your account can write
   to the selected CrossOver app.

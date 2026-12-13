@@ -68,7 +68,7 @@ Wine в CrossOver — x86_64 под Rosetta, с hardened runtime. Флага `al
 
 Запись в `CrossOver.app` на macOS 26 может требовать разрешения **App
 Management**. Установщик проверяет запись до долгой сборки и при отказе
-просит разрешить Терминал (или **FSR 4 Installer**) в
+просит разрешить Терминал (или **FSR4Mac**) в
 **Системные настройки → Конфиденциальность и безопасность → App Management**.
 
 Установщик читает `BottlePath` из `CrossOver.conf` и `CX_BOTTLE_PATH`,

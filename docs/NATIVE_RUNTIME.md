@@ -9,14 +9,14 @@ The app copies generated shader sources and model data to
 The panel, logs and shared settings stay under `dist/crossover` in the support folder.
 Metal compiles device-specific pipelines at runtime without external developer tools.
 
-## Launcher build
+## Manager build
 
 Run `python3 tools/installer/build_app.py 4.7 --out build/launcher` in a prepared checkout.
 The app packages the current working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
 and Ultra Performance networks and all 16 combinations of the four binary
 input flags for linear color. The unified game and bottle list launches Mac games directly and
 offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
-replaces its process with the game and passes through Steam’s arguments. The launcher can be closed
+replaces its process with the game and passes through Steam’s arguments. FSR4Mac can be closed
 once setup is complete. See [Steam setup](../README.md#native-steam-games-experimental).
 
 ## Release build
@@ -60,8 +60,8 @@ The live test changes modes on a single scaler in an isolated home directory.
 
 ```sh
 app="$PWD/build/launcher/FSR4Mac.app"
-bash tests/installer/override/test.sh "$app"
-bash tests/installer/override/live_modes.sh "$app"
+bash tests/installer/mfxswitch/test.sh "$app"
+bash tests/installer/mfxswitch/live_modes.sh "$app"
 make test-fsr41x-rg-gpu test-fsr411-reset test-fsr411-cache-gpu
 ```
 
@@ -95,14 +95,14 @@ make test-fsr41x-rg-gpu test-fsr411-reset test-fsr411-cache-gpu
 ```
 
 Before publishing, check a real native Steam game, a NotProton game and a
-standalone CrossOver bottle. Confirm that the launcher shows active upscaling
+standalone CrossOver bottle. Confirm that FSR4Mac shows active upscaling
 and that switching models works during play. Verify the optional panel, ANR
 selection and removal on the bottle. The iOS packaging test links a device
 binary and checks resources. Rendering still needs a physical device.
 
 ## Live activity
 
-The launcher shows hosts that loaded the hook above the game library.
+FSR4Mac shows hosts that loaded the hook above the game library.
 The dot reflects the latest activity from **either** upscaling or frame
 generation. A solid green dot means activity within the last second. A green
 ring covers the next nine seconds. Yellow means the library is loaded and
@@ -111,10 +111,10 @@ neither feature has produced a frame in the past ten seconds.
 **Upscaling active** covers FSR 4 and MetalFX. A separate frame generation
 line identifies MetalFX, ANR 2×, ANR 3× or system fallback and reports GPU
 time when available. A paused game can retain its last measurements for
-one minute. For Steam games, the launcher remembers setup when the library
+one minute. For Steam games, the manager remembers setup when the library
 loads, even before the first upscale.
 
-The optional menu bar icon shows the most active host’s indicator. Solid green
+The menu bar icon shows the most active host’s indicator. Solid green
 takes priority over a green ring, then yellow. The indicator disappears when
 all hosts exit.
 Hover over the icon for per-host details.
@@ -137,15 +137,15 @@ Each managed hook locks a private per-process record in
 a 64-bit monotonic timestamp. Updated hooks append the two resolutions, FPS,
 a fallback flag, mean upscale time in nanoseconds, Steam metadata and
 frame generation activity. Publication is limited
-to 10 Hz per scaler. The launcher checks once a second and drops
+to 10 Hz per scaler. FSR4Mac checks once a second and drops
 unlocked records after a crash. Hosts with isolated home directories may not
 be visible. Restart games after updating the hook.
 
 ## Frame generation
 
-The universal hook includes the ANR frame interpolator. The launcher imports
+The universal hook includes the ANR frame interpolator. FSR4Mac imports
 a [locally built FG-V.B20 runtime folder](../tools/anr/README.md) into `ANR/current` under
-`~/Library/Application Support/fsr4-native-macos`. The launcher and CrossOver
+`~/Library/Application Support/fsr4-native-macos`. FSR4Mac and CrossOver
 panel share `dist/crossover/fg-settings.conf` under the same root. A managed
 hook starts without ANR interception if the runtime is absent or inaccessible.
 Restart the game after import. Already running games keep their original model
@@ -156,7 +156,7 @@ available through the [command-line workflow](ANR_RESEARCH.md).
 
 The global preference is `~/Library/Application Support/fsr4-native-macos/override-mode`.
 The provider, Steam helper, direct launcher, managed NotProton runtime and new
-launcher bottle installs read it at startup. A background directory watcher
+managed bottle installs read it at startup. A background directory watcher
 picks up atomic replacements of the preference file. At the next encode the
 hook consumes the in-memory mode, resets temporal history for each scaler
 that switches and starts a fresh FPS sample. No per-frame file polling is
@@ -262,15 +262,17 @@ HLSL or SPIR-V variant on the player's machine.
 
 ## Discovery for other launchers
 
-Prefer [MetalFX Overrides v1](METALFX_OVERRIDES.md) when following the user's
-choice. The launcher registers `NativeRuntime` by default and switches to `NativeRuntimeANR` after ANR import. Both
-providers use the same universal hook as the launcher.
+Prefer [MFXSwitch v1](MFXSWITCH.md) when following the user's
+choice. Resolve `~/Library/Application Support/MFXSwitch/default` and read
+`manifest.json` there. Use `libMFXSwitch.dylib` in that directory for macOS.
+FSR4Mac registers `NativeRuntime` by default and switches to `NativeRuntimeANR`
+after ANR import. Both variants use the same universal hook as the manager.
 Without an explicit `FSR4_ROOT`, the packaged hook finds its assets relative
 to the loaded library. It reads `~/Library/Application Support/fsr4-native-macos/override-mode`
 at startup, follows changes during play and defaults to Full. The standalone builder omits the registration
 manifest. Test a packaged app with
-`tests/installer/override/test.sh "/path/to/FSR4Mac.app"`.
-Run `tests/installer/override/live_modes.sh "/path/to/FSR4Mac.app"` on
+`tests/installer/mfxswitch/test.sh "/path/to/FSR4Mac.app"`.
+Run `tests/installer/mfxswitch/live_modes.sh "/path/to/FSR4Mac.app"` on
 a Metal-capable Mac to check live transitions on a single classic scaler.
 
 ### Direct FSR 4 discovery
@@ -312,14 +314,14 @@ detection. Recheck at launch and keep the normal renderer if unavailable.
 
 ### iOS static library
 
-The installer ships an arm64 iOS 26+ archive for direct temporal upscaling.
+FSR4Mac ships an arm64 iOS 26+ archive for direct temporal upscaling.
 An IPA builder such as NxNative can find it through
-[MetalFX Overrides](METALFX_OVERRIDES.md#optional-ios-static-libraries).
+[MFXSwitch](MFXSWITCH.md#optional-ios-static-libraries).
 The SDK contains `iOS/libfsr4.a`, `iOS/include/` and `iOS/Resources/`.
 Both Mac registration variants expose the same SDK. Hosts implement their
 own model picker and MetalFX fallback.
 
-1. Check `ios.api == "fsr4-live-v2"` in the provider manifest. Use the
+1. Check `ios.api == "fsr4-live-v2"` in the MFXSwitch provider manifest. Use the
    matching archive, headers, model list and assets from that installation.
 2. Link `ios.staticLibrary` with Foundation, Metal, libc++ and zlib. Add
    `ios.headers` to the header search paths. Preserve the adjacent
@@ -335,7 +337,7 @@ own model picker and MetalFX fallback.
 
 Include `fsr4_ios.h` in the host or its Swift bridging header. The linked
 library exposes the same ordered IDs and display names as `ios.models`.
-The launcher can build its picker before it has an asset path or Metal device.
+FSR4Mac can build its picker before it has an asset path or Metal device.
 
 ```c
 for (uint32_t i = 0; i < fsr4_ios_model_count(); ++i) {

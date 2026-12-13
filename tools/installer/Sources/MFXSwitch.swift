@@ -1,14 +1,25 @@
 import Foundation
 import Darwin
 
-struct MetalFXOverride {
-    static let id = "io.github.uzenupozitiv4ik.fsr4-native-macos"
+struct MFXSwitch {
+    private static let releaseID = "io.github.uzenupozitiv4ik.fsr4-native-macos"
+    private static let localID = releaseID + ".local"
+    private let id: String
     let support: URL
     let runtime: URL
-    var directory: URL { support.appendingPathComponent("MetalFX Overrides") }
-    var provider: URL { directory.appendingPathComponent("providers/" + Self.id) }
+    init(support: URL, runtime: URL) {
+        self.support = support
+        self.runtime = runtime
+        // Use only known registry keys. Both bundled manifests must agree on the ID.
+        let data = try? Data(contentsOf: runtime.appendingPathComponent("manifest.json"))
+        let manifest = data.flatMap { try? JSONDecoder().decode(Manifest.self, from: $0) }
+        id = manifest?.id == Self.localID ? Self.localID : Self.releaseID
+    }
+
+    var directory: URL { support.appendingPathComponent("MFXSwitch") }
+    var provider: URL { directory.appendingPathComponent("providers/" + id) }
     var selection: URL { directory.appendingPathComponent("default") }
-    private var target: String { "providers/" + Self.id }
+    private var target: String { "providers/" + id }
     private var modeFile: URL { NativeMode.file(in: support) }
     private var fm: FileManager { .default }
 
@@ -36,10 +47,12 @@ struct MetalFXOverride {
     var hasANR: Bool { fm.isReadableFile(atPath: anrDirectory.appendingPathComponent("current/manifest.json").path) }
     var registration: Entry {
         let link = entry(provider, expected: runtime, anrProvider)
-        guard case .other(let path) = link,
-              let data = try? Data(contentsOf: provider.appendingPathComponent("manifest.json")),
+        guard case .other(let path) = link else { return link }
+        var info = stat()
+        if stat(provider.path, &info) == -1 && errno == ENOENT { return .previousCopy(path) }
+        guard let data = try? Data(contentsOf: provider.appendingPathComponent("manifest.json")),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-              manifest.schemaVersion == 1, manifest.id == Self.id,
+              manifest.schemaVersion == 1, manifest.id == id,
               manifest.overrides.contains("temporal-upscaling") else { return link }
         return .previousCopy(path)
     }
@@ -54,21 +67,21 @@ struct MetalFXOverride {
     }
 
     func registerAtLaunch() throws {
-        guard registration == .missing || registration == .ours else { return }
-        try register()
+        switch registration {
+        case .blocked, .other: return
+        case .missing, .ours, .previousCopy: try register()
+        }
         if current == .missing { try makeDefault() }
     }
 
-    func register() throws { try register(replacingCopy: nil) }
-
-    private func register(replacingCopy approved: Entry?) throws {
+    func register() throws {
         let withANR = hasANR
         let folder = withANR ? anrProvider : runtime
-        guard fm.isReadableFile(atPath: folder.appendingPathComponent("libMetalFXOverride.dylib").path),
+        guard fm.isReadableFile(atPath: folder.appendingPathComponent("libMFXSwitch.dylib").path),
               fm.isReadableFile(atPath: folder.appendingPathComponent("build/runtime-msl-v1").path),
               let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-              manifest.id == Self.id, manifest.schemaVersion == 1,
+              manifest.id == id, manifest.schemaVersion == 1,
               manifest.overrides.contains("temporal-upscaling"),
               manifest.overrides.contains("frame-generation") == withANR
         else { throw CocoaError(.fileReadCorruptFile) }
@@ -78,7 +91,6 @@ struct MetalFXOverride {
             try fm.createDirectory(at: provider.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createSymbolicLink(atPath: provider.path, withDestinationPath: folder.path)
         case .ours, .previousCopy:
-            guard existing == .ours || existing == approved else { throw CocoaError(.fileWriteFileExists) }
             if entry(provider, expected: folder) == .ours { return }
             // Swap only this app's provider. Leave the user's default link intact.
             let temp = directory.appendingPathComponent("." + UUID().uuidString)
@@ -104,7 +116,7 @@ struct MetalFXOverride {
         for url in try fm.contentsOfDirectory(at: providers, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
             let id = url.lastPathComponent
             var info = stat()
-            guard id != Self.id, lstat(url.path, &info) == 0 else { continue }
+            guard id != self.id, lstat(url.path, &info) == 0 else { continue }
             let created = info.st_birthtimespec
             if let best {
                 if created.tv_sec < best.seconds { continue }
@@ -112,7 +124,7 @@ struct MetalFXOverride {
                     (created.tv_nsec == best.nanos && id >= best.id)) { continue }
             }
             let folder = url.resolvingSymlinksInPath()
-            let library = folder.appendingPathComponent("libMetalFXOverride.dylib").resolvingSymlinksInPath()
+            let library = folder.appendingPathComponent("libMFXSwitch.dylib").resolvingSymlinksInPath()
             let metadata = folder.appendingPathComponent("manifest.json")
             guard library.path.hasPrefix(folder.path + "/"), fm.isReadableFile(atPath: library.path),
                   (try? library.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -141,7 +153,7 @@ struct MetalFXOverride {
             let selected = current
             guard selected == .ours || selected == .missing || approved.map({ selected == .other($0) }) == true
             else { throw CocoaError(.fileWriteFileExists) }
-            try register(replacingCopy: existing)
+            try register()
         }
         guard registration == .ours else { throw CocoaError(.fileNoSuchFile) }
         switch current {

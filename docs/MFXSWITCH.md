@@ -1,21 +1,24 @@
-# MetalFX Overrides v1
+# MFXSwitch v1
 
-A launcher or recompiled game can discover the user's preferred MetalFX override
-without knowing which app installed it. This is a community convention implemented by FSR 4.
+MFXSwitch lets compatible apps share a default provider for MetalFX upscaling
+and frame generation. Launchers and games can discover the user's choice
+without knowing which app installed it. FSR4Mac is one implementation.
 See the [launcher and renderer examples](../README.md#integrate-with-a-launcher-or-recompiled-game).
 
 ## Discovery
 
-Use the current user's Application Support directory. A provider entry can be a
-directory or a symlink to a directory inside an installed app.
+The MFXSwitch registry lives in the current user's Application Support folder.
+Each entry in `providers/` is a directory or a symlink to a provider inside an
+installed app. Resolve `default` once and read `manifest.json` and the library
+from the same directory.
 
 ```text
-~/Library/Application Support/MetalFX Overrides/
+~/Library/Application Support/MFXSwitch/
 ├── default -> providers/io.github.uzenupozitiv4ik.fsr4-native-macos
 └── providers/
     └── io.github.uzenupozitiv4ik.fsr4-native-macos/
         ├── manifest.json
-        ├── libMetalFXOverride.dylib
+        ├── libMFXSwitch.dylib
         ├── …                            (provider-specific Mac files)
         └── iOS/                         (optional)
             ├── libfsr4.a
@@ -39,13 +42,19 @@ untrusted or incompatible, use system MetalFX. Discovery alone grants no trust.
 
 Providers coordinate through the filesystem. A provider app may register
 itself at launch and claim an absent default using exclusive link creation.
-FSR 4 does both on each normal launch, including after an earlier unregister
+FSR4Mac does both on each normal launch, including after an earlier unregister
 or clear. Discovery by hosts and background checks leave the registry unchanged.
 
-FSR 4 advertises `temporal-upscaling` until ANR is installed. Successful import
+The release pipeline uses `io.github.uzenupozitiv4ik.fsr4-native-macos` for
+FSR4Mac. Local builds from `build_app.py` or `make installer` append `.local`,
+even when given a release version. Registering a new copy updates the symlink
+for that ID, so both builds can coexist. A selected ID follows its latest
+registration.
+
+FSR4Mac advertises `temporal-upscaling` until ANR is installed. Successful import
 atomically switches its provider symlink to a second signed bundle directory
 that also advertises `frame-generation`. This reports capability regardless of
-the selected mode. The launcher rechecks setup on launch and activation.
+the selected mode. FSR4Mac rechecks setup on launch and activation.
 App updates at the same path automatically supply the new manifest and library
 through the link. Switching capabilities leaves `default` alone.
 
@@ -71,7 +80,7 @@ through the link. Switching capabilities leaves `default` alone.
 ### Selecting the next default
 
 Exclude the outgoing provider. Consider registrations with a readable v1
-manifest matching their ID and a readable `libMetalFXOverride.dylib` inside
+manifest matching their ID and a readable `libMFXSwitch.dylib` inside
 the resolved provider directory. Skip dangling links and invalid entries.
 Rank by creation time of the entry under `providers/` (macOS `lstat` and
 `st_birthtimespec`). For a symlink this measures registration time, even if the
@@ -79,9 +88,10 @@ target app is older. Break ties by ascending provider ID. Never load candidate
 libraries during selection. Each host still checks trust and compatibility
 before loading the selected library.
 
-## Manifest
+## MFXSwitch manifest
 
-The manifest for [fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)
+Each MFXSwitch provider supplies a UTF-8 `manifest.json` at its root.
+The release ID for [fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)
 uses the lowercase GitHub owner and repository name. Keep the ID stable across
 updates, installation moves and repository transfers so saved preferences survive.
 
@@ -89,8 +99,8 @@ updates, installation moves and repository transfers so saved preferences surviv
 {
   "schemaVersion": 1,
   "id": "io.github.uzenupozitiv4ik.fsr4-native-macos",
-  "name": "AMD FSR 4",
-  "version": "4.4",
+  "name": "FSR4Mac",
+  "version": "4.7",
   "kind": "manager",
   "overrides": ["temporal-upscaling", "frame-generation"],
   "ios": {
@@ -121,7 +131,7 @@ updates, installation moves and repository transfers so saved preferences surviv
 | `overrides` | Required array of features the provider may replace. Hosts ignore unknown values. |
 | `ios` | Optional iOS device SDK. Existing macOS hosts can ignore it. |
 
-A manager remains one loadable provider. For example, AMD FSR 4 lets users
+A manager remains one loadable provider. For example, FSR4Mac lets users
 select Full or Lite in its app. A host can label managers in a picker without
 implementing their settings UI. Treat missing or unknown `kind` as unspecified.
 The field confers no authority to change other registrations.
@@ -162,7 +172,7 @@ Changing the Mac default does not change an existing IPA.
 
 ## macOS loading and fallback
 
-Load `libMetalFXOverride.dylib` once in the rendering process before creating
+Load `libMFXSwitch.dylib` once in the rendering process before creating
 the first MetalFX object. The library must match the host process architecture.
 Keep it loaded for the process lifetime. Version 1 defines a single active
 provider per process.

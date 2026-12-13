@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and verify a local launcher release from a clean Git checkout."""
+"""Build and verify a local manager release from a clean Git checkout."""
 import argparse
 import hashlib
 import json
@@ -31,12 +31,12 @@ def check_payload(app, crossover, version):
     resources = app / "Contents/Resources"
     for suffix in ("", "ANR"):
         provider = resources / ("NativeRuntime" + suffix)
-        expected = installer.override_manifest(version)
+        expected = installer.mfxswitch_manifest(version, release=True)
         if suffix:
             expected["overrides"].append("frame-generation")
         if json.loads((provider / "manifest.json").read_text()) != expected:
             raise ValueError(f"Unexpected provider metadata in {provider}")
-        lib = provider / "libMetalFXOverride.dylib"
+        lib = provider / "libMFXSwitch.dylib"
         archs = subprocess.check_output(["lipo", "-archs", lib], text=True).split()
         if not {"arm64", "x86_64"}.issubset(archs):
             raise ValueError(f"Missing Mac architecture in {lib} ({archs})")
@@ -79,7 +79,7 @@ def release(version, out):
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         stage = Path(tmp)
-        app = installer.build_app(version, commit, stage)
+        app = installer.build_app(version, commit, stage, release=True)
         launcher = stage / f"FSR4-Mac-{version}.zip"
         run("ditto", "-c", "-k", "--keepParent", app, launcher)
         run("ditto", "-x", "-k", launcher, stage / "extracted")
@@ -89,7 +89,7 @@ def release(version, out):
             "--rev", commit, "--out", stage, "--prebuilt", extracted / "Contents/Resources")
         crossover = stage / f"fsr4-mac-{version}-crossover.zip"
         check_payload(extracted, crossover, version)
-        run("bash", "tests/installer/override/test.sh", extracted)
+        run("bash", "tests/installer/mfxswitch/test.sh", extracted)
         dmg = installer.build_dmg(app, version, stage)
         run("hdiutil", "verify", dmg)
         if revision() != commit:

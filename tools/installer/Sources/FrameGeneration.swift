@@ -17,7 +17,7 @@ struct FrameGenerationPicker: View {
     @State private var installed = false
     @State private var expanded = false
     @State private var hovered: FrameMode?
-    let overrides: OverrideController
+    let overrides: MFXSwitchController
     @Binding var showSetup: Bool
     let busy: Bool
     @State private var importing = false

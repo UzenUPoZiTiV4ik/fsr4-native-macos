@@ -1,21 +1,21 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 @main
 struct FSR4MacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @AppStorage("showMenuBarIcon") private var showMenuBarIcon = false
+    @Environment(\.openWindow) private var openWindow
     @State private var showANRSetup = false
     @State private var model = InstallerModel()
     @State private var plugin = NotProtonController(library: NativeLibrary())
     @State private var confirmUninstall = false
-    @State private var overrides = OverrideController()
+    private var overrides: MFXSwitchController { delegate.overrides }
 
     var body: some Scene {
+        let _ = delegate.openLauncher = openWindow
         Window("FSR4Mac", id: "main") {
             ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup, plugin: plugin)
-                .modifier(LauncherWindow(delegate: delegate))
-                .onAppear { overrides.start() }
                 .onChange(of: delegate.activity.hosts.map(\.session), initial: true) {
                     plugin.library.refreshConfirmations()
                 }
@@ -31,15 +31,21 @@ struct FSR4MacApp: App {
                 .frame(minWidth: 600, minHeight: 560)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     // Pick up CrossOver or bottles installed meanwhile.
-                    overrides.syncRegistration()
                     if !model.busy { model.refresh() }
                 }
         }
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
         .defaultSize(width: 640, height: 720)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appSettings) {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { delegate.login.enabled },
+                    set: { delegate.login.setEnabled($0) }
+                ))
+                Divider()
                 Button("Copy Steam Launch Option") { plugin.library.copySteamOption() }
                     .disabled(!plugin.library.launch.ready)
                 Button("Uninstall NotProton Plugin…") {
@@ -47,37 +53,29 @@ struct FSR4MacApp: App {
                     confirmUninstall = true
                 }
                 .disabled(!plugin.canUninstall || plugin.busy || model.busy)
-            }
-            CommandGroup(after: .toolbar) {
-                Toggle("Show FSR4Mac in Menu Bar", isOn: Binding(
-                    get: { showMenuBarIcon },
-                    set: { enabled in
-                        showMenuBarIcon = enabled
-                        delegate.updateStatusItem(enabled)
+                Divider()
+                Menu("MFXSwitch") {
+                    if overrides.isDefault {
+                        Text("FSR4Mac Is the Default")
+                    } else {
+                        Button("Make Default") {
+                            if case .other = overrides.provider.current {
+                                delegate.openLauncher?(id: "main")
+                            }
+                            overrides.makeDefault()
+                        }
+                        .disabled(!overrides.canMakeDefault)
                     }
-                ))
-            }
-            CommandMenu("MetalFX Overrides") {
-                Button("Register FSR4Mac") { overrides.perform { try overrides.provider.register() } }
-                    .disabled(overrides.registration != .missing)
-                Button("Unregister") { overrides.perform { try overrides.provider.unregister() } }
+                    Button("Unregister from MFXSwitch") {
+                        overrides.perform { try overrides.provider.unregister() }
+                    }
                     .disabled(overrides.registration != .ours)
-                Divider()
-                if overrides.canMakeDefault {
-                    Button("Make Default") { overrides.makeDefault() }
-                } else {
-                    Button("Clear Default") { overrides.perform { try overrides.provider.clearDefault() } }
-                        .disabled(overrides.registration != .ours || overrides.current != .ours)
                 }
-                Divider()
                 Button("Set Up ANR…") {
                     delegate.openLauncher?(id: "main")
                     showANRSetup = true
                 }
                 .disabled(showANRSetup || model.busy)
-                Divider()
-                Button("Show in Finder") { overrides.reveal() }
-                    .disabled(overrides.registration == .missing)
             }
             CommandGroup(replacing: .help) {
                 Link(String(localized: "FSR4Mac Guide"), destination: ContentView.guideURL)
@@ -86,12 +84,34 @@ struct FSR4MacApp: App {
     }
 }
 
-private struct LauncherWindow: ViewModifier {
-    let delegate: AppDelegate
-    @Environment(\.openWindow) private var openWindow
+@MainActor
+@Observable
+final class LoginItem {
+    private(set) var enabled = SMAppService.mainApp.status == .enabled
 
-    func body(content: Content) -> some View {
-        content.onAppear { delegate.openLauncher = openWindow }
+    func refresh() {
+        enabled = SMAppService.mainApp.status == .enabled
+    }
+
+    func setEnabled(_ value: Bool) {
+        let service = SMAppService.mainApp
+        defer { refresh() }
+        do {
+            if !value {
+                try service.unregister()
+            } else if service.status != .requiresApproval {
+                try service.register()
+            }
+            if value && service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch {
+            if value && service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else {
+                NSAlert(error: error).runModal()
+            }
+        }
     }
 }
 
@@ -105,6 +125,8 @@ final class ActivityMonitor {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var openLauncher: OpenWindowAction?
+    let login = LoginItem()
+    let overrides = MFXSwitchController()
     let activity = ActivityMonitor()
     private var installations: [UInt32: URL] = [:]
     private let scanner = GameActivityScanner()
@@ -163,17 +185,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        statusItem == nil
+        false
     }
 
-    func updateStatusItem(_ enabled: Bool) {
-        if !enabled {
-            if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
-            statusDot = nil
-            statusItem = nil
-            return
-        }
-        guard statusItem == nil else { return }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        login.refresh()
+        overrides.syncRegistration()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showLauncher()
+        return false
+    }
+
+    private func installStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = Self.menuBarIcon()
         if let button = item.button {
@@ -231,10 +256,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// (README screenshots; same option as the FSR 4 panel app).
     func applicationDidFinishLaunching(_ notification: Notification) {
         let arguments = CommandLine.arguments
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.eventID == kAEOpenApplication &&
+            event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        overrides.start()
         if !arguments.contains("--snapshot") {
+            installStatusItem()
             monitorActivity()
-            updateStatusItem(UserDefaults.standard.bool(forKey: "showMenuBarIcon"))
         }
+        if atLogin {
+            // The window normally supplies Steam metadata. Avoid scanning for DLSS at login.
+            Task {
+                let games = await Task.detached(priority: .utility) {
+                    NativeGames.notProtonGames(scanForDLSS: false)
+                }.value
+                updateGameTitles(games)
+            }
+            return
+        }
+        openLauncher?(id: "main")
         guard let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count else { return }
         let path = arguments[index + 1]
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
@@ -251,11 +291,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 @Observable
-final class OverrideController {
-    let provider = MetalFXOverride(support: .applicationSupportDirectory,
+final class MFXSwitchController {
+    let provider = MFXSwitch(support: .applicationSupportDirectory,
         runtime: Bundle.main.resourceURL!.appendingPathComponent("NativeRuntime"))
-    private(set) var registration = MetalFXOverride.Entry.missing
-    private(set) var current = MetalFXOverride.Entry.missing
+    private(set) var registration = MFXSwitch.Entry.missing
+    private(set) var current = MFXSwitch.Entry.missing
     private(set) var failure: String?
     var pending: String?
     private var started = false
@@ -266,8 +306,9 @@ final class OverrideController {
         case .missing, .ours, .previousCopy: false
         }
     }
+    var isDefault: Bool { current == .ours && registration == .ours }
     var canMakeDefault: Bool {
-        started && !conflict && current != .blocked && !(current == .ours && registration == .ours)
+        started && !conflict && current != .blocked && !isDefault
     }
 
     func start() {

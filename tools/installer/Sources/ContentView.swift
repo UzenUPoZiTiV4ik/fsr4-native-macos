@@ -5,7 +5,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var model: InstallerModel
     let activity: ActivityMonitor
-    @Bindable var overrides: OverrideController
+    @Bindable var overrides: MFXSwitchController
     @Binding var showANRSetup: Bool
     let plugin: NotProtonController
     private var library: NativeLibrary { plugin.library }
@@ -40,9 +40,9 @@ struct ContentView: View {
                 HookActivitySection(activity: activity)
                 librarySection
                 if overrides.canMakeDefault {
-                    Section("MetalFX Overrides") {
+                    Section("MFXSwitch") {
                         HStack(spacing: 12) {
-                            Text("This copy of FSR4Mac isn’t your default MetalFX override. Would you like to make it the default?")
+                            Text("Make FSR4Mac your default MFXSwitch provider?")
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
                             Button("Make Default") { overrides.makeDefault() }
@@ -50,7 +50,7 @@ struct ContentView: View {
                         }
                     }
                 } else if overrides.conflict {
-                    Section("MetalFX Overrides") {
+                    Section("MFXSwitch") {
                         Text("Another entry uses the FSR4Mac provider ID. Check the registration in Finder.")
                         Button("Show in Finder") { overrides.reveal() }
                     }
@@ -62,7 +62,7 @@ struct ContentView: View {
             }
             .formStyle(.grouped)
         }
-        .alert("Make FSR4Mac the default?", isPresented: Binding(get: { overrides.pending != nil }, set: { if !$0 { overrides.pending = nil } }), presenting: overrides.pending) { path in
+        .alert("Make FSR4Mac your default MFXSwitch provider?", isPresented: Binding(get: { overrides.pending != nil }, set: { if !$0 { overrides.pending = nil } }), presenting: overrides.pending) { path in
             Button("Make Default") { overrides.makeDefault(replacing: path) }
             Button("Cancel", role: .cancel) {}
         } message: { path in
@@ -738,7 +738,7 @@ private struct SigningHelp: View {
         return [
             String(localized: "Check the installed game for FSR 4 compatibility. Leave the original app untouched."),
             game.executable.path,
-            String(localized: "1. Check whether you have permission to modify a local test copy. Inspect the app’s signature and entitlements. The launcher found these missing exceptions:"),
+            String(localized: "1. Check whether you have permission to modify a local test copy. Inspect the app’s signature and entitlements. FSR4Mac found these missing exceptions:"),
             keys,
             String(localized: "2. A separate test copy may be possible without source code. If the game requires the publisher’s signature or restricted entitlements you cannot retain, request a compatible build from the publisher."),
             String(localized: "3. If authorized, prepare a separately signed test copy. Keep Hardened Runtime enabled and limit any exceptions to those listed above. These exceptions allow external code to load."),

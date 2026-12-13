@@ -43,7 +43,7 @@ struct NotProtonPlugin: Sendable {
         [NOTPROTON_FSR4_MAC]
         name = FSR 4 for Mac
         label = FSR 4
-        description = Replace MetalFX Temporal with \(legacy ? "FSR 4 " + launch.mode.rawValue : "the selected launcher mode"). Enable DLSS in supported games.
+        description = Replace MetalFX Temporal with \(legacy ? "FSR 4 " + launch.mode.rawValue : "the mode selected in FSR4Mac"). Enable DLSS in supported games.
         inject = 1
         requires = \(relative)/libfsr4hook.dylib
         """
@@ -58,7 +58,12 @@ struct NotProtonPlugin: Sendable {
         guard fm.fileExists(atPath: config.path) else { return hasRoot ? .repair : .absent }
         guard let bytes = try? Data(contentsOf: config) else { return .conflict }
         if bytes != configuration {
-            if bytes == configuration(legacy: false) { return .repair }
+            for grouped in [true, false] {
+                let current = configuration(legacy: false, grouped: grouped)
+                let previous = String(decoding: current, as: UTF8.self)
+                    .replacingOccurrences(of: "the mode selected in FSR4Mac", with: "the selected launcher mode")
+                if bytes == current || bytes == Data(previous.utf8) { return .repair }
+            }
             // Recognize older managed files for explicit update or removal.
             for mode in [NativeMode.full, .lite] {
                 let candidate = NativeLaunch(contents: launch.contents, mode: mode)
@@ -71,7 +76,7 @@ struct NotProtonPlugin: Sendable {
         guard owned, fm.isReadableFile(atPath: root.appendingPathComponent("libfsr4hook.dylib").path),
               fm.fileExists(atPath: root.appendingPathComponent("build/runtime-msl-v1").path)
         else { return .repair }
-        // A launcher update can replace the hook without changing the Steam config.
+        // An FSR4Mac update can replace the hook without changing the Steam config.
         for file in ["libfsr4hook.dylib", "build/anr_helpers.metal"] {
             let bundled = launch.root.appendingPathComponent(file)
             if fm.fileExists(atPath: bundled.path),

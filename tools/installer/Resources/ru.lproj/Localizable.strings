@@ -15,7 +15,6 @@
 "Dismiss" = "Закрыть";
 "Download" = "Скачать";
 "FSR4Mac Guide" = "Инструкция FSR4Mac";
-"FSR 4 is installed in “%@”" = "FSR 4 установлен в «%@»";
 "FSR 4 is removed from “%@”" = "FSR 4 удалён из «%@»";
 "FSR 4 not installed" = "FSR 4 не установлен";
 "Game Log" = "Лог игры";
@@ -52,7 +51,6 @@
 "See the log for details." = "Подробности в логе.";
 "Show Files" = "Показать файлы";
 "Show the FSR 4 panel next to the game" = "Показывать панель FSR 4 рядом с игрой";
-"Start the game in CrossOver and select DLSS in its graphics settings." = "Запустите игру в CrossOver и выберите DLSS в настройках графики.";
 "Switch modes and sharpness while playing, no restart needed." = "Режим и резкость меняются прямо в игре, без перезапуска.";
 "Testing the hook…" = "Проверка хука…";
 "The bottle goes back to CrossOver's own D3DMetal. Games and saves are not touched." = "Бутылка вернётся к собственному D3DMetal из CrossOver. Игры и сохранения не затрагиваются.";
@@ -94,15 +92,13 @@
 "Uninstall" = "Удалить";
 "Update Plugin" = "Обновить плагин";
 "Another entry uses the FSR4Mac provider ID. Check the registration in Finder." = "Идентификатор FSR4Mac уже занят. Проверьте регистрацию в Finder.";
-"Clear Default" = "Сбросить выбор";
+"FSR4Mac Is the Default" = "FSR4Mac используется по умолчанию";
 "Make Default" = "По умолчанию";
-"Make FSR4Mac the default?" = "Выбрать FSR4Mac по умолчанию?";
-"MetalFX Overrides" = "Замены MetalFX";
-"Register FSR4Mac" = "Зарегистрировать FSR4Mac";
+"MFXSwitch" = "MFXSwitch";
 "Replace the current default (%@) for compatible apps? The previous provider will stay installed." = "Изменить выбор по умолчанию (%@) для совместимых приложений? Предыдущий модуль останется установленным.";
 "Show in Finder" = "Показать в Finder";
 "The default path is occupied by a file or folder. It will be left alone." = "Путь по умолчанию занят файлом или папкой. Изменения не внесены.";
-"Unregister" = "Отменить регистрацию";
+"Unregister from MFXSwitch" = "Отменить регистрацию в MFXSwitch";
 "Add" = "Добавить";
 "Games and bottles" = "Игры и бутылки";
 "In the game’s graphics settings, select **MetalFX Temporal** for native Mac games or **DLSS Super Resolution** for Windows games. Your compatibility tool must translate DLSS to MetalFX." = "В настройках графики игры выберите **MetalFX Temporal** для игр под macOS или **DLSS Super Resolution** для игр под Windows. Средство совместимости должно преобразовывать вызовы DLSS в MetalFX.";
@@ -143,11 +139,11 @@
 "Recommended Upscalers" = "Рекомендуемые алгоритмы";
 "Setup" = "Настроить";
 "Get NotProton" = "Скачать NotProton";
-"Show FSR4Mac in Menu Bar" = "Показывать FSR4Mac в строке меню";
+"Launch at Login" = "Запускать при входе в систему";
 "Developer instructions" = "Инструкции для разработчика";
 "This game’s signing settings prevent FSR 4 from loading. A developer or coding agent can try to follow the instructions below to create a compatible build." = "Параметры подписи игры блокируют загрузку FSR 4. Разработчик или ИИ-агент может попробовать подготовить совместимую сборку по инструкции ниже.";
 "Check the installed game for FSR 4 compatibility. Leave the original app untouched." = "Проверьте совместимость установленной игры с FSR 4. Не изменяйте исходное приложение.";
-"1. Check whether you have permission to modify a local test copy. Inspect the app’s signature and entitlements. The launcher found these missing exceptions:" = "1. Убедитесь, что у вас есть разрешение на изменение локальной тестовой копии. Проверьте подпись и права приложения. Не хватает следующих исключений:";
+"1. Check whether you have permission to modify a local test copy. Inspect the app’s signature and entitlements. FSR4Mac found these missing exceptions:" = "1. Убедитесь, что у вас есть разрешение на изменение локальной тестовой копии. Проверьте подпись и права приложения. Не хватает следующих исключений:";
 "2. A separate test copy may be possible without source code. If the game requires the publisher’s signature or restricted entitlements you cannot retain, request a compatible build from the publisher." = "2. Иногда тестовую копию можно подготовить без исходного кода. Если игре нужна подпись издателя или права, которые невозможно сохранить, запросите совместимую сборку у издателя.";
 "3. If authorized, prepare a separately signed test copy. Keep Hardened Runtime enabled and limit any exceptions to those listed above. These exceptions allow external code to load." = "3. Если у вас есть разрешение, подготовьте отдельно подписанную тестовую копию. Оставьте Hardened Runtime включённым и ограничьтесь указанными выше исключениями. Они позволяют загружать внешний код.";
 "4. Verify the copy’s signature and entitlements. Choose Add → Add Game… in FSR4Mac, select the copy, then launch it. Enable MetalFX Temporal in the game and check the log for an FSR 4 frame." = "4. Проверьте подпись и права копии. В FSR4Mac выберите «Добавить → Добавить игру…», укажите копию и запустите её. Включите MetalFX Temporal в игре и проверьте в журнале, что FSR 4 обработал кадр.";
@@ -176,7 +172,7 @@
 "Loaded, but upscaling is not active. Make sure MetalFX is selected as the upscaler." = "Библиотека загружена, но масштабирование не активно. Убедитесь, что для масштабирования выбран MetalFX.";
 "Loaded, active %@." = "Библиотека загружена. Последняя активность — %@.";
 "Upscaler %@ ms" = "Масштабирование %@ мс";
-"This copy of FSR4Mac isn’t your default MetalFX override. Would you like to make it the default?" = "Эта копия FSR4Mac не используется по умолчанию для MetalFX. Сделать её вариантом по умолчанию?";
+"Make FSR4Mac your default MFXSwitch provider?" = "Сделать FSR4Mac поставщиком по умолчанию в MFXSwitch?";
 "Install the FSR 4 plugin once, then enable it separately for each game in Steam." = "Установите плагин FSR 4 один раз, затем включите его отдельно для каждой игры в Steam.";
 "Enable FSR 4 in Steam" = "Включите FSR 4 в Steam";
 "In your Steam Library, right-click %@ and choose **Properties**." = "В библиотеке Steam нажмите правой кнопкой на %@ и выберите **Свойства**.";

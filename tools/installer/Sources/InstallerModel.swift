@@ -18,7 +18,7 @@ final class InstallerModel {
     private(set) var bottles: [Bottle] = []
     private(set) var checking = false
     var selectedID: String? = nil
-    var panel = true
+    var panel = false
 
     /// Title of the running action and its current step; nil when idle.
     private(set) var activity: String? = nil
@@ -81,8 +81,7 @@ final class InstallerModel {
 
     /// Shows the selected bottle's panel setting.
     func syncOptions() {
-        guard let bottle = selected, bottle.installed else { return }
-        panel = bottle.panel
+        panel = selected.map { $0.installed && $0.panel } ?? false
     }
 
     func ownsInstall(_ bottle: Bottle) -> Bool {
@@ -112,13 +111,7 @@ final class InstallerModel {
     private func installChecked(_ bottle: Bottle) {
         guard let app = requirements.first?.location else { return }
         runInstaller(String(localized: "Installing into “\(bottle.name)”"), bottle, .install(app: app, panel: panel)) { [weak self] ok in
-            guard let self else { return }
-            if ok {
-                self.banner = Banner(style: .success, title: String(localized: "FSR 4 is installed in “\(bottle.name)”"),
-                                     message: String(localized: "Start the game in CrossOver and select DLSS in its graphics settings."))
-            } else {
-                self.reportFailure(String(localized: "Installation failed"))
-            }
+            if !ok { self?.reportFailure(String(localized: "Installation failed")) }
         }
     }
 

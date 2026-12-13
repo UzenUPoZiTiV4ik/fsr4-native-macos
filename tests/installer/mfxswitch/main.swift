@@ -1,11 +1,11 @@
-// Run tests/installer/override/test.sh with the path to a built installer app.
+// Run tests/installer/mfxswitch/test.sh with the path to a built installer app.
 import Foundation
 import MetalFX
 import Darwin
 
 let home = URL(fileURLWithPath: CommandLine.arguments[1])
 let root = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath()
-let provider = MetalFXOverride(support: home.appendingPathComponent("Library/Application Support"), runtime: root)
+let provider = MFXSwitch(support: home.appendingPathComponent("Library/Application Support"), runtime: root)
 let mode = NativeMode(rawValue: CommandLine.arguments[3])!
 precondition(URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path == home.resolvingSymlinksInPath().path, "Home mismatch: \(NSHomeDirectory()) vs \(home.path)")
 precondition(getenv("FSR4_ROOT") == nil)
@@ -47,7 +47,7 @@ let updated = try JSONSerialization.jsonObject(with: Data(contentsOf: metadata))
 precondition(updated["overrides"] as? [String] == (withFG ? ["temporal-upscaling", "frame-generation"] : ["temporal-upscaling"]))
 precondition(provider.current == .ours && provider.registration == .ours)
 try provider.setMode(mode)
-let lib = provider.selection.appendingPathComponent("libMetalFXOverride.dylib")
+let lib = provider.selection.appendingPathComponent("libMFXSwitch.dylib")
 let factory = class_getInstanceMethod(MTLFXTemporalScalerDescriptor.self, NSSelectorFromString("newTemporalScalerWithDevice:"))!
 let original = method_getImplementation(factory)
 guard let handle = dlopen(lib.path, RTLD_NOW | RTLD_LOCAL) else { fatalError(String(cString: dlerror())) }
@@ -73,4 +73,4 @@ if let profile = mode.profile {
     precondition(getenv("FSR4_PROFILE") == nil)
 }
 try provider.unregister()
-print("MetalFX Overrides: \(mode.rawValue) passed")
+print("MFXSwitch: \(mode.rawValue) passed")

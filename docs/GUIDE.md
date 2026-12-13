@@ -138,7 +138,7 @@ python3 tools/crossover/crossover_fsr4.py restore --bottle "/path/to/cxbottle.co
 - Установка не удалась: откройте раздел **Лог** и нажмите **Скопировать лог**,
   приложите его к issue на GitHub.
 - `cannot write …/D3DMetal.framework/Versions/A`: разрешите **Терминал** или
-  **FSR 4 Installer** в **Системные настройки → Конфиденциальность и
+  **FSR4Mac** в **Системные настройки → Конфиденциальность и
   безопасность → App Management**, закройте CrossOver и повторите.
 - Лог игры: `dist/crossover/hook.log` (в приложении кнопка **Лог игры**).
 - Шлейфы при движении: нажмите в панели **Record diagnostics**, подвигайте

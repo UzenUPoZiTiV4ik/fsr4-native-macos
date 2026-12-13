@@ -608,7 +608,7 @@ def require_writable(directory: Path):
         raise SystemExit(
             f"cannot write {directory}: {error}\n"
             "macOS may be blocking changes to CrossOver.app (App Management). "
-            "Allow Terminal or FSR 4 Installer in System Settings > Privacy & Security > "
+            "Allow Terminal or FSR4Mac in System Settings > Privacy & Security > "
             "App Management, quit CrossOver, and try again.") from error
     finally:
         remove_file(probe)
@@ -1156,7 +1156,7 @@ def main():
     i.add_argument("--frame-generation", choices=("metalfx", "anr", "anr3x"), default="metalfx",
                    help="replace MetalFX FG used for DLSS FG with experimental ANR (2x: anr, 3x: anr3x)")
     i.add_argument("--anr-runtime", default="", help="prepared ANR Metal runtime or resolution-profile directory")
-    i.add_argument("--global-mode", action="store_true", help="resolve the launcher mode at game startup")
+    i.add_argument("--global-mode", action="store_true", help="resolve the global upscaling mode at game startup")
     i.add_argument("--panel", action="store_true",
                    help="also set FSR4_PANEL=1 in the bottle (status/sharpness panel)")
     i.set_defaults(func=cmd_install)

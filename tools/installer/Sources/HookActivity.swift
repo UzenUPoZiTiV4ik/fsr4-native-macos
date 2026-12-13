@@ -75,6 +75,7 @@ struct HookActivity: Identifiable, Equatable, Sendable {
     // A successful frame always takes precedence over executable-name heuristics.
     private static let helpers: Set<String> = [
         "steam.exe", "steamwebhelper.exe", "steamservice.exe", "services.exe",
+        "gameoverlayui.exe", "gameoverlayui64.exe",
         "winedevice.exe", "explorer.exe", "plugplay.exe", "svchost.exe",
         "rpcss.exe", "wineboot.exe", "winemenubuilder.exe", "conhost.exe",
         "wineserver", "wineserver64", "crashreportclient.exe", "crashpad_handler.exe", "werfault.exe"

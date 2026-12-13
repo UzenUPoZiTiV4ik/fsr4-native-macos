@@ -135,6 +135,23 @@ do {
     let directory = scratch.appendingPathComponent("read-only/Versions/A")
     try fm.createDirectory(at: directory, withIntermediateDirectories: true)
     try FrameworkAccessError.check(directory)
+    let denied = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+    for failure in [CocoaError(.fileWriteNoPermission) as NSError, CocoaError(.fileReadNoPermission) as NSError,
+                    denied, NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))])] {
+        do {
+            try FrameworkAccessError.withGuidance(in: directory) { throw failure }
+            check(false, "framework write failure ignored")
+        } catch let denial as FrameworkAccessError {
+            check(denial.directory == directory, "late permission error shows App Management guidance")
+        }
+    }
+    do {
+        try FrameworkAccessError.withGuidance(in: directory) { throw CocoaError(.fileWriteOutOfSpace) }
+        check(false, "framework disk error ignored")
+    } catch let error as CocoaError {
+        check(error.code == .fileWriteOutOfSpace, "disk error preserved")
+    }
     let files = try fm.contentsOfDirectory(atPath: directory.path)
     check(files.isEmpty, "framework permission check leaves no files")
     if geteuid() != 0 {
@@ -354,6 +371,8 @@ do {
           config.contains("FSR4_REPLACE=1") && config.contains("FSR4_GLOBAL_MODE=1") && !config.contains("FSR4_PROFILE=") &&
           !config.contains("DYLD_") && !config.contains(contents.path), "standalone plugin")
     check(config.contains("group = FSR4Mac\n") && config.contains("label = FSR 4\n"), "branded Steam section")
+    write(config.replacingOccurrences(of: "the mode selected in FSR4Mac", with: "the selected launcher mode"), full.config)
+    check(full.state == .repair, "recognize earlier Steam description")
     write(config.replacingOccurrences(of: "group = FSR4Mac\n", with: ""), full.config)
     check(full.state == .repair, "recognize the previous ungrouped plugin")
     try full.install()
@@ -421,6 +440,15 @@ do {
     func process(_ name: String, _ pid: pid_t, age: UInt64? = nil, app: UInt32 = 1903340) -> HookActivity {
         HookActivity(id: pid, name: name, secondsSinceFrame: age, metrics: nil,
                      fallback: false, steamID: app, steamRoute: .notProton)
+    }
+    for name in ["GameOverlayUI.exe", "gameoverlayui64.exe"] {
+        func overlay(age: UInt64?) -> HookActivity {
+            HookActivity(id: 15, name: name, secondsSinceFrame: age, metrics: nil,
+                         fallback: false, steamID: 0, steamRoute: nil)
+        }
+        let active = overlay(age: 0)
+        check(HookActivity.gameHosts([overlay(age: nil)]) { _ in true }.isEmpty, "hide idle CrossOver overlay")
+        check(HookActivity.gameHosts([active]) { _ in false } == [active], "show rendering CrossOver overlay")
     }
     let helpers = ["Steam.exe", "services.exe", "winedevice.exe", "explorer.exe", "plugplay.exe",
                    "svchost.exe", "winedevice.exe", "rpcss.exe", "Expedition33_Steam.exe"]
@@ -546,30 +574,47 @@ do {
     check(state(12_000_000_002) == nil && !exists(file), "stale hook record removed")
 } catch { check(false, "hook activity: \(error)") }
 
-// MARK: Shared MetalFX Overrides directory
+// MARK: Shared MFXSwitch directory
 do {
     let support = scratch.appendingPathComponent("Overrides Test/Application Support")
     let runtime = scratch.appendingPathComponent("Installed App/NativeRuntime")
-    let fsr = MetalFXOverride(support: support, runtime: runtime)
+    let fsr = MFXSwitch(support: support, runtime: runtime)
     let fm = FileManager.default
+    check(fsr.directory.path == support.appendingPathComponent("MFXSwitch").path, "MFXSwitch registry path")
     check((try? fsr.register()) == nil, "reject missing provider")
     write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos","name":"FSR","overrides":["temporal-upscaling"]}"#,
           runtime.appendingPathComponent("manifest.json"))
-    write("library", runtime.appendingPathComponent("libMetalFXOverride.dylib"))
+    write("library", runtime.appendingPathComponent("libMFXSwitch.dylib"))
     write("", runtime.appendingPathComponent("build/runtime-msl-v1"))
     try fsr.registerAtLaunch()
     try fsr.registerAtLaunch()
     check(fsr.registration == .ours && fsr.current == .ours, "launch claims empty default once")
-    let updated = MetalFXOverride(support: support, runtime: scratch.appendingPathComponent("Update/NativeRuntime"))
+    let updated = MFXSwitch(support: support, runtime: scratch.appendingPathComponent("Update/NativeRuntime"))
     try fm.createDirectory(at: updated.runtime.deletingLastPathComponent(), withIntermediateDirectories: true)
     try fm.copyItem(at: runtime, to: updated.runtime)
     try updated.registerAtLaunch()
-    check(updated.registration == .previousCopy(runtime.path) && (try? updated.register()) == nil,
-          "do not silently replace another copy at startup")
-    try updated.makeDefault()
     check(updated.registration == .ours && updated.current == .ours &&
           updated.selection.resolvingSymlinksInPath() == updated.runtime.resolvingSymlinksInPath(),
-          "Make Default switches the registered app behind the same default link")
+          "launch replaces a previous copy under the same ID")
+    try fsr.register()
+    check(fsr.registration == .ours && fsr.current == .ours, "explicit registration replaces by ID")
+    let dev = scratch.appendingPathComponent("Local/NativeRuntime")
+    try fm.createDirectory(at: dev.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.copyItem(at: runtime, to: dev)
+    write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos.local","name":"FSR","overrides":["temporal-upscaling"]}"#,
+          dev.appendingPathComponent("manifest.json"))
+    let local = MFXSwitch(support: support, runtime: dev)
+    try local.registerAtLaunch()
+    check(local.provider.path == fsr.provider.path + ".local" && local.registration == .ours &&
+          fsr.registration == .ours && fsr.current == .ours, "local preserves the release default")
+    try local.makeDefault(replacing: "providers/" + fsr.provider.lastPathComponent)
+    try updated.registerAtLaunch()
+    check(local.current == .ours && updated.registration == .ours, "release update preserves local default")
+    try updated.unregister()
+    try local.unregister()
+    try fm.createSymbolicLink(at: fsr.provider, withDestinationURL: scratch.appendingPathComponent("Deleted App"))
+    try updated.registerAtLaunch()
+    check(updated.registration == .ours && updated.current == .ours, "repair stale provider by ID")
     try updated.unregister()
     try fsr.register()
     try fsr.register()
@@ -634,10 +679,10 @@ do {
     let older = providers.appendingPathComponent("org.example.older")
     write(#"{"schemaVersion":1,"id":"org.example.newer","kind":"model","name":"Model","overrides":["temporal-upscaling"]}"#,
           linked.appendingPathComponent("manifest.json"))
-    write("library", linked.appendingPathComponent("libMetalFXOverride.dylib"))
+    write("library", linked.appendingPathComponent("libMFXSwitch.dylib"))
     write(#"{"schemaVersion":1,"id":"org.example.older","name":"Older","overrides":["frame-generation"]}"#,
           older.appendingPathComponent("manifest.json"))
-    write("library", older.appendingPathComponent("libMetalFXOverride.dylib"))
+    write("library", older.appendingPathComponent("libMFXSwitch.dylib"))
     usleep(20_000)
     let newer = providers.appendingPathComponent("org.example.newer")
     try fm.createSymbolicLink(at: newer, withDestinationURL: linked)
@@ -668,7 +713,7 @@ do {
           fm.fileExists(atPath: fsr.provider.path) && fm.fileExists(atPath: fsr.selection.path),
           "no changes to unrelated files")
 } catch {
-    check(false, "MetalFX Overrides lifecycle: \(error)")
+    check(false, "MFXSwitch lifecycle: \(error)")
 }
 
 // MARK: End to end (opt-in, a few minutes)
@@ -692,11 +737,14 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         wait(60) { !model.checking }
         model.selectedID = model.bottles.first { $0.name == "E2E Bottle" }?.id
         check(model.canInstall, "can install: requirements \(model.requirementsMet)")
-        model.panel = false
+        check(!model.panel, "panel defaults off")
+        model.panel = true
+        model.syncOptions()
+        check(!model.panel, "new bottle does not inherit another bottle's panel")
         model.install()
         var steps = Set<String>()
         wait(120) { if !model.step.isEmpty { steps.insert(model.step) }; return !model.busy }
-        check(model.banner?.style == .success, "install: \(String(describing: model.banner))\n\(model.log.suffix(2000))")
+        check(model.banner == nil, "install: \(String(describing: model.banner))\n\(model.log.suffix(2000))")
         check(model.log.contains("dlopen_test") == SystemCheck.canLoadIntelCode(), "optional Intel probe")
         print("  steps: \(steps.sorted())")
         let installed = Bottles.list(in: bottles).first { $0.name == "E2E Bottle" }

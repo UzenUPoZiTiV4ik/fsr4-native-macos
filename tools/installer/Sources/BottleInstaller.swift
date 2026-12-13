@@ -16,6 +16,24 @@ struct FrameworkAccessError: LocalizedError {
         "Cannot write to \(directory.path) (\(reason)). Check Privacy & Security → App Management for the app running the installer."
     }
 
+    // A successful probe doesn't guarantee macOS will allow the actual copy or swap.
+    static func withGuidance(in directory: URL, _ operation: () throws -> Void) throws {
+        do {
+            try operation()
+        } catch {
+            var cause: NSError? = error as NSError
+            while let current = cause {
+                if (current.domain == NSCocoaErrorDomain &&
+                    [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(current.code)) ||
+                   (current.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(current.code)) {
+                    throw FrameworkAccessError(directory: directory, reason: error.localizedDescription)
+                }
+                cause = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+            throw error
+        }
+    }
+
     static func check(_ directory: URL) throws {
         // File mode bits cannot tell us whether App Management permits a write.
         // Use an exclusive, empty file in the exact directory we will modify.
@@ -29,7 +47,7 @@ struct FrameworkAccessError: LocalizedError {
             throw InstallFailure("Cannot write to \(directory.path) (\(String(cString: strerror(code)))).")
         }
         defer { close(descriptor) }
-        try FileManager.default.removeItem(at: file)
+        try withGuidance(in: directory) { try FileManager.default.removeItem(at: file) }
     }
 }
 
@@ -46,10 +64,8 @@ private final class Changes {
     }
 
     func replaceFrameworkFile(_ destination: URL, with source: URL?) throws {
-        do {
+        try FrameworkAccessError.withGuidance(in: destination.deletingLastPathComponent()) {
             try replace(destination, with: source)
-        } catch let error as CocoaError where error.code == .fileWriteNoPermission {
-            throw FrameworkAccessError(directory: destination.deletingLastPathComponent(), reason: error.localizedDescription)
         }
     }
 
@@ -67,8 +83,10 @@ private final class Changes {
         let exists = fm.fileExists(atPath: destination.path)
         if exists && source != nil {
             guard renamex_np(temp.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+                let code = errno
                 try? fm.removeItem(at: temp)
-                throw InstallFailure("Could not replace \(destination.path). Check App Management permissions.")
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                              userInfo: [NSLocalizedDescriptionKey: "Could not replace \(destination.path) (\(String(cString: strerror(code))))."])
             }
             undo.append {
                 if renamex_np(temp.path, destination.path, UInt32(RENAME_SWAP)) != 0 {

@@ -1,6 +1,6 @@
 # Build the ANR frame generation runtime
 
-The FSR 4 launcher imports a finished FG-V.B20 runtime folder. Build it once
+FSR4Mac imports a finished FG-V.B20 runtime folder. Build it once
 on a Mac, then import the entire folder. Only the build step needs developer
 tools. Keep the generated model files and shaders local.
 
@@ -54,11 +54,11 @@ open -R out/anr_runtime_v20
 
 ## 4. Import into FSR 4
 
-1. Choose **MetalFX Overrides → Set Up ANR… → Import Runtime Folder…**.
-2. Select **anr_runtime_v20** itself. The launcher looks for manifest.json
+1. Choose **FSR4Mac → Set Up ANR… → Import Runtime Folder…**.
+2. Select **anr_runtime_v20** itself. FSR4Mac looks for manifest.json
    directly inside the selected folder, validates the files and saves a
    local copy under `~/Library/Application Support/fsr4-native-macos/ANR`.
-   The launcher no longer needs the output folder after import.
+   FSR4Mac no longer needs the output folder after import.
 3. Choose ANR 2× or experimental ANR 3× under Frame Generation. Restart the
    game and enable frame generation in its graphics settings.
 

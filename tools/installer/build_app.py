@@ -120,11 +120,11 @@ def macro_plugin_args() -> list:
     return ["-plugin-path", str(plugins)] if plugins.is_dir() else []
 
 
-def override_manifest(version: str):
+def mfxswitch_manifest(version: str, *, release: bool = False):
     # Paths are relative to the registered provider, independent of the Mac app.
     return {
         "schemaVersion": 1,
-        "id": "io.github.uzenupozitiv4ik.fsr4-native-macos",
+        "id": "io.github.uzenupozitiv4ik.fsr4-native-macos" + ("" if release else ".local"),
         "name": APP_NAME,
         "version": version.lstrip("v"),
         "kind": "manager",
@@ -147,17 +147,17 @@ def override_manifest(version: str):
     }
 
 
-def package_override(runtime: Path, version: str):
-    manifest = override_manifest(version)
+def package_mfxswitch(runtime: Path, version: str, *, release: bool = False):
+    manifest = mfxswitch_manifest(version, release=release)
     (runtime / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (runtime / "libMetalFXOverride.dylib").symlink_to("libfsr4hook.dylib")
+    (runtime / "libMFXSwitch.dylib").symlink_to("libfsr4hook.dylib")
 
     # Hosts require a local library in each provider. Share the larger shader assets.
     anr = runtime.with_name(runtime.name + "ANR")
     anr.mkdir()
     manifest["overrides"].append("frame-generation")
     (anr / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    shutil.copy2(runtime / "libfsr4hook.dylib", anr / "libMetalFXOverride.dylib")
+    shutil.copy2(runtime / "libfsr4hook.dylib", anr / "libMFXSwitch.dylib")
     for folder in ("build", "src", "third_party", "iOS"):
         (anr / folder).symlink_to(Path("..") / runtime.name / folder)
 
@@ -184,9 +184,9 @@ def build_native(contents: Path, version: str):
          "--presets", "normal", "ultraperformance", "--variants", *variants])
 
 
-def build_app(version: str, rev: str, out: Path) -> Path:
+def build_app(version: str, rev: str, out: Path, *, release: bool = False) -> Path:
     if rev != "HEAD" and subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != rev:
-        raise ValueError("Check out the requested revision before building the launcher")
+        raise ValueError("Check out the requested revision before building the manager")
     app = out / f"{APP_NAME}.app"
     if app.exists():
         shutil.rmtree(app)
@@ -204,7 +204,7 @@ def build_app(version: str, rev: str, out: Path) -> Path:
         build_crossover(resources, Path(scratch))
     run([sys.executable, ROOT / "tools/native/build_ios.py", resources / "NativeRuntime/iOS",
          "--runtime", resources / "NativeRuntime"])
-    package_override(resources / "NativeRuntime", version)
+    package_mfxswitch(resources / "NativeRuntime", version, release=release)
     package_anr(resources)
     # Ad-hoc signature: required to run on Apple Silicon. Not notarized.
     run(["codesign", "--force", "--sign", "-", "--timestamp=none", app])
