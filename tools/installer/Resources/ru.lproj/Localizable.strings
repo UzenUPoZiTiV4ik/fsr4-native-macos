@@ -137,6 +137,7 @@
 "Mac · Steam" = "Mac · Steam";
 "No matches. Add a game or bottle, or show all candidates." = "Ничего не найдено. Добавьте игру или бутылку либо покажите все варианты.";
 "DLSS detected" = "Обнаружен DLSS";
+"FSR4Mac didn’t detect DLSS Super Resolution. You can continue setup, but upscaling requires a DLSS option in the game’s graphics settings." = "FSR4Mac не обнаружил DLSS Super Resolution. Вы можете продолжить настройку, но для масштабирования нужно выбрать DLSS в настройках графики игры.";
 "No upscaler detected" = "Апскейлер не обнаружен";
 "NotProton · Steam" = "NotProton · Steam";
 "All" = "Все";

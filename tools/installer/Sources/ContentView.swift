@@ -225,6 +225,13 @@ struct ContentView: View {
         Text(verbatim: "·").accessibilityHidden(true)
     }
 
+    private func warningField(_ title: LocalizedStringKey) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+            Text(title).foregroundStyle(colorScheme == .dark ? Color.yellow : Color(red: 0.49, green: 0.36, blue: 0))
+        }
+    }
+
     private func itemLabel(_ item: LibraryItem) -> some View {
         HStack(spacing: 12) {
             switch item {
@@ -248,12 +255,7 @@ struct ContentView: View {
                             fieldSeparator
                             switch game.signing {
                             case .blocked(let hardened, _):
-                                HStack(spacing: 3) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.yellow)
-                                    Text(hardened ? "Hardened Runtime" : "Library Validation")
-                                        .foregroundStyle(colorScheme == .dark ? Color.yellow : Color(red: 0.49, green: 0.36, blue: 0))
-                                }
+                                warningField(hardened ? "Hardened Runtime" : "Library Validation")
                             case .unknown: Text("Signing unknown")
                             case .ordinary, .hardenedWithExceptions: EmptyView()
                             }
@@ -261,7 +263,8 @@ struct ContentView: View {
                     case .notProton(let game):
                         Text("NotProton · Steam")
                         fieldSeparator
-                        Text(game.dlssDetected ? "DLSS detected" : "No upscaler detected")
+                        if game.dlssDetected { Text("DLSS detected") }
+                        else { warningField("No upscaler detected") }
                     case .bottle(let bottle):
                         Text("CrossOver bottle")
                         fieldSeparator
@@ -318,7 +321,8 @@ struct ContentView: View {
         switch item {
         case .mac: 310
         case .bottle: 520
-        case .notProton: plugin.supported && plugin.state == .installed ? 310 : 450
+        case .notProton(let game):
+            (plugin.supported && plugin.state == .installed ? 310 : 450) + (game.dlssDetected ? 0 : 96)
         }
     }
 

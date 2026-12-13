@@ -76,6 +76,15 @@ struct NotProtonSection: View {
 
     var body: some View {
         if let game {
+            if !game.dlssDetected {
+                Section {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                        Text("FSR4Mac didn’t detect DLSS Super Resolution. You can continue setup, but upscaling requires a DLSS option in the game’s graphics settings.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             if !plugin.supported || plugin.state != .installed {
                 Section("NotProton") {
                     if plugin.supported && plugin.state != .conflict {
