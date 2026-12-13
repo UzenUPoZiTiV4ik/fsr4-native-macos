@@ -363,12 +363,10 @@ do {
           "NotProton games use the Steam client")
     write(#""CompatToolMapping" { "789" { "name" "notproton_fex" } "123" { "name" "other" } }"#, config)
     check(NativeGames.notProtonGames(steam).map(\.id) == ["789"], "include Windows NotProton only")
-    write(#""CompatToolMapping" { "789" { "name" "bridgeplay-proton-winecx-11.17" } "123" { "name" "bridgeplayer" } }"#, config)
-    let alternate = NativeGames.notProtonGames(steam)
-    check(alternate.count == 1 && alternate.first?.launchURL?.absoluteString == "steam://rungameid/789",
-          "recognize versioned NotProton alias without matching unrelated tools")
-    check(NativeGames.isNotProtonTool("BridgePlay") && NativeGames.isNotProtonTool("bridgeplay_fex"),
-          "recognize bare and underscore aliases")
+    write(#""CompatToolMapping" { "789" { "name" "notproton-26.3" } "123" { "name" "notprotonother" } }"#, config)
+    let versioned = NativeGames.notProtonGames(steam)
+    check(versioned.count == 1 && versioned.first?.launchURL?.absoluteString == "steam://rungameid/789",
+          "recognize versioned NotProton without matching unrelated tools")
     write(#""CompatToolMapping" { "123" { "name" "notproton" } }"#, config)
     check(NativeGames.compatibilityIDs(steam) == ["123"], "detect per-game tool override after scan")
     check(NativeGames.scan(roots: [apps], steamRoot: steam, added: [game.path], folders: [apps.path]).isEmpty,

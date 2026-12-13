@@ -23,9 +23,7 @@ final class NotProtonController {
         let tools = NativeGames.steam.deletingLastPathComponent().appendingPathComponent("compatibilitytools.d")
         let entries = (try? FileManager.default.contentsOfDirectory(at: tools, includingPropertiesForKeys: nil)) ?? []
         let runners = entries.filter { NativeGames.isNotProtonTool($0.lastPathComponent) }
-        detected = url != nil || !runners.isEmpty ||
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.bridgeplay.Bridgeplay") != nil
-        // The alternate app has independent version numbers. Check runner support directly.
+        detected = url != nil || !runners.isEmpty
         supported = version.map(NotProtonPlugin.supportsPlugins) == true || runners.contains { tool in
             let runner = try? String(contentsOf: tool.appendingPathComponent("run"), encoding: .utf8)
             return runner?.contains("NOTPROTON_PLUGIN_LIBS") == true

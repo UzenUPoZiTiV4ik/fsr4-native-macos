@@ -100,9 +100,7 @@ enum NativeGames {
 
     static func isNotProtonTool(_ name: String) -> Bool {
         let id = name.lowercased()
-        return ["notproton", "bridgeplay"].contains { base in
-            id == base || id.hasPrefix(base + "_") || id.hasPrefix(base + "-")
-        }
+        return id == "notproton" || id.hasPrefix("notproton_") || id.hasPrefix("notproton-")
     }
 
     static func notProtonGames(_ steam: URL = steam) -> [NotProtonGame] {
