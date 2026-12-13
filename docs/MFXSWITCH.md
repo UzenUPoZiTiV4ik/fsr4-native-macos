@@ -3,7 +3,7 @@
 MFXSwitch lets compatible apps share a default provider for MetalFX upscaling
 and frame generation. Launchers and games can discover the user's choice
 without knowing which app installed it. FSR4Mac is one implementation.
-See the [launcher and renderer examples](../README.md#integrate-with-a-launcher-or-recompiled-game).
+See the [launcher and renderer examples](INTEGRATION.md).
 
 ## Discovery
 

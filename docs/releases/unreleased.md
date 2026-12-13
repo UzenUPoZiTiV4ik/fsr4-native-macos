@@ -48,5 +48,5 @@ ANR models or compiling from source requires developer tools.
 - For iOS integrations, use the [static library and upscaler model API](../NATIVE_RUNTIME.md#selecting-an-upscaler-model)
   shipped under the provider’s `iOS` directory.
 
-See [game setup and limitations](../../README.md#02--play-with-fsr-4) and the
+See [game setup](../PLAY.md) and the
 [CrossOver Terminal guide](../../tools/crossover/INSTALL.md).

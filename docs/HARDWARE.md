@@ -1,13 +1,13 @@
 # Apple Silicon backends
 
-FSR **4.1.2 INT8 Lite** is the current default. Profile selection is
+FSR4Mac defaults to **4.1.1 Full**. The standalone CLI defaults to **4.1.2 INT8 Lite**. Profile selection is
 independent of backend selection; the full-network and optional Lossy routes
 share the policy below. INT8 profiles execute the same model with an integer
 epilogue on both MPP and SIMD, including separate Ultra Performance inputs.
 The older 4.0.2 FP16 route is a distinct legacy exception.
 
 Fresh v3.0 1080p/1440p measurements for MPP and forced SIMD are linked from
-[README](../README.md) and [FSR_V3_BENCHMARKS.md](FSR_V3_BENCHMARKS.md).
+[DEVELOPMENT.md](DEVELOPMENT.md) and [FSR_V3_BENCHMARKS.md](FSR_V3_BENCHMARKS.md).
 Both are physical **M5** measurements, not M1-M4 estimates. Forcing SIMD
 changes the neural backend, not the GPU family: M5-only POST colour tiling
 stays enabled, so it is not an emulation of the entire M1-M4 path.

@@ -17,7 +17,7 @@ and Ultra Performance networks and all 16 combinations of the four binary
 input flags for linear color. The unified game and bottle list launches Mac games directly and
 offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
 replaces its process with the game and passes through Steam’s arguments. FSR4Mac can be closed
-once setup is complete. See [Steam setup](../README.md#native-steam-games-experimental).
+once setup is complete. See [Steam setup](PLAY.md#mac-game-on-steam).
 
 ## Release build
 
@@ -312,7 +312,7 @@ detection. Recheck at launch and keep the normal renderer if unavailable.
 - **Recompiles and emulators** such as NxNative can keep their existing
   MetalFX Temporal renderer. Load the hook before the first scaler factory
   call and keep using the normal MetalFX descriptor and encode methods.
-  See the [Swift integration examples](../README.md#integrate-with-a-launcher-or-recompiled-game)
+  See the [Swift integration examples](INTEGRATION.md)
   for both child-process and in-process loading. No direct encoder adapter
   is required for this path.
 
