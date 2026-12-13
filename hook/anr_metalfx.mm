@@ -20,6 +20,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern id<MTLLibrary> fsr4_anr_helpers(id<MTLDevice>, NSString *, NSError **);
+#ifdef FSR4_NATIVE_OVERRIDE
+extern "C" void fsr4_configure_provider(void);
+#endif
+
 static IMP originalNew = NULL, originalNew4 = NULL;
 static const void *lifetimeKey = &lifetimeKey;
 static const void *distortionKey = &distortionKey;
@@ -170,7 +175,7 @@ static id<MTLRenderPipelineState> getPresentPSO(id<MTLDevice> device, MTLPixelFo
         if (!root || !*root) return nil;
         NSString *path = [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
         NSError *err = nil;
-        res.helperLib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
+        res.helperLib = fsr4_anr_helpers(device, path, &err);
         if (!res.helperLib) return nil;
     }
     id<MTLFunction> vs = [res.helperLib newFunctionWithName:@"anr_present_vs"];
@@ -1002,6 +1007,25 @@ static id newFG4(id self, SEL selector, id device, id compiler) {
 
 __attribute__((constructor)) static void initializeFG() {
     @autoreleasepool {
+        // The two constructors can run in either order. Resolve the provider
+        // independently even when temporal upscaling is set to passthrough.
+#ifdef FSR4_NATIVE_OVERRIDE
+        if (!getenv("FSR4_ROOT")) fsr4_configure_provider();
+        if (!getenv("FSR4_GLOBAL_MODE")) return;
+        setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
+#endif
+        if (getenv("FSR4_GLOBAL_MODE")) {
+            NSString *support = [NSHomeDirectory() stringByAppendingPathComponent:
+                @"Library/Application Support/fsr4-native-macos"];
+            NSString *runtime = [support stringByAppendingPathComponent:@"ANR/current"];
+            if (!getenv("FSR4_ANR_RUNTIME")) {
+                if (![NSFileManager.defaultManager isReadableFileAtPath:
+                      [runtime stringByAppendingPathComponent:@"manifest.json"]]) return;
+                setenv("FSR4_ANR_RUNTIME", runtime.stringByResolvingSymlinksInPath.fileSystemRepresentation, 0);
+            }
+            NSString *settings = [support stringByAppendingPathComponent:@"dist/crossover/fg-settings.conf"];
+            setenv("FSR4_FG_SETTINGS", settings.fileSystemRepresentation, 0);
+        }
         Class cls = objc_getClass("MTLFXFrameInterpolatorDescriptor");
         if (!cls) {
             logHook("FG descriptor unavailable", Nil);

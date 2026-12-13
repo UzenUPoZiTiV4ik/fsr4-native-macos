@@ -1,0 +1,83 @@
+import Darwin
+import Foundation
+
+struct HookActivity: Identifiable, Equatable, Sendable {
+    let id: pid_t
+    let name: String
+    let secondsSinceFrame: UInt64?
+    let metrics: String?
+    let fallback: Bool
+    var active: Bool { (secondsSinceFrame ?? .max) < 1 }
+    var recent: Bool { (secondsSinceFrame ?? .max) < 10 }
+
+    enum Indicator { case loaded, recent, active }
+    var indicator: Indicator { active ? .active : (recent ? .recent : .loaded) }
+
+    static func indicator(for hosts: [Self]) -> Indicator? {
+        guard !hosts.isEmpty else { return nil }
+        if hosts.contains(where: \.active) { return .active }
+        return hosts.contains(where: \.recent) ? .recent : .loaded
+    }
+
+    var message: String {
+        guard let secondsSinceFrame else {
+            return String(localized: "Loaded, but upscaling is not active. Make sure MetalFX is selected as the upscaler.")
+        }
+        var label: String
+        if active {
+            label = String(localized: "Upscaling active")
+        } else {
+            let interval = RelativeDateTimeFormatter().localizedString(fromTimeInterval: -Double(secondsSinceFrame))
+            label = String(localized: "Loaded, active \(interval).")
+        }
+        if fallback && recent { label += " · " + String(localized: "System MetalFX fallback") }
+        return metrics.map { label + " · " + $0 } ?? label
+    }
+
+    static let directory = URL.cachesDirectory.appendingPathComponent("fsr4-native-macos/activity-v1")
+
+    static func snapshot(in folder: URL = directory, now: UInt64? = nil) -> [Self] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        var hosts = [pid_t: Self]()
+        for file in files where file.pathExtension == "live" {
+            let parts = file.deletingPathExtension().lastPathComponent.split(separator: "-", maxSplits: 1)
+            guard parts.count == 2, let pid = pid_t(parts[0]), pid > 0, UUID(uuidString: String(parts[1])) != nil else { continue }
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else { continue }
+            // Only the hook holds this lock. An unlocked record survived a crash.
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                unlink(file.path)
+                continue
+            }
+            guard errno == EWOULDBLOCK else { continue }
+            // Legacy hooks publish only the first word, the last successful encode.
+            var record = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+            let count = withUnsafeMutableBytes(of: &record) { read(fd, $0.baseAddress, $0.count) }
+            guard count == 8 || count == 24 || count == 32 || count == 40 else { continue }
+            let (last, dimensions, fps, fallback, gpuNs) = record
+            var bytes = [CChar](repeating: 0, count: 256)
+            guard proc_name(pid, &bytes, UInt32(bytes.count)) > 0 else { continue }
+            let name = String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let now = now ?? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+            let age = last != 0 && last <= now ? (now - last) / 1_000_000_000 : nil
+            if let existing = hosts[pid], (existing.secondsSinceFrame ?? .max) <= (age ?? .max) { continue }
+            var metrics: String?
+            if let age, age < 60, dimensions != 0 {
+                let sizes = [0, 16, 32, 48].map { UInt16(truncatingIfNeeded: dimensions >> $0) }
+                let resolution = "\(sizes[0])×\(sizes[1]) → \(sizes[2])×\(sizes[3])"
+                var text = resolution
+                if fps > 0 { text += " · \(fps) FPS" }
+                if gpuNs > 0 {
+                    let ms = (Double(gpuNs) / 1_000_000).formatted(.number.precision(.fractionLength(2)))
+                    text += " · " + String(localized: "Upscaler \(ms) ms")
+                }
+                metrics = text
+            }
+            hosts[pid] = Self(id: pid, name: name, secondsSinceFrame: age, metrics: metrics, fallback: fallback != 0)
+        }
+        return hosts.values.sorted { $0.id < $1.id }
+    }
+}

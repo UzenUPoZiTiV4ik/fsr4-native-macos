@@ -181,7 +181,7 @@ def sample_integer_history(source):
             + '                }\n' + source[end:])
 
 
-def register_pre_tile(kernels, out, stage, run, *, integer_history=False):
+def register_pre_tile(kernels, out, stage, stage_library, *, integer_history=False):
     info = kernels[stage]
     if info["wgsize"] != [256, 1, 1]:
         raise ValueError("Lite PRE requires 256 threads")
@@ -192,8 +192,5 @@ def register_pre_tile(kernels, out, stage, run, *, integer_history=False):
     if integer_history:
         text = sample_integer_history(text)
     source.write_text(text)
-    air = base.with_suffix(".air")
-    lib = base.with_suffix(".metallib")
-    run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", source, "-o", air])
-    run(["xcrun", "metallib", air, "-o", lib])
+    lib = stage_library(base)
     kernels[name] = dict(info, stage=name, library=lib.name, tile_side=PRE_TILE_SIDE)

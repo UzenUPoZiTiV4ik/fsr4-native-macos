@@ -1,0 +1,331 @@
+# Native MetalFX runtime
+
+The universal arm64/x86_64 hook can run FSR 4.1.1 Full and FSR 4.1.2 Lite from a
+relocatable folder. It requires Apple Silicon and macOS 26 or later.
+The game must allow loading the hook. Upscaling requires MetalFX Temporal. Frame generation independently requires MetalFX interpolation.
+This is a developer build of the runtime. The bottle installer still builds
+its own x86_64 hook and uses the existing offline compiler workflow.
+
+## Launcher build
+
+Run `python3 tools/installer/build_app.py 4.4 --out build/launcher` to build
+the SwiftUI app in a prepared checkout. The app packages the native runtime
+from the working tree alongside the bottle installer payload from the selected
+Git revision with the four mode routing files in `MODE_SOURCES` taken from the
+working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
+and Ultra Performance networks and all 16 combinations of the four binary
+input flags for linear color. The unified game and bottle list launches Mac games directly and
+offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
+requires no background process. Its launch option is experimental until
+verified with a native Steam game.
+
+## Live activity
+
+The launcher lists running hosts above the game library. A yellow dot and a
+MetalFX reminder appear until the first upscale. **Upscaling active** covers
+FSR 4 and MetalFX. After one second without an encode the solid green dot
+becomes a green ring and the row shows how long ago upscaling occurred.
+After 10 seconds the dot turns yellow. ANR alone does not count.
+
+The optional menu bar icon shows the most active host’s indicator. Solid green
+takes priority over a green ring, then yellow. The indicator disappears when
+all hosts exit.
+Hover over the icon for per-host details.
+
+The active row and menu bar tooltip show the logical input and output resolutions
+and the rate of successful upscales for the most recently used scaler. FPS is
+measured over the trailing second after a half-second warmup. It excludes
+generated frames and counts encodes, so it can differ from presentation FPS.
+A gap longer than 100 ms and five normal frame intervals starts a new window.
+A brief transition retains the last stable reading while the window fills.
+Metrics stay visible for 10 seconds after the last published frame.
+
+On supported classic Metal command buffers the hook samples compute passes
+inside the upscale at most 20 times per second. The GPU cost is the mean of
+completed samples in the same window, excluding unrelated game passes.
+It includes any stalls during those passes. The readout omits this number
+when timestamps are unavailable, including Metal 4 command buffers.
+
+Each managed hook locks a private per-process record in
+`~/Library/Caches/fsr4-native-macos/activity-v1`. The shared record starts with
+a 64-bit monotonic timestamp. Updated hooks append the two resolutions, FPS,
+a fallback flag and mean upscale time in nanoseconds. Publication is limited
+to 10 Hz per scaler. The launcher checks once a second and drops
+unlocked records after a crash. Hosts with isolated home directories may not
+be visible. Restart games after updating the hook.
+
+## Frame generation
+
+The universal hook includes the ANR frame interpolator. The launcher imports
+a [locally built FG-V.B20 runtime folder](../tools/anr/README.md) into `ANR/current` under
+`~/Library/Application Support/fsr4-native-macos`. The launcher and CrossOver
+panel share `dist/crossover/fg-settings.conf` under the same root. A managed
+hook starts without ANR interception if the runtime is absent or inaccessible.
+Restart the game after import. Already running games keep their original model
+directory when a new version is imported. Legacy V.B14 preparation remains
+available through the [command-line workflow](ANR_RESEARCH.md).
+
+## Mode selection
+
+The global preference is `~/Library/Application Support/fsr4-native-macos/override-mode`.
+The provider, Steam helper, direct launcher, managed NotProton runtime and new
+launcher bottle installs read it at startup. A background directory watcher
+picks up atomic replacements of the preference file. At the next encode the
+hook consumes the in-memory mode, resets temporal history for each scaler
+that switches and starts a fresh FPS sample. No per-frame file polling is
+needed for this selection. A direct launch passes a fallback
+for games that cannot read the file. The CrossOver installer validates a baseline
+Full profile, then enables `FSR4_GLOBAL_MODE` in the bottle. The saved panel
+profile yields to the launcher at startup. Live panel adjustments remain available
+for FSR. Existing standalone command-line installs use their own settings.
+
+Passthrough uses the original scaler and keeps the hook ready for later switches. An isolated helper requests a
+1280×720 → 1920×1080 temporal scaler and reports the class returned by macOS.
+A game with a different descriptor may get another implementation. Experimental
+V3, V4 and BBR depend on private implementation details. The helper checks the
+initializer and encode signatures and attempts creation. BBR also requires a
+successful Metal tensor allocation. The game repeats those checks on its own
+device. A failed initialization uses the system factory. Metal 4 compiler-based
+creation always stays with the system for these variants. Successful probing
+cannot guarantee rendering on every game or OS version.
+
+The performance rating uses Apple M5 patterned-motion GPU medians at 1080p. The FSR figures
+come from the earlier combined optimization build (four-mode test), and the
+MetalFX figures from the version comparison. These are reference measurements
+from separate runs. The final integrated FSR stack was measured on gradient
+and mixed motion only.
+
+| Mode | GPU ms |
+| --- | ---: |
+| FSR 4 Lite | 1.702 |
+| FSR 4 Full | 2.724 |
+| FSR 4 Lite RG | 1.842 |
+| FSR 4 Full RG | 2.060 |
+| MetalFX V3 | 0.659 |
+| MetalFX V4 | 0.663 |
+| MetalFX BBR | 2.712 |
+
+Performance is High below 1 ms, Medium from 1 to under 2.5 ms and Low
+from 2.5 ms upward. Hover over the ratings for the reference time. Actual
+performance depends on the GPU and game. Quality is a qualitative guide.
+Full is High, V3 and V4 are Low, and the remaining measured modes are Medium.
+Passthrough inherits both ratings from the detected variant when known.
+
+## Standalone runtime build
+
+Use a checkout with the project's shader translation tools, imported shader
+inputs and model data. Python 3, Clang and the macOS SDK are build tools.
+The source package build does not invoke the offline Metal compiler.
+
+```sh
+python3 tools/native/build_runtime.py build/native-runtime
+```
+
+Choose a new output directory for each build. The default creates four
+configurations for the settings observed in Resident Evil 4. It pairs
+Full (`exact-fast`) and Lite (`int8-lite`) with the 1080 and 2160 tiers.
+The latter includes 1440p. The default uses reversed depth, low-resolution
+unjittered motion, linear color and no auto exposure.
+
+To include more configurations, pass space-separated lists. The builder
+generates the product of the lists. Each variant has five comma-separated
+integers in this order.
+
+| Field | Values |
+| --- | --- |
+| Reversed depth | 0 or 1 |
+| Low-resolution motion vectors | 0 or 1 |
+| Jittered motion vectors | 0 or 1 |
+| Color space | 0 linear, 1 nonlinear, 2 sRGB, 3 PQ |
+| Auto exposure | 0 or 1 |
+
+```sh
+python3 tools/native/build_runtime.py build/native-extended \
+  --profiles exact-fast int8-lite int8-lite-pixfix \
+  --tiers 1080 2160 --presets normal ultraperformance \
+  --variants 1,1,0,0,0 0,1,1,2,0
+```
+
+Use `--help` for all profile choices. Legacy Lossy profiles require their
+own imported data. Live Reduced Grid uses the underlying `exact-fast` or
+`int8-lite` network, so include that profile and the presets it needs.
+Tiled Lossy, experimental new-look and diagnostic reference kernels requiring
+offline compiler flags are outside this builder's scope.
+
+## Host integration
+
+Keep the folder together. Load `libfsr4hook.dylib` in the compatible host
+with `FSR4_ROOT` pointing at the folder and `FSR4_REPLACE=1`. Use
+`FSR4_PANEL=0` and `FSR4_SETTINGS=none` for a standalone session. Select
+`FSR4_VERSION=4.1.1` and `FSR4_PROFILE=exact-fast` for Full or
+`FSR4_VERSION=4.1.2` and `FSR4_PROFILE=int8-lite` for Lite. Leave
+`FSR4_MODEL=auto` for device selection and leave build directory overrides unset.
+
+The package includes generated MSL, bindings, tables, initializers and native
+model data. The marker `build/runtime-msl-v1` disables external generation
+in the 4.1.x runtime. Metal compiles the selected source on the device when
+the runtime first creates a session and retains the pipelines for that session.
+This can add first-use latency. An absent configuration causes the live hook
+to fall back to the original MetalFX encode. The hook cannot translate a new
+HLSL or SPIR-V variant on the player's machine.
+
+## Discovery for other launchers
+
+Prefer [MetalFX Overrides v1](METALFX_OVERRIDES.md) when following the user's
+choice. The installer registers its bundled NativeRuntime directory. Its
+standard library symlink resolves to the same universal hook used by the app.
+Without an explicit `FSR4_ROOT`, the packaged hook finds its assets relative
+to the loaded library. It reads `~/Library/Application Support/fsr4-native-macos/override-mode`
+at startup, follows changes during play and defaults to Full. The standalone builder omits the registration
+manifest. Test a packaged app with
+`tests/installer/override/test.sh "/path/to/FSR4 Installer.app"`.
+Run `tests/installer/override/live_modes.sh "/path/to/FSR4 Installer.app"` on
+a Metal-capable Mac to check live transitions on a single classic scaler.
+
+### Direct FSR 4 discovery
+
+Use Launch Services to find the app with bundle identifier
+`org.fsr4mac.installer`. Read the `FSR4Runtime` dictionary in its Info.plist.
+Resolve `Root` relative to the app bundle and `Library` relative to that root.
+Check that both paths stay inside the intended bundle, that the library has the
+host architecture, and that `build/runtime-msl-v1` exists under the root.
+Only load code from an installation the user trusts. The bundle identifier
+provides discovery and does not authenticate a publisher.
+
+| Key | Value for this build |
+| --- | --- |
+| SchemaVersion | 1 |
+| LiveABI | 2 |
+| Profiles | exact-fast, int8-lite |
+| Root | Contents/Resources/NativeRuntime |
+| Library | libfsr4hook.dylib |
+
+Suggested policy for host integrations is a per-game **Use FSR 4** toggle.
+Default it on when a compatible, trusted runtime and a supported rendering
+path are present. Store explicit opt-outs independently from installation
+detection. Recheck at launch and keep the normal renderer if unavailable.
+
+- **NotProton** uses the [macOS library plugin format](https://github.com/NotProtonNot/NotProton/wiki/04-Get-Your-macOS-Library-Inside-of-the-Process).
+  The installer writes `~/Library/Application Support/notproton/plugins/60-fsr4-mac.conf`
+  and copies the universal runtime to `~/.local/share/fsr4-mac/notproton`.
+  The plugin uses the same runtime settings as the native launcher. NotProton
+  controls loading through its per-game switch. No Steam configuration edits or
+  persistent bottle changes are needed. The installer lists explicit NotProton
+  AppID mappings only. Default-tool assignments are ambiguous for Mac titles.
+- **Recompiles and emulators** such as NxNative can keep their existing
+  MetalFX Temporal renderer. Load the hook before the first scaler factory
+  call and keep using the normal MetalFX descriptor and encode methods.
+  See the [Swift integration examples](../README.md#integrate-with-a-launcher-or-recompiled-game)
+  for both child-process and in-process loading. No direct encoder adapter
+  is required for this path.
+
+### iOS static library
+
+The installer ships an arm64 iOS 26+ archive for direct temporal upscaling.
+An IPA builder such as NxNative can find it through
+[MetalFX Overrides](METALFX_OVERRIDES.md#optional-ios-static-libraries).
+The SDK contains `iOS/libfsr4.a`, `iOS/include/` and `iOS/Resources/`.
+Both Mac registration variants expose the same SDK. Hosts implement their
+own model picker and MetalFX fallback.
+
+1. Check `ios.api == "fsr4-live-v2"` in the provider manifest. Use the
+   matching archive, headers, model list and assets from that installation.
+2. Link `ios.staticLibrary` with Foundation, Metal, libc++ and zlib. Add
+   `ios.headers` to the header search paths. Preserve the adjacent
+   `include/common` directory if copying headers. An adapter that uses
+   Apple's scaler types also links MetalFX.
+3. Copy the folder at `ios.resources` (`iOS/Resources/`) as `FSR4/` in the
+   iOS app bundle. Pass the absolute path to this copy as `assetRoot`.
+   Preserve `Graphs/`, `Models/` and `Shaders/` directly inside it, including
+   `Graphs/runtime-msl-v1`. Keep Metal sources as resources for compilation
+   on device. No other provider files go into the IPA.
+
+#### Querying models
+
+Include `fsr4_ios.h` in the host or its Swift bridging header. The linked
+library exposes the same ordered IDs and display names as `ios.models`.
+The launcher can build its picker before it has an asset path or Metal device.
+
+```c
+for (uint32_t i = 0; i < fsr4_ios_model_count(); ++i) {
+    const Fsr4IosModel *model = fsr4_ios_model_at(i);
+    // Display model->name and save model->identifier for selection.
+}
+```
+
+The query functions read an immutable catalog. Returned pointers and UTF-8
+strings remain valid for the process lifetime. Do not free them. An index
+at or beyond the count returns NULL. Save IDs rather than positions.
+The catalog describes models built into the library. It does not probe GPU
+capabilities or check for missing assets. The host adds system MetalFX.
+
+#### Selecting a model
+
+The C entry point in [fsr4_ios.h](../src/live/fsr4_ios.h) is
+
+```c
+int fsr4_ios_select_model(const char *assetRoot, const char *model);
+```
+
+Call once per process after the user chooses a model and before starting
+renderer threads or encoding frames. Pass an absolute filesystem path
+to the bundled asset directory and the queried UTF-8 identifier. The
+selection is process-wide. The host owns persistence and the system option.
+For system MetalFX, skip the call and use the native scaler.
+
+| ID | Model |
+| --- | --- |
+| `int8-lite` | FSR 4 Lite |
+| `exact-fast` | FSR 4 Full |
+| `int8-lite-lossy` | FSR 4 Lite RG |
+| `lossy2` | FSR 4 Full RG |
+
+The function returns 1 when it accepts the configuration. It sets process
+environment variables for the live encoder and disables desktop settings
+and offline compilation. It returns 0 for an unknown model, an invalid
+root, a missing runtime marker or an environment setup failure. Acceptance
+does not guarantee that every shader or frame is supported.
+
+```objc
+#import <Foundation/Foundation.h>
+#include "fsr4_ios.h"
+#include "fsr4_live.h"
+
+// At launch. Pass nil as modelID for system MetalFX.
+static BOOL configureUpscaling(NSString *modelID) {
+    NSString *root = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"FSR4"];
+    return modelID.length && fsr4_ios_select_model(root.fileSystemRepresentation, modelID.UTF8String);
+}
+```
+
+For each supported frame, populate `Fsr4LiveFrameV2` from
+[fsr4_live.h](../src/live/fsr4_live.h) with a stable owner, ABI version
+and struct size. Call `fsr4_encode_live_frame_v2(&frame)` only when
+configuration succeeded. A return of 1 means the encoder recorded work
+into the supplied command buffer. The host commits it. On 0, encode
+MetalFX for that frame. Reset history when switching paths and call
+`fsr4_release_live_owner(device, owner)` when retiring a scaler.
+
+To build only the archive and headers, run `python3 tools/native/build_ios.py build/ios-sdk`
+with a new output directory and the iPhoneOS SDK installed. The build
+links a device executable and checks that both encoder implementations
+survive dead stripping. For a complete SDK add `--runtime <NativeRuntime>`
+pointing to a prepared installer runtime from the same revision.
+
+## GPU parity check
+
+On an M5 with matching offline Full and Lite caches in the checkout's
+`build` directory, compare output, history and recurrent state against the
+native package. Use both resolution tiers.
+
+```sh
+make build/tests/fsr411_mpp_ab
+for height in 1080 1440; do
+  width=$((height * 16 / 9))
+  build/tests/fsr411_mpp_ab "$PWD/build/native-runtime" \
+    --before-root "$PWD" --before-build "$PWD/build" --current-baseline \
+    --size "$((width / 2))" "$((height / 2))" "$width" "$height" \
+    --models lite,exact-fast --rounds 2 --verify-every-frame \
+    --report "build/native-parity-$height.json" || exit 1
+done
+```

@@ -26,9 +26,9 @@ enum PayloadError: LocalizedError {
 /// them, and the hook compiles and caches shaders there while games run.
 enum Payload {
     static let marker = ".fsr4-payload.json"
-    /// Kept on update: shader cache (build), patched D3DMetal, logs and bottle
+    /// Kept on update: imported ANR runtimes, shader cache (build), patched D3DMetal, logs and bottle
     /// backups (dist), the installer's test frames (testcases).
-    static let preserved: Set<String> = ["build", "dist", "testcases", marker]
+    static let preserved: Set<String> = ["ANR", "build", "dist", "testcases", "override-mode", marker]
 
     /// Set FSR4_INSTALLER_ROOT to use another folder (used by tests).
     static var installRoot: URL {

@@ -137,6 +137,8 @@ do {
 
     write("cache\n", root.appendingPathComponent("build/shader.metallib"))
     write("log\n", root.appendingPathComponent("dist/crossover/hook.log"))
+    write("{}", root.appendingPathComponent("ANR/current/manifest.json"))
+    write("liteRG", root.appendingPathComponent("override-mode"))
     let v2 = BundledPayload(info: PayloadInfo(version: "v2", commit: "bbb"), archive: makeArchive([
         "tools/crossover/crossover_fsr4.py": "print('v2')\n",
         "shaders/new.metal": "new\n",
@@ -144,6 +146,9 @@ do {
     check((try? Payload.ensure(root: root, payload: v2)) == true, "new version is unpacked")
     check(!exists(root.appendingPathComponent("shaders/old.metal")), "files of the old version are removed")
     check(exists(root.appendingPathComponent("shaders/new.metal")), "new files")
+    check(NativeMode.saved(in: root.deletingLastPathComponent()) == .liteRG, "global mode survives updates")
+    try? FileManager.default.removeItem(at: root.appendingPathComponent("override-mode"))
+    check(exists(root.appendingPathComponent("ANR/current/manifest.json")), "imported ANR survives updates")
     check(exists(root.appendingPathComponent("build/shader.metallib")), "shader cache is kept")
     check(exists(root.appendingPathComponent("dist/crossover/hook.log")), "dist is kept")
     check((try? String(contentsOf: Payload.script(in: root), encoding: .utf8)) == "print('v2')\n", "script updated")
@@ -263,7 +268,31 @@ do {
     check(SystemCheck.crossoverApps.first?.path == clone.path, "override comes first")
 }
 
-let requirements = SystemCheck.all()
+do {
+    let variable = "FSR4_INSTALLER_BOTTLES"
+    let original = ProcessInfo.processInfo.environment[variable]
+    defer {
+        if let original { setenv(variable, original, 1) } else { unsetenv(variable) }
+    }
+    let directory = scratch.appendingPathComponent("install-check")
+    let conf = directory.appendingPathComponent("Test/cxbottle.conf")
+    write("[EnvironmentVariables]", conf)
+    setenv(variable, directory.path, 1)
+    let payload = BundledPayload(info: PayloadInfo(version: "test", commit: "test"), archive: scratch)
+    let discovery = InstallerModel(payload: payload) {
+        [Requirement(kind: .crossover, title: "Missing", ok: false, detail: "Unavailable")]
+    }
+    discovery.refresh()
+    wait(10) { !discovery.checking }
+    check(discovery.requirements.isEmpty && discovery.canInstall, "discovery must not run install checks")
+    discovery.install()
+    wait(10) { !discovery.busy }
+    check(discovery.requirements.first?.kind == .crossover && !discovery.requirementsMet,
+          "show missing CrossOver only after Install")
+    check(discovery.log.isEmpty && discovery.canInstall, "failed prerequisite blocks changes and permits retry")
+}
+
+let requirements = SystemCheck.bottleRequirements()
 check(requirements.map(\.kind) == [.xcode, .metal, .rosetta, .crossover], "requirement order")
 for requirement in requirements {
     print("  \(requirement.ok ? "ok  " : "todo") \(requirement.title): \(requirement.detail)")
@@ -275,6 +304,317 @@ for requirement in requirements {
     }
 }
 print("  chip: \(Chip.name), neural accelerators: \(Chip.hasNeuralAccelerators)")
+
+// MARK: Signing preflight
+do {
+    let dyld = GameSigning.dyld, library = GameSigning.libraries
+    check(GameSigning.evaluate(flags: [], entitlements: [:]) == .ordinary, "ordinary executable")
+    check(GameSigning.evaluate(flags: .runtime, entitlements: [:]) ==
+          .blocked(hardened: true, missing: [dyld, library]), "hardened without exceptions")
+    check(GameSigning.evaluate(flags: .runtime, entitlements: [dyld: true]) ==
+          .blocked(hardened: true, missing: [library]), "missing library validation exception")
+    check(GameSigning.evaluate(flags: .runtime, entitlements: [dyld: false, library: true]) ==
+          .blocked(hardened: true, missing: [dyld]), "disabled DYLD exception")
+    check(GameSigning.evaluate(flags: .runtime, entitlements: [dyld: true, library: true]) ==
+          .hardenedWithExceptions, "Steam-compatible hardened game")
+    check(GameSigning.evaluate(flags: .libraryValidation, entitlements: [:]) ==
+          .blocked(hardened: false, missing: [library]), "explicit library validation")
+    check(GameSigning.inspect(scratch.appendingPathComponent("missing")) == .unknown, "unknown signature")
+}
+
+// MARK: Native discovery and launch settings
+do {
+    let steam = scratch.appendingPathComponent("client/steamapps")
+    let other = scratch.appendingPathComponent("External Library")
+    let apps = other.appendingPathComponent("steamapps/common/Example")
+    let game = apps.appendingPathComponent("Example Game.app")
+    write(#""libraryfolders" { "1" { "path" "\#(other.path)" } }"#, steam.appendingPathComponent("libraryfolders.vdf"))
+    write(#""AppState" { "installdir" "Example" }"#, other.appendingPathComponent("steamapps/appmanifest_123.acf"))
+    write(#""installdir" "../Example""#, other.appendingPathComponent("steamapps/appmanifest_456.acf"))
+    write("""
+    <?xml version="1.0" encoding="UTF-8"?>
+    <plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>Example</string>
+    <key>CFBundleIdentifier</key><string>com.example.Game</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    </dict></plist>
+    """, game.appendingPathComponent("Contents/Info.plist"))
+    let exe = game.appendingPathComponent("Contents/MacOS/Example")
+    try! FileManager.default.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try! FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: exe)
+    write("newSpatialScalerWithDevice:", game.appendingPathComponent("Contents/Frameworks/Renderer.dylib"))
+    write(#""installdir" "Windows Game""#, other.appendingPathComponent("steamapps/appmanifest_789.acf"))
+    write("MTLFXTemporalScalerDescriptor", other.appendingPathComponent("steamapps/common/Windows Game/Game.exe"))
+    check(!NativeGames.steamApps(steam).values.contains("789"), "skip Windows-only Steam games")
+    let spatial = NativeGames.scan(roots: [apps], steamRoot: steam)
+    check(spatial.count == 1 && spatial.first?.steamID == "123", "secondary Steam library, duplicate roots and traversal")
+    check(spatial.first?.suggested == false, "spatial alone should not be suggested")
+    write("newTemporalScalerWithDevice:compiler:", game.appendingPathComponent("Contents/Frameworks/Renderer.dylib"))
+    let noSteam = scratch.appendingPathComponent("no-steam")
+    let fromFolder = NativeGames.scan(roots: [], steamRoot: noSteam, folders: [apps.path, apps.deletingLastPathComponent().path])
+    check(fromFolder.count == 1 && fromFolder.first?.suggested == true, "overlapping folders detect uncategorized MetalFX game once")
+    check(NativeGames.scan(roots: [], steamRoot: noSteam).isEmpty, "forgetting folders stops discovery")
+    let matches = NativeGames.scan(roots: [apps], steamRoot: steam, added: [game.path])
+    check(matches.count == 1 && matches.first?.temporal == true, "detect renderer in embedded framework")
+    let config = scratch.appendingPathComponent("client/config/config.vdf")
+    write(#""Steam" { "CompatToolMapping" { "123" { "name" "notproton" "priority" "250" } } }"#, config)
+    let mapped = NativeGames.notProtonGames(steam)
+    check(mapped.count == 1 && mapped.first?.launchURL?.absoluteString == "steam://rungameid/123",
+          "NotProton games use the Steam client")
+    write(#""CompatToolMapping" { "789" { "name" "notproton_fex" } "123" { "name" "other" } }"#, config)
+    check(NativeGames.notProtonGames(steam).map(\.id) == ["789"], "include Windows NotProton only")
+    write(#""CompatToolMapping" { "123" { "name" "notproton" } }"#, config)
+    check(NativeGames.compatibilityIDs(steam) == ["123"], "detect per-game tool override after scan")
+    check(NativeGames.scan(roots: [apps], steamRoot: steam, added: [game.path], folders: [apps.path]).isEmpty,
+          "hide mapped Steam games even if a native app remains or was manually added")
+    write(#""Steam" { "CompatToolMapping" { "123" { "name" "" } "456" { "name" "other" } } "123" { "name" "Example" } }"#, config)
+    check(NativeGames.scan(roots: [], steamRoot: steam).count == 1, "cleared override restores native actions")
+    write(#""Steam" { "CompatToolMapping" {"#, config)
+    check(NativeGames.scan(roots: [], steamRoot: steam).isEmpty, "skip Steam games during incomplete config writes")
+    let launch = NativeLaunch(contents: scratch.appendingPathComponent("FSR 4.app/Contents"), mode: .lite)
+    let direct = launch.environment(["SteamAppId": "42"], steamID: spatial.first?.steamID)
+    check(direct["SteamAppId"] == "123" && direct["SteamGameId"] == "123" &&
+          direct["DYLD_INSERT_LIBRARIES"] == launch.hook.path, "direct native Steam launch")
+    let settings = launch.environment(["DYLD_INSERT_LIBRARIES": "overlay.dylib", "SteamAppId": "123", "FSR4_BUILD_DIR": "old"])
+    check(settings["FSR4_BUILD_DIR"] == nil && settings["FSR4_PROFILE"] == "int8-lite", "isolate native profile")
+    check(settings["SteamAppId"] == "123" && settings["DYLD_INSERT_LIBRARIES"] == launch.hook.path + ":overlay.dylib",
+          "preserve Steam ID and overlay")
+    check(launch.steamOptions == "\"" + launch.helper.path + "\" global %command%", "quoted Steam launch option")
+}
+
+// MARK: NotProton plugin lifecycle
+do {
+    let home = scratch.appendingPathComponent("Fake Home")
+    let contents = scratch.appendingPathComponent("Plugin Test.app/Contents")
+    let full = NotProtonPlugin(home: home, launch: NativeLaunch(contents: contents, mode: .full))
+    let lite = NotProtonPlugin(home: home, launch: NativeLaunch(contents: contents, mode: .lite))
+    check(!NotProtonPlugin.supportsPlugins("1.0.0") && NotProtonPlugin.supportsPlugins("1.3.0"), "plugin version gate")
+    check((try? full.install()) == nil && full.state == .absent, "reject missing runtime")
+    write("library", full.launch.hook)
+    write("shader", full.launch.root.appendingPathComponent("build/runtime-msl-v1/a"))
+    write("device", full.launch.root.appendingPathComponent("iOS/Resources/Graphs/example"))
+    try full.install()
+    check(!exists(full.root.appendingPathComponent("iOS")), "Mac plugin excludes iOS SDK")
+    let config = try String(contentsOf: full.config, encoding: .utf8)
+    check(full.state == .installed && config.contains("inject = 1") &&
+          config.contains("FSR4_REPLACE=1") && config.contains("FSR4_GLOBAL_MODE=1") && !config.contains("FSR4_PROFILE=") &&
+          !config.contains("DYLD_") && !config.contains(contents.path), "standalone plugin")
+    check(full.configuration == lite.configuration, "plugin reads the global preference at launch")
+    write("ANR helper", full.launch.root.appendingPathComponent("build/anr_helpers.metal"))
+    check(full.state == .repair, "older NotProton plugin needs the frame generation update")
+    try lite.install()
+    check(full.state == .installed, "plugin update")
+    try FileManager.default.removeItem(at: full.root.appendingPathComponent("libfsr4hook.dylib"))
+    check(full.state == .repair, "missing hook")
+    try full.install()
+    let sibling = full.config.deletingLastPathComponent().appendingPathComponent("other.conf")
+    write("other", sibling)
+    write("modified", full.config)
+    check(full.state == .conflict && (try? full.remove()) == nil && (try? full.install()) == nil,
+          "preserve modified config")
+    try full.configuration.write(to: full.config)
+    try full.remove()
+    check(full.state == .absent && FileManager.default.fileExists(atPath: sibling.path), "remove only managed files")
+    write("private", full.root.appendingPathComponent("mine"))
+    check(full.state == .conflict && (try? full.install()) == nil, "protect unrelated runtime")
+} catch {
+    check(false, "NotProton plugin lifecycle: \(error)")
+}
+
+// MARK: Unified library actions
+do {
+    let mac = NativeGame(app: scratch.appendingPathComponent("Example.app"), executable: scratch,
+                         steamID: "123", signing: .ordinary, temporal: true, suggested: true)
+    let bottle = Bottle(name: "Example", conf: scratch.appendingPathComponent("Example/cxbottle.conf"),
+                        installed: false, root: nil, profile: nil, panel: false)
+    let windows = NotProtonGame(id: "123", name: "Example")
+    let initial = LibraryItem.sorted(games: [mac], steam: [windows], bottles: [bottle])
+    check(initial.count == 3 && Set(initial.map(\.id)).count == 3, "same-name rows keep distinct actions")
+    let refreshed = LibraryItem.sorted(games: [mac], steam: [windows, NotProtonGame(id: "1", name: "Alpha")], bottles: [bottle])
+    check(refreshed.first?.name == "Alpha", "sort across providers")
+    func action(_ item: LibraryItem, ready: Bool = true, supported: Bool = true,
+                plugin: NotProtonPlugin.State = .installed) -> LibraryItem.Action {
+        item.action(runtimeReady: ready, supportsPlugins: supported, plugin: plugin)
+    }
+    check(action(.mac(mac)) == .launch && action(.mac(mac), ready: false) == .setup, "Mac runtime readiness")
+    let blocked = NativeGame(app: mac.app, executable: scratch, steamID: nil,
+                             signing: .blocked(hardened: true, missing: []), temporal: true, suggested: false)
+    check(action(.mac(blocked)) == .setup, "unsupported game needs setup")
+    check(action(.bottle(bottle)) == .install, "new bottle needs install")
+    check(action(.notProton(windows)) == .launch, "ready plugin launches")
+    check(action(.notProton(windows), supported: false) == .setup, "old NotProton needs setup")
+    for state in [NotProtonPlugin.State.absent, .repair, .conflict] {
+        check(action(.notProton(windows), plugin: state) == .setup, "plugin needs attention")
+    }
+}
+
+// MARK: Live hook state
+do {
+    let dir = scratch.appendingPathComponent("activity")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("\(getpid())-\(UUID().uuidString).live")
+    let fd = open(file.path, O_RDWR | O_CREAT | O_EXLOCK | O_EXCL, 0o600)
+    precondition(fd >= 0)
+    func record(_ timestamp: UInt64) {
+        var time = timestamp
+        precondition(pwrite(fd, &time, 8, 0) == 8)
+    }
+    func state(_ now: UInt64) -> Bool? { HookActivity.snapshot(in: dir, now: now).first?.active }
+    func host(_ now: UInt64) -> HookActivity { HookActivity.snapshot(in: dir, now: now)[0] }
+    record(0)
+    let idle = host(1)
+    check(idle.secondsSinceFrame == nil && HookActivity.indicator(for: [idle]) == .loaded, "never active is yellow")
+    check(state(1) == false, "hook loaded before any frames")
+    record(1)
+    check(state(1_000_000_000) == true, "recent FSR frame")
+    check(state(1_000_000_001) == false, "active label expires after one second")
+    let paused = host(1_000_000_001)
+    check(paused.secondsSinceFrame == 1 && paused.recent && paused.message != idle.message, "paused shows last activity")
+    let active = host(1_000_000_000)
+    check(active.indicator == .active && paused.indicator == .recent, "solid green becomes a ring at one second")
+    check(HookActivity.indicator(for: [idle, paused, active]) == .active, "solid green takes priority over the ring")
+    check(host(10_000_000_000).indicator == .recent && host(10_000_000_001).indicator == .loaded, "ring turns yellow at ten seconds")
+    check(HookActivity.indicator(for: [idle, paused]) == .recent, "recent host takes priority")
+    check(!host(60_000_000_001).recent && host(60_000_000_001).secondsSinceFrame == 60, "yellow after a minute with history")
+    check(HookActivity.indicator(for: []) == nil, "no menu dot without a host")
+    check(host(1).metrics == nil, "timestamp-only hooks still work")
+    let dimensions = UInt64(1280) | (UInt64(720) << 16) | (UInt64(1920) << 32) | (UInt64(1080) << 48)
+    func metrics(_ fps: UInt64) {
+        var values = (dimensions, fps)
+        precondition(pwrite(fd, &values, 16, 8) == 16)
+    }
+    metrics(0)
+    check(host(1).metrics == "1280×720 → 1920×1080", "show resolution while sampling FPS")
+    metrics(61)
+    check(host(60_000_000_000).metrics == "1280×720 → 1920×1080 · 61 FPS", "hold final FPS for one minute")
+    check(host(60_000_000_001).metrics == nil, "drop metrics after one minute")
+    var fallback: UInt64 = 1
+    precondition(pwrite(fd, &fallback, 8, 24) == 8)
+    check(host(1).fallback && host(1).message.contains("61 FPS"), "fallback with metrics")
+    var gpu: UInt64 = 2_567_000
+    precondition(pwrite(fd, &gpu, 8, 32) == 8)
+    check(host(1).metrics?.contains("2.57") == true && host(1).metrics?.contains("61 FPS") == true, "GPU cost beside FPS")
+    check(host(30_000_000_000).metrics == host(1).metrics && host(30_000_000_000).indicator == .loaded, "keep readings after the ring expires")
+    record(12_000_000_000)
+    check(state(12_000_000_001) == true, "rendering resumed")
+    close(fd)
+    check(state(12_000_000_002) == nil && !exists(file), "stale hook record removed")
+} catch { check(false, "hook activity: \(error)") }
+
+// MARK: Shared MetalFX Overrides directory
+do {
+    let support = scratch.appendingPathComponent("Overrides Test/Application Support")
+    let runtime = scratch.appendingPathComponent("Installed App/NativeRuntime")
+    let fsr = MetalFXOverride(support: support, runtime: runtime)
+    let fm = FileManager.default
+    check((try? fsr.register()) == nil, "reject missing provider")
+    write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos","name":"FSR","overrides":["temporal-upscaling"]}"#,
+          runtime.appendingPathComponent("manifest.json"))
+    write("library", runtime.appendingPathComponent("libMetalFXOverride.dylib"))
+    write("", runtime.appendingPathComponent("build/runtime-msl-v1"))
+    try fsr.registerAtLaunch()
+    try fsr.registerAtLaunch()
+    check(fsr.registration == .ours && fsr.current == .ours, "launch claims empty default once")
+    try fsr.unregister()
+    try fsr.register()
+    try fsr.register()
+    check(fsr.registration == .ours && fsr.current == .missing, "register without claiming default")
+    check(fsr.mode == .full, "initial provider mode")
+    for mode in NativeMode.allCases {
+        try fsr.setMode(mode)
+        check(fsr.mode == mode, "persist mode " + mode.rawValue)
+    }
+    for mode in NativeMode.allCases {
+        switch mode {
+        case .system:
+            check(mode.performance == nil && mode.quality == nil, "unknown system scaler has no ratings")
+        case .v3, .v4:
+            check(mode.performance == .high && mode.quality == .low, "MetalFX temporal ratings")
+        case .bbr:
+            check(mode.performance == .low && mode.quality == .medium, "BBR ratings")
+        case .full:
+            check(mode.performance == .low && mode.quality == .high, "Full ratings")
+        case .lite, .fullRG, .liteRG:
+            check(mode.performance == .medium && mode.quality == .medium, "Lite and RG ratings")
+        }
+    }
+    try fsr.setMode(.lite)
+    check(fsr.mode == .lite, "save provider mode")
+    try fsr.makeDefault()
+    check(fsr.current == .ours && fsr.selection.resolvingSymlinksInPath().path == runtime.resolvingSymlinksInPath().path,
+          "resolve default through provider")
+    try fsr.clearDefault()
+    let other = fsr.directory.appendingPathComponent("providers/other/manifest.json")
+    write("keep", other)
+    try fm.createSymbolicLink(atPath: fsr.selection.path, withDestinationPath: "providers/other")
+    check((try? fsr.makeDefault()) == nil && fsr.current == .other("providers/other"), "require approval")
+    try fsr.unregister()
+    check(fsr.current == .other("providers/other") && fsr.registration == .missing, "preserve another default")
+    try fsr.registerAtLaunch()
+    check(fsr.registration == .ours && fsr.current == .other("providers/other"), "startup preserves default")
+    let anr = scratch.appendingPathComponent("Installed App/NativeRuntimeANR")
+    let marker = fsr.anrDirectory.appendingPathComponent("current/manifest.json")
+    write("{}", marker)
+    try fm.copyItem(at: runtime, to: anr)
+    check((try? fsr.register()) == nil && fsr.registration == .ours, "reject missing frame generation flag")
+    write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos","name":"FSR","overrides":["temporal-upscaling","frame-generation"]}"#,
+          anr.appendingPathComponent("manifest.json"))
+    try fsr.register()
+    check(fsr.provider.resolvingSymlinksInPath().path == anr.resolvingSymlinksInPath().path && fsr.current == .other("providers/other"), "setup preserves another default")
+    try fm.removeItem(at: marker)
+    try fsr.registerAtLaunch()
+    check(fsr.provider.resolvingSymlinksInPath().path == runtime.resolvingSymlinksInPath().path && fsr.current == .other("providers/other"), "removed ANR restores temporal only")
+    try fm.removeItem(at: fsr.selection)
+    try fm.createSymbolicLink(atPath: fsr.selection.path, withDestinationPath: "providers/dangling")
+    try fsr.registerAtLaunch()
+    check((try? fsr.makeDefault(replacing: "providers/other")) == nil &&
+          fsr.current == .other("providers/dangling"), "reject stale consent even for dangling link")
+    try fsr.makeDefault(replacing: "providers/dangling")
+    check(fsr.current == .ours, "approved replacement")
+    try fsr.unregister()
+    check(fsr.current == .missing && fsr.registration == .missing, "remove both FSR links")
+    try fsr.register()
+    let providers = fsr.provider.deletingLastPathComponent()
+    let linked = scratch.appendingPathComponent("Model App")
+    let older = providers.appendingPathComponent("org.example.older")
+    write(#"{"schemaVersion":1,"id":"org.example.newer","kind":"model","name":"Model","overrides":["temporal-upscaling"]}"#,
+          linked.appendingPathComponent("manifest.json"))
+    write("library", linked.appendingPathComponent("libMetalFXOverride.dylib"))
+    write(#"{"schemaVersion":1,"id":"org.example.older","name":"Older","overrides":["frame-generation"]}"#,
+          older.appendingPathComponent("manifest.json"))
+    write("library", older.appendingPathComponent("libMetalFXOverride.dylib"))
+    usleep(20_000)
+    let newer = providers.appendingPathComponent("org.example.newer")
+    try fm.createSymbolicLink(at: newer, withDestinationURL: linked)
+    try fm.createSymbolicLink(at: providers.appendingPathComponent("broken"), withDestinationURL: scratch.appendingPathComponent("missing"))
+    try fm.createSymbolicLink(at: providers.appendingPathComponent("wrong-id"), withDestinationURL: linked)
+    write("updated", older.appendingPathComponent("updated"))
+    try fsr.makeDefault()
+    try fsr.clearDefault()
+    check(fsr.current == .other("providers/org.example.newer") && fsr.registration == .ours,
+          "clear selects newest valid registration by symlink creation time")
+    try fsr.makeDefault(replacing: "providers/org.example.newer")
+    try fm.removeItem(at: newer)
+    try fsr.unregister()
+    check(fsr.current == .other("providers/org.example.older") && fsr.registration == .missing,
+          "unregister active provider selects remaining legacy registration")
+    try fsr.registerAtLaunch()
+    check(fsr.registration == .ours && fsr.current == .other("providers/org.example.older"), "startup preserves default")
+    try fm.removeItem(at: fsr.selection)
+    write("user file", fsr.selection)
+    try fsr.registerAtLaunch()
+    check((try? fsr.makeDefault()) == nil && fsr.current == .blocked, "preserve occupied default path")
+    try fsr.unregister()
+    write("another registration", fsr.provider)
+    try fsr.registerAtLaunch()
+    check((try? fsr.register()) == nil && fsr.registration == .blocked, "reject provider collision")
+    try fsr.unregister()
+    check((try? String(contentsOf: other, encoding: .utf8)) == "keep" &&
+          fm.fileExists(atPath: fsr.provider.path) && fm.fileExists(atPath: fsr.selection.path),
+          "no changes to unrelated files")
+} catch {
+    check(false, "MetalFX Overrides lifecycle: \(error)")
+}
 
 // MARK: End to end (opt-in, a few minutes)
 //   FSR4_E2E="build/.../FSR4 Installer.app/Contents/Resources/payload.tar.gz" \
@@ -298,7 +638,6 @@ if let archive = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         wait(60) { !model.checking }
         model.selectedID = model.bottles.first { $0.name == "E2E Bottle" }?.id
         check(model.canInstall, "can install: requirements \(model.requirementsMet)")
-        model.profile = .full
         model.panel = false
         model.install()
         var steps = Set<String>()
@@ -306,7 +645,7 @@ if let archive = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         check(model.banner?.style == .success, "install: \(String(describing: model.banner))\n\(model.log.suffix(2000))")
         print("  steps: \(steps.sorted())")
         let installed = Bottles.list(in: bottles).first { $0.name == "E2E Bottle" }
-        check(installed?.installed == true && installed?.profile == "exact-fast" && installed?.panel == false,
+        check(installed?.installed == true && installed?.globalMode == true && installed?.panel == false,
               "bottle after install: \(String(describing: installed))")
         check(installed.map(model.ownsInstall) == true, "installed from the app's root")
         check(Payload.installed(at: model.root)?.version == "e2e", "payload marker")

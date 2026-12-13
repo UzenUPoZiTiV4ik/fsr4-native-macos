@@ -83,7 +83,7 @@ and Xcode's `metal` compiler; no Windows DLL or Metal Shader Converter SDK requi
 
 ```sh
 python3 tools/anr/prepare.py --addon /path/to/anr-fg-V.B20-addon.zip \
-  --output build/anr_runtime_v20
+  --output out/anr_runtime_v20
 ```
 
 This emits a single ~1.5 MB `fsr4_anr_runtime_v2` directory containing:

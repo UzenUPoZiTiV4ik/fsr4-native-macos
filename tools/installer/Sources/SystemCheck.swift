@@ -126,7 +126,7 @@ enum SystemCheck {
         set { UserDefaults.standard.set(newValue?.path, forKey: chosenCrossOverKey) }
     }
 
-    static func all() -> [Requirement] {
+    static func bottleRequirements() -> [Requirement] {
         let xcode = checkXcode()
         return [xcode, checkMetal(xcodeReady: xcode.ok), checkRosetta(), checkCrossOver()]
     }
@@ -216,11 +216,11 @@ enum SystemCheck {
 
     static func checkRosetta() -> Requirement {
         let title = String(localized: "Rosetta 2")
-        if FileManager.default.fileExists(atPath: "/Library/Apple/usr/libexec/oah/libRosettaRuntime") {
+        if runCommand("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]).ok {
             return Requirement(kind: .rosetta, title: title, ok: true, detail: String(localized: "Installed"))
         }
         return Requirement(kind: .rosetta, title: title, ok: false,
-                           detail: String(localized: "CrossOver runs Windows games as Intel code."),
+                           detail: String(localized: "The bottle installer runs Intel smoke tests and needs x86_64 execution."),
                            fix: .administrator("/usr/sbin/softwareupdate --install-rosetta --agree-to-license"),
                            fixTitle: String(localized: "Install"))
     }
@@ -270,9 +270,9 @@ enum Chip {
     }
 
     /// Apple GPU family 10 (M5 and newer) runs FSR's INT8 network natively.
-    static var hasNeuralAccelerators: Bool {
+    static let hasNeuralAccelerators: Bool = {
         guard let device = MTLCreateSystemDefaultDevice(),
               let family = MTLGPUFamily(rawValue: 1010) else { return false }
         return device.supportsFamily(family)
-    }
+    }()
 }

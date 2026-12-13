@@ -2,8 +2,11 @@
 
 `FSR4-MAC  /  NATIVE METAL  /  APPLE SILICON  /  v4.7`
 
-AMD **FSR 4.1.2 INT8 Lite** upscaling and **ANR frame generation**, running natively on Apple Silicon.
-Works as a standalone tool and inside games via CrossOver (**DLSS → FSR 4**).
+Use **FSR 4.1.1 Full** or **FSR 4.1.2 INT8 Lite** in games that use MetalFX
+Temporal on Apple Silicon. The project also includes a standalone benchmark
+and experimental ANR frame generation.
+
+[Play with FSR 4](#02--play-with-fsr-4) · [Integrate with a launcher or recompiled game](#integrate-with-a-launcher-or-recompiled-game)
 
 ![FSR 4 and ANR FG optimization timeline on Apple M5](docs/images/optimization-timeline.jpg)
 
@@ -18,25 +21,130 @@ Full numbers: [v4.7](docs/releases/v4.7.md) · [v4.6](docs/releases/v4.6.md) · 
 | | |
 | --- | --- |
 | **Mac** | Apple Silicon. Fastest on M5; M1-M4 use the `simd` backend, not benchmarked on those chips yet ([hardware](docs/HARDWARE.md)) |
-| **macOS** | 26+ with Xcode 26+ and the Metal Toolchain (macOS 27 SDK / Xcode 27 supported) |
-| **Tools** | Python 3 |
-| **Games** | CrossOver 24 or newer (26 supported) and Rosetta 2 |
+| **macOS** | 26 or newer |
+
+The [native runtime package](docs/NATIVE_RUNTIME.md) uses the Metal compiler built into
+macOS for Full and Lite. Its build tools stay on the developer's Mac. The existing
+standalone source build and bottle installer use Xcode 26+, the Metal Toolchain and Python 3.
 
 ---
 
-## 02 / Install with the app
+## 02 / Play with FSR 4
 
-1. Download **FSR4-Installer-v4.7.dmg** from the
-   [latest release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest)
-   and drag **FSR4 Installer** to Applications.
+**Games and bottles** lists Mac games, Steam games and CrossOver bottles together.
+Select a row to see the actions for that type. Use **Add** to choose a game or
+bottle manually and **Refresh List** to rescan all sources.
+
+Published v4.7 builds predate the unified list. For Mac games, Steam launch
+options and the NotProton plugin, use a [current launcher build](docs/NATIVE_RUNTIME.md#launcher-build).
+
+| Where you play | What to do |
+| --- | --- |
+| Native Mac app | Select the game and press **Launch**. |
+| Native Mac game on Steam | Choose **Launch** to set up and play through Steam. |
+| Windows game through NotProton | Install the plugin once, then enable it per game in Steam. |
+| Windows game in a CrossOver bottle | Install into the bottle and keep launching from CrossOver. |
+
+The header menu switches the global upscaler during play. Choose
+**FSR 4 Lite**, **FSR 4 Full** (default), or **Use system default** to let macOS
+select its own scaler. The menu also offers Reduced Grid (RG) and experimental
+MetalFX variants. Performance tiers use [M5 reference timings](docs/NATIVE_RUNTIME.md#mode-selection).
+Quality tiers give a general guide and can vary by game. Set the render resolution or quality preset in the game.
+
+Native games, compatible hosts, the plugin and launcher-managed bottles
+apply a change when they next upscale a frame. Restart games using a previous
+hook once after updating the launcher. Older plugins and bottle hooks need a one-time
+update for this behavior. Use **Update Plugin** or reinstall into the bottle.
+The bottle panel can still adjust FSR during play.
+
+### Share FSR 4 with other launchers and games
+
+Move the launcher to its permanent location before opening it. On each launch
+it registers the bundled runtime and makes FSR 4 the default if the default
+path is empty. Only apps that implement [MetalFX Overrides](docs/METALFX_OVERRIDES.md)
+use this preference. If another provider is selected, use **Make Default** in
+the header and confirm the change.
+
+The **MetalFX Overrides** menu lets you register, unregister, change the
+default or reveal the registration in Finder. **Clear Default** keeps FSR 4
+registered and selects the most recently registered valid alternative, or
+system MetalFX if none is available. Unregistering the active provider does
+the same before removing its link. Unregister before moving or deleting the
+app. Reopening it registers it again and claims any empty default.
+
+### Mac games
+
+Enable **View → Show FSR 4 in Menu Bar** to keep the launcher running when you
+close its window. Click the menu bar icon to reopen the launcher. Use **Quit**
+to exit completely. The launcher remembers this preference across launches.
+
+1. Open the launcher. The launcher checks Applications, your user Applications
+   folder and installed Steam library manifests. It looks for MetalFX Temporal
+   references in Apple Silicon games and their renderer libraries.
+2. Use **All** for uncertain matches or **Add → Add Game…** to select another
+   Mac app. **Add → Add Game Folder…** scans a folder and up to two levels of
+   subfolders on each refresh. **Add → Stop Scanning Folder** forgets that location.
+   Detection is a hint. The game must allow the hook and use a supported
+   temporal scaler while playing.
+3. Choose a mode, press **Launch** and enable MetalFX Temporal in
+   the game. A normal launch outside this app keeps the game's original settings.
+   The launcher does not change or re-sign the game.
+
+A yellow **Hardened Runtime** or **Library Validation** warning means the executable's signing policy blocks the separately
+signed hook. Select **Setup** to see the missing exceptions and copy
+instructions for a developer working on an authorized test build. Hardened
+games that already allow both exceptions can still launch. **Signing unknown**
+means the signature could not be inspected. A successful check does not confirm
+that the game will actually use MetalFX Temporal.
+
+### Native Steam games (experimental)
+
+Put the launcher in its final location. Click **Launch** next to a native Steam
+game and choose **Copy Launch Option**. In Steam, right-click the game, open
+**Properties → General** and save any existing launch options before pasting
+the command into **Launch Options**. Close Properties and click **Launch** in
+FSR 4 or **Play** in Steam. Select **MetalFX Temporal** in the game.
+
+**Skip these instructions next time** takes effect when you click **Launch**.
+Right-click the game in FSR 4 and choose **Steam Launch Options…** to reopen
+setup. Moving FSR 4 changes the command, so copy it again after a move.
+Restore the previous options to undo setup or before switching to a Windows
+compatibility tool. Games assigned to NotProton use the plugin workflow.
+
+Steam must expand `%command%` to the native game's app or executable. The helper
+keeps Steam's arguments and overlay libraries and replaces its own process with
+the game. Titles using another launcher or blocking external code may not work.
+The app never edits Steam configuration files. Windows games in Steam inside
+a CrossOver bottle use the bottle workflow below.
+
+### NotProton plugin (experimental)
+
+With [NotProton 1.3 or newer](https://github.com/NotProtonNot/NotProton/releases),
+click **Setup** next to the game and choose **Install Plugin**. **Update Plugin**
+refreshes the private runtime. All enabled games read the shared mode
+when they start. **Uninstall** removes the managed files.
+
+In Steam, open the game's **Properties → Compatibility** and enable **FSR 4**.
+Turn it off there to opt out. NotProton requires per-game activation. For
+D3DMetal, enable the DLSS bridge and select DLSS Super Resolution in the game.
+Only a renderer using MetalFX Temporal will benefit. Start the game in Steam
+or use **Launch** for games explicitly mapped to NotProton. This
+launches via Steam and preserves its compatibility tool selection. If prompted
+to install, enable the switch before launching. Do not add the native Steam
+launch option for these games.
+
+### CrossOver bottles
+
+1. Use the current launcher or download the bottle-only installer from the
+   [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7).
+   Drag **FSR4 Installer** to Applications.
 2. First launch: the app is not notarized. Open **System Settings → Privacy & Security → Open Anyway**
    (or `xattr -dr com.apple.quarantine "/Applications/FSR4 Installer.app"`).
-3. The app checks Xcode, the Metal Toolchain, Rosetta and CrossOver and offers a button for anything missing.
-   CrossOver is found under any name; otherwise press **Choose…**.
-4. Quit the game and its bottle, pick the bottle and a mode, press **Install** (about a minute).
-   Start the game and turn on **DLSS**.
-
-![FSR4 Installer](docs/images/installer.png)
+3. Find the **CrossOver bottle** row in **Games and bottles**. Use **Add → Choose bottle folder…** for other locations.
+4. Quit the game and close its bottle. Choose a mode, click **Install** next to the bottle and confirm installation. Use **Setup** for an installed bottle.
+   The source installer checks the build tools, CrossOver 24+ with D3DMetal and the
+   ability to run its Intel tests (usually via Rosetta 2) at this step. Older releases
+   may show these checks at startup. Start the game and turn on **DLSS**.
 
 > **What gets changed.** Files live in `~/Library/Application Support/fsr4-native-macos`.
 > CrossOver 24/25: `CrossOver.app` is never touched, the bottle points at a patched copy of D3DMetal.
@@ -47,7 +155,110 @@ Step-by-step: [GUIDE.md](docs/GUIDE.md) (Russian) · [INSTALL.md](tools/crossove
 
 ---
 
+## Integrate with a launcher or recompiled game
+
+Use [MetalFX Overrides v1](docs/METALFX_OVERRIDES.md) to support any registered
+provider. For direct integration with a specific FSR 4 installation, see the
+[app bundle manifest](docs/NATIVE_RUNTIME.md#discovery-for-other-launchers).
+
+**For iOS IPA builders**, read the optional [iOS static library metadata](docs/METALFX_OVERRIDES.md#optional-ios-static-libraries)
+from the registered provider. The [model selection API](docs/NATIVE_RUNTIME.md#selecting-a-model)
+lets the host choose Lite, Full or either reduced-grid variant before rendering.
+
+**On macOS, keep using Apple's MetalFX Temporal API.** Load `libfsr4hook.dylib` once in the
+process that creates the scaler, before the first scaler is created. The hook
+intercepts both `newTemporalScalerWithDevice:` and the `compiler:` variant.
+Your renderer keeps supplying the usual color, depth, motion vectors, jitter,
+exposure and reset state. If FSR 4 declines a frame, the original MetalFX
+encoder handles it. Spatial-only scaling and a plain final image are insufficient.
+
+| Where does rendering happen? | Integration |
+| --- | --- |
+| A Mac game started by your launcher | Set the child process environment before launch. |
+| Your recompile, emulator or game engine | Load the hook during renderer startup with `dlopen`. |
+| Steam or a compatibility tool starts a separate renderer | Use its launch option or plugin. Loading the hook in a launcher UI has no effect on another process. |
+
+Offer **Use FSR 4** in the game's settings. Remember explicit opt-outs by
+game ID. Check availability again on each launch and keep the original path
+when disabled or unavailable. Apply changes on the next launch.
+
+### 1. Resolve the user's default
+
+Use the shared filesystem convention. The following Swift snippets go together.
+Pass your own trust check for the resolved library (for example, verify the
+expected publisher). A symlink, manifest or provider ID alone cannot establish trust.
+For a per-game selection, replace `default` with `providers/<id>` using a
+registered provider ID. If the user disables overrides, skip loading entirely.
+
+```swift
+import Foundation
+import Darwin
+
+func defaultOverride(trusted: (URL) -> Bool) -> URL? {
+    let folder = URL.applicationSupportDirectory
+        .appendingPathComponent("MetalFX Overrides/default")
+        .resolvingSymlinksInPath()
+    let library = folder.appendingPathComponent("libMetalFXOverride.dylib")
+        .resolvingSymlinksInPath()
+    guard library.path.hasPrefix(folder.path + "/"), !library.path.contains(":"),
+          FileManager.default.isReadableFile(atPath: library.path),
+          trusted(library) else { return nil }
+    return library
+}
+```
+
+Hosts that offer a provider picker can read each provider's `manifest.json`
+without loading executable code. Match the architecture of the rendering
+process and check its signing policy. The FSR 4 provider includes arm64 and
+x86_64 slices. The provider manages its own settings.
+
+### 2A. Launcher that starts the game
+
+If `defaultOverride` returns a URL, pass it to this function before
+`try game.run()`. Only use it with a game that allows external libraries.
+A failed preload can stop startup before MetalFX runs. Keep a normal launch
+option available.
+
+```swift
+func configureGame(_ game: Process, library: URL) {
+    var env = game.environment ?? ProcessInfo.processInfo.environment
+    let existing = (env["DYLD_INSERT_LIBRARIES"] ?? "").split(separator: ":").map(String.init)
+    env["DYLD_INSERT_LIBRARIES"] = ([library.path] + existing.filter { $0 != library.path })
+        .joined(separator: ":")
+    game.environment = env
+}
+```
+
+### 2B. Recompile or engine that owns the renderer
+
+Call this once before creating the first MetalFX scaler. Keep the library loaded
+for the process lifetime. Unloading it could leave MetalFX methods pointing
+into unloaded code. Continue with the normal renderer if loading fails.
+
+```swift
+func loadOverride(_ library: URL) -> Bool {
+    if dlopen(library.path, RTLD_NOW | RTLD_LOCAL) != nil { return true }
+    if let error = dlerror() { NSLog("MetalFX override: %@", String(cString: error)) }
+    return false
+}
+```
+
+### 3. Verify the integration
+
+With FSR 4 selected, capture the renderer's stderr. Look for `[fsr4] loaded pid=` in the correct
+process, then `swizzled MTLFXTemporalScalerDescriptor`, then `scaler … created`.
+Those messages confirm setup. During gameplay, look for `4.1.1 encoded owner=`
+(Full) or `4.1.2 encoded owner=` (Lite) with a backend and variant to confirm
+that the runtime encoded a frame.
+Test once with the override disabled and again with no override registered.
+Both runs should use stock MetalFX.
+
+---
+
 ## 03 / Install from source
+
+To build the **launcher app**, follow the [launcher build instructions](docs/NATIVE_RUNTIME.md#launcher-build).
+The commands below install directly into a **CrossOver bottle**.
 
 ```sh
 xcodebuild -downloadComponent MetalToolchain
@@ -94,8 +305,16 @@ More: [CrossOver details](docs/CROSSOVER.md)
 
 ## 05 / ANR frame generation `experimental`
 
-A native Metal ANR runtime replaces the **MetalFX FG that D3DMetal uses for DLSS FG**.
-Turn on DLSS Frame Generation in the game.
+[Build the ANR runtime](tools/anr/README.md) from the FG-V.B20 add-on.
+Choose **MetalFX Overrides → Set Up ANR… → Import Runtime Folder…** and
+select the generated `out/anr_runtime_v20` folder. The launcher validates
+and copies the files locally. The Frame Generation picker appears after import.
+
+Select **ANR 2×** or **ANR 3×** and restart the game. Enable frame generation
+in the game. The game or its compatibility layer must use MetalFX interpolation.
+For CrossOver or NotProton, DLSS Frame Generation must reach MetalFX through
+the graphics bridge. Update older NotProton plugins or reinstall older launcher
+bottles to pick up the new hook. **Use system default** restores MetalFX.
 
 | | |
 | --- | --- |
@@ -104,10 +323,6 @@ Turn on DLSS Frame Generation in the game.
 | **Color** | Native `srgb8`, `pq10`, `scrgb16`, no round-trip conversion |
 | **Modes** | `ANR 2x` and `ANR 3x` (`t=1/3` and `t=2/3` from one pair pass) |
 | **M5 cost** | **2.82 ms** in 2x, **4.22 ms** in 3x (1080p PQ10, cool ABBA; post-v4.3 kernels: MPP NAX `conv_fuse_packed_m1` −62%..−70%, `occl_flags` −15%..−16%, `conv_packed_m1` −10%, `reverse_gather` −8%) |
-
-```sh
-python3 tools/anr/prepare.py --addon /path/to/anr-fg-V.B20-addon.zip --output build/anr_runtime_v20
-```
 
 ANR weights and compiled shaders stay local under `build/` and are never distributed.
 Live ANR now allocates depth/motion scratch lazily, uses render-sized `anr_import_dm` on exact 1:1/2:1 ratios (opt-in `FSR4_ANR_NATIVE_DM=1` for arbitrary ratios, `FSR4_ANR_WAVE_SCHEDULE=1` for opt-in wave reordering), and FSR 4.1.1/4.1.2 elide dead `pad*` dispatches on fully native graphs (`FSR4_SKIP_NATIVE_PAD=0` to disable), coalesce barriers, skip neutral `{1,1}` exposure passes, and deduplicate POST exposure loads.

@@ -395,6 +395,7 @@ class Runtime {
 public:
     Runtime(id<MTLDevice> dev, const std::string &root, const std::string &buildDir)
         : device_(dev), root_(root), buildDir_(buildDir),
+          sourceBundle_([NSFileManager.defaultManager fileExistsAtPath:ns(buildDir+"/runtime-msl-v1")]),
           supportsApple10_(dev && [dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {}
 
     bool copy_output(id cb, View &lifetime, id<MTLTexture> source, Fsr4InputRect sourceRect,
@@ -464,7 +465,13 @@ public:
                 netOpts.ultraPerformance = rgGeom.ultraPerformance;
             }
         }
-        const Options &options = requested.reducedGrid.enabled ? netOpts : requested;
+        // A distributed MSL bundle is read-only. Never spawn build tools in
+        // the host game, even if a requested shader variant is missing.
+        if (sourceBundle_) {
+            if (!requested.reducedGrid.enabled) netOpts = requested;
+            netOpts.allowCompile = false;
+        }
+        const Options &options = (sourceBundle_ || requested.reducedGrid.enabled) ? netOpts : requested;
         const uint32_t netWidth = rgGeom.active ? rgGeom.iw : p.alignedUW;
         const uint32_t netHeight = rgGeom.active ? rgGeom.ih : p.alignedUH;
         const int tier = options.tier ? options.tier : required_tier(netWidth, netHeight);
@@ -956,6 +963,17 @@ private:
     static_assert(kSnapshot + 768 + sizeof(RegionConstants) < FrameSlot::kDone, "snapshot constant region overflow");
     id<MTLDevice> device_;
     std::string root_, buildDir_;
+#if TARGET_OS_IOS
+    static constexpr const char *shaderPath = "/Shaders/";
+    static constexpr const char *modelHeader = "/Shaders/fsr411_model.h";
+    static constexpr const char *initializerPath = "/Models/";
+    std::string modelDirectory() const { return root_ + "/Models"; }
+#else
+    static constexpr const char *shaderPath = "/src/fsr41x/shaders/";
+    static constexpr const char *modelHeader = "/src/fsr41x/fsr411_model.h";
+    static constexpr const char *initializerPath = "/third_party/fsr411/";
+    const std::string &modelDirectory() const { return buildDir_; }
+#endif
     std::map<std::string,std::unique_ptr<Session>> sessions_;
     std::map<std::string,id<MTLComputePipelineState>> helpers_;
     id<MTLLibrary> rgLib_ = nil;
@@ -973,6 +991,7 @@ private:
     int mppEnabled_ = -1;
     std::map<std::pair<int,bool>,uint32_t> mppVerified_; // tiled no-compile source may be an older revision
     bool simdFailed_ = false;
+    const bool sourceBundle_;
     bool supportsApple10_ = false;
     static bool enabled_by_default(const char *key) {
         const char *value = std::getenv(key);
@@ -1277,7 +1296,7 @@ private:
     bool ensure_helpers(std::string &error) {
         if (!helpers_.empty()) return true;
         NSError *e=nil;
-        NSString *source=[NSString stringWithContentsOfFile:ns(root_+"/src/fsr41x/shaders/fsr411_helpers.metal") encoding:NSUTF8StringEncoding error:&e];
+        NSString *source=[NSString stringWithContentsOfFile:ns(root_+shaderPath+"fsr411_helpers.metal") encoding:NSUTF8StringEncoding error:&e];
         if (!source) { error=metal_error(e); return false; }
         MTLCompileOptions *co=[MTLCompileOptions new]; co.languageVersion=MTLLanguageVersion2_3;
         id<MTLLibrary> lib=[device_ newLibraryWithSource:source options:co error:&e];
@@ -1309,7 +1328,7 @@ private:
     bool ensure_rg_library(std::string &error) {
         if (rgLib_) return true;
         NSError *detail = nil;
-        NSString *path = ns(root_ + "/src/fsr41x/shaders/fsr41x_reduced_grid.metal");
+        NSString *path = ns(root_ + shaderPath + "fsr41x_reduced_grid.metal");
         NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&detail];
         MTLCompileOptions *compile = [MTLCompileOptions new];
         compile.languageVersion = MTLLanguageVersion2_3;
@@ -1352,7 +1371,7 @@ private:
 
     bool create_rg_mpp_pipeline() {
         NSError *detail = nil;
-        NSString *path = ns(root_ + "/src/fsr41x/shaders/fsr41x_rg_heads_mpp.metal");
+        NSString *path = ns(root_ + shaderPath + "fsr41x_rg_heads_mpp.metal");
         NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&detail];
         MTLCompileOptions *compile = [MTLCompileOptions new];
         compile.languageVersion = MTLLanguageVersion4_0;
@@ -1433,7 +1452,7 @@ private:
         if (table) return table;
         const std::string model = modelLite ? "lite" : "full";
         const std::string preset = ultraPerformance ? "ultraperformance" : "normal";
-        NSString *path = ns(buildDir_ + "/rg_heads_" + model + "_" + preset + ".bin");
+        NSString *path = ns(modelDirectory() + "/rg_heads_" + model + "_" + preset + ".bin");
         if (![NSFileManager.defaultManager fileExistsAtPath:path] && allowCompile) {
             if (!run(@[@"python3", ns(root_ + "/tools/fsr412/rg_heads_weights.py"), @"--model", ns(model),
                        @"--preset", ns(preset), @"--output", path, @"--root", ns(root_)], error)) return nil;
@@ -1448,6 +1467,10 @@ private:
         return table;
     }
     bool run(NSArray<NSString *> *args, std::string &error) {
+#if TARGET_OS_IOS
+        error = "Missing bundled FSR 4 shaders. Offline compilation is unavailable on iOS.";
+        return false;
+#else
         // Keep stderr in a file: waiting with unread pipes can deadlock a cold
         // shader build. The executable and every argument are passed directly.
         NSString *log=[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID].UUIDString stringByAppendingString:@"-fsr411.log"]];
@@ -1470,6 +1493,7 @@ private:
         fsr4_logf("4.1.1 prepare complete cpuMs=%.3f",([NSDate timeIntervalSinceReferenceDate]-started)*1000);
         [[NSFileManager defaultManager] removeItemAtPath:log error:nil];
         return true;
+#endif
     }
     NSDictionary *json(const std::string &path, std::string &error) {
         NSError *e=nil; NSData *data=[NSData dataWithContentsOfFile:ns(path) options:0 error:&e];
@@ -1507,7 +1531,7 @@ private:
 
     bool load_native(Session &s, bool compile, Kernels kind, std::string &error) {
         const bool useMpp=kind==Kernels::Mpp, useSimd=kind==Kernels::Simd;
-        const std::string dir=buildDir_+(s.modelLite?"/fsr412_native_":"/fsr411_native_")+std::to_string(s.tier)+(s.ultraPerformance?"_ultraperformance":"")
+        const std::string dir=modelDirectory()+(s.modelLite?"/fsr412_native_":"/fsr411_native_")+std::to_string(s.tier)+(s.ultraPerformance?"_ultraperformance":"")
             +(s.profile==Profile::Lossy || s.profile==Profile::Int8LiteLossy?"_lossy":s.profile==Profile::Lossy2?"_lossy2":"");
         // ExactFast differs only in PRE/POST math and shares Exact's network.
         if (compile && s.modelLite) {
@@ -1558,8 +1582,8 @@ private:
         }
         // Native sources include only the ABI header. Compile the saved source
         // as a real Metal library; no half-network substitution is possible.
-        const char *file=useMpp?"/src/fsr41x/shaders/fsr411_mpp.metal":useSimd?"/src/fsr41x/shaders/fsr411_simd.metal":"/src/fsr41x/shaders/fsr411_reference.metal";
-        std::string sourcePath=root_+file;
+        const char *file=useMpp?"fsr411_mpp.metal":useSimd?"fsr411_simd.metal":"fsr411_reference.metal";
+        std::string sourcePath=root_+shaderPath+file;
         if(s.neuralTileSize) {
             const std::string gated=dir+"/tiled_"+kernels_label(kind)+".metal";
             if(compile && !run(@[@"python3",ns(root_+"/tools/fsr412/neural_tiling.py"),
@@ -1567,7 +1591,7 @@ private:
             sourcePath=gated;
         }
         NSString *source=[NSString stringWithContentsOfFile:ns(sourcePath) encoding:NSUTF8StringEncoding error:nil];
-        NSString *header=[NSString stringWithContentsOfFile:ns(root_+"/src/fsr41x/fsr411_model.h") encoding:NSUTF8StringEncoding error:nil];
+        NSString *header=[NSString stringWithContentsOfFile:ns(root_+modelHeader) encoding:NSUTF8StringEncoding error:nil];
         if (!source || !header) { error="missing native 4.1.1 Metal source"; return false; }
         source=[source stringByReplacingOccurrencesOfString:@"#include \"fsr411_model.h\"" withString:header];
         NSError *e=nil; MTLCompileOptions *co=[MTLCompileOptions new];
@@ -1748,7 +1772,7 @@ private:
                 error="FSR 4.1.1 POST CNB layout metadata mismatch";return nullptr;
             }
         }
-        NSData *init=[NSData dataWithContentsOfFile:ns(root_+"/third_party/fsr411/"+
+        NSData *init=[NSData dataWithContentsOfFile:ns(root_+initializerPath+
             (o.ultraPerformance?"initializers-ultraperformance.bin":"initializers.bin"))];
         if (init.length!=131072 || !s->scratchBytes) { error="missing real FSR 4.1.1 initializer"; return nullptr; }
         s->initializer=[device_ newBufferWithBytes:init.bytes length:init.length options:MTLResourceStorageModeShared];

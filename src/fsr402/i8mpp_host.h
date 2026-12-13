@@ -71,11 +71,15 @@ struct I8Mpp {
             && (stat(tool.c_str(), &sg) != 0 || sm.st_mtime >= sg.st_mtime);
         if (generated) *generated = !fresh;
         if (!fresh) {
+#if TARGET_OS_IOS
+            err = "Missing bundled i8mpp manifest"; return false;
+#else
             char cmd[2048];
             snprintf(cmd, sizeof cmd,
                      "python3 '%s' --root '%s' --preset %s --res %s --outdir '%s'",
                      tool.c_str(), root.c_str(), preset.c_str(), res, gendir.c_str());
             if (system(cmd) != 0) { err = "gen_i8mpp failed"; return false; }
+#endif
         }
         std::vector<uint8_t> mjv;
         if (!read_all(manifest, mjv)) { err = readError; return false; }
@@ -172,11 +176,15 @@ struct I8Mpp {
         snprintf(base, sizeof base, "%s/i8mpp_%016llx", outdir.c_str(), (unsigned long long)hsh);
         std::string mlib = std::string(base) + ".metallib";
         if (!read_all(mlib, src)) {
+#if TARGET_OS_IOS
+            error = "Missing bundled i8mpp library"; return false;
+#else
             char cmd[2048];
             snprintf(cmd, sizeof cmd,
                      "$(xcrun -f metal) -std=metal4.0 -O3 %s -c '%s' -o '%s.air' && $(xcrun -f metallib) '%s.air' -o '%s'",
                      macros, metalSrc.c_str(), base, base, mlib.c_str());
             if (system(cmd) != 0) { error = "i8mpp: xcrun metal compile failed"; return false; }
+#endif
         }
         id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:mlib.c_str()]] error:&err];
         if (!lib) { error = std::string("i8mpp metallib: ") + err.localizedDescription.UTF8String; return false; }

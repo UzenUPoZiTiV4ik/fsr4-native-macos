@@ -93,7 +93,7 @@ def uses_reduced_grid(profile: str, env=None) -> bool:
 LITE_PROFILES = ("int8-lite", "int8-lite-pixfix", "int8-lite-hair", *LITE_LOSSY_PROFILES)
 LEGACY_PROFILES = ("exact", "exact-fast", "lossy", "lossy2", "fsr4")
 PROFILES = (*LITE_PROFILES, *LEGACY_PROFILES, "netal")
-OURS = (KEY, LOG_KEY, ROOT_KEY, REPLACE_KEY, PANEL_KEY, VERSION_KEY, PROFILE_KEY, FRAMEWORK_KEY,
+OURS = ("FSR4_GLOBAL_MODE", KEY, LOG_KEY, ROOT_KEY, REPLACE_KEY, PANEL_KEY, VERSION_KEY, PROFILE_KEY, FRAMEWORK_KEY,
         NETAL_RUNTIME_KEY, FG_KEY, ANR_RUNTIME_KEY)
 
 
@@ -1072,6 +1072,8 @@ def cmd_install(args):
             values[PROFILE_KEY] = args.profile
         if netal_source and netal_runtime:
             values[NETAL_RUNTIME_KEY] = str(netal_runtime)
+        if args.global_mode:
+            values["FSR4_GLOBAL_MODE"] = "1"
         if args.panel:
             values[PANEL_KEY] = "1"   # status/sharpness panel in the game process
         # DLSS reaches MetalFX only with this D3DMetal switch. Not in OURS:
@@ -1081,8 +1083,10 @@ def cmd_install(args):
             # Keep only the key of the mode actually used.
             conf_remove(bottle, [FRAMEWORK_KEY] if mode == "redirect" else [KEY])
             conf_set(bottle, values)
-            select_frame_generation(fg)
-            select_panel_profile("fsr4" if args.fsr_version == "4.0.2" else args.profile)
+            if not args.global_mode or fg != "metalfx":
+                select_frame_generation(fg)
+            if not args.global_mode:
+                select_panel_profile("fsr4" if args.fsr_version == "4.0.2" else args.profile)
         except BaseException:
             if installed and not other_bottles_using(installed, bottle):
                 restore_inplace(installed)
@@ -1152,6 +1156,7 @@ def main():
     i.add_argument("--frame-generation", choices=("metalfx", "anr", "anr3x"), default="metalfx",
                    help="replace MetalFX FG used for DLSS FG with experimental ANR (2x: anr, 3x: anr3x)")
     i.add_argument("--anr-runtime", default="", help="prepared ANR Metal runtime or resolution-profile directory")
+    i.add_argument("--global-mode", action="store_true", help="resolve the launcher mode at game startup")
     i.add_argument("--panel", action="store_true",
                    help="also set FSR4_PANEL=1 in the bottle (status/sharpness panel)")
     i.set_defaults(func=cmd_install)

@@ -10,10 +10,12 @@ tools/crossover/crossover_fsr4.py there.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -36,6 +38,12 @@ def run(cmd, **kw):
     subprocess.check_call([str(c) for c in cmd], **kw)
 
 
+# Include the launcher's mode routing even when the bottle baseline is a
+# release commit. Keep unrelated working-tree GPU experiments out of the tar.
+MODE_SOURCES = ("hook/anr_metalfx.mm", "src/anr/anr_live.mm", "hook/fsr4_metalfx.m", "hook/fsr4_temporal.h", "hook/fsr4_activity.h", "src/live/fsr4_live.mm",
+                "tools/crossover/crossover_fsr4.py")
+
+
 def build_payload(rev: str, dest: Path) -> int:
     """Files of `rev` that the CrossOver install needs, as a tar.gz without a
     top-level folder. Returns the file count."""
@@ -43,13 +51,19 @@ def build_payload(rev: str, dest: Path) -> int:
     count = 0
     with tarfile.open(fileobj=io.BytesIO(tar)) as src, tarfile.open(dest, "w:gz", compresslevel=9) as dst:
         for member in src.getmembers():
-            if not member.isfile() or not package_release.included(member.name):
+            if not member.isfile() or member.name in MODE_SOURCES or not package_release.included(member.name):
                 continue
             info = tarfile.TarInfo(member.name)
             info.size = member.size
             info.mode = member.mode
             info.mtime = 1767225600  # 2026-01-01: reproducible archive
             dst.addfile(info, src.extractfile(member))
+            count += 1
+        for name in MODE_SOURCES:
+            data = (ROOT / name).read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), 0o755 if name.endswith(".py") else 0o644, 1767225600
+            dst.addfile(info, io.BytesIO(data))
             count += 1
         guide = (ROOT / "tools" / "crossover" / "INSTALL.md").read_bytes()
         info = tarfile.TarInfo("INSTALL.md")
@@ -73,7 +87,22 @@ def build_icon(resources: Path, scratch: Path):
     iconset = scratch / "AppIcon.iconset"
     iconset.mkdir()
     run([panel, "--make-icon", iconset])
-    run(["iconutil", "-c", "icns", iconset, "-o", resources / "AppIcon.icns"])
+    write_icon(iconset, resources / "AppIcon.icns")
+
+
+def write_icon(iconset: Path, output: Path):
+    # PNG-backed ICNS chunks also work on headless builders where iconutil
+    # rejects the iconset despite every expected PNG being present.
+    def chunk(tag, data):
+        return struct.pack(">4sI", tag, len(data) + 8) + data
+
+    images = []
+    for size, normal, retina in [(16, b"icp4", b"ic11"), (32, b"icp5", b"ic12"),
+                                 (128, b"ic07", b"ic13"), (256, b"ic08", b"ic14"),
+                                 (512, b"ic09", b"ic10")]:
+        for suffix, code in [("", normal), ("@2x", retina)]:
+            images.append(chunk(code, (iconset / f"icon_{size}x{size}{suffix}.png").read_bytes()))
+    output.write_bytes(chunk(b"icns", b"".join(images)))
 
 
 def info_plist(version: str) -> str:
@@ -86,6 +115,20 @@ def info_plist(version: str) -> str:
   <key>CFBundleExecutable</key><string>{APP_NAME}</string>
   <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>FSR4Runtime</key><dict>
+    <key>SchemaVersion</key><integer>1</integer>
+    <key>LiveABI</key><integer>2</integer>
+    <key>Root</key><string>Contents/Resources/NativeRuntime</string>
+    <key>Library</key><string>libfsr4hook.dylib</string>
+    <key>iOS</key><dict>
+      <key>Library</key><string>Contents/Resources/NativeRuntime/iOS/libfsr4.a</string>
+      <key>Headers</key><string>Contents/Resources/NativeRuntime/iOS/include/live</string>
+      <key>MinimumOSVersion</key><string>26.0</string>
+      <key>Architecture</key><string>arm64</string>
+      <key>Resources</key><string>Contents/Resources/NativeRuntime/iOS/Resources</string>
+    </dict>
+    <key>Profiles</key><array><string>exact-fast</string><string>int8-lite</string></array>
+  </dict>
   <key>CFBundleShortVersionString</key><string>{short}</string>
   <key>CFBundleVersion</key><string>{short}</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -107,6 +150,69 @@ def macro_plugin_args() -> list:
     return ["-plugin-path", str(plugins)] if plugins.is_dir() else []
 
 
+def override_manifest(version: str):
+    # Paths are relative to the registered provider, independent of the Mac app.
+    return {
+        "schemaVersion": 1,
+        "id": "io.github.uzenupozitiv4ik.fsr4-native-macos",
+        "name": "AMD FSR 4",
+        "version": version.lstrip("v"),
+        "kind": "manager",
+        "overrides": ["temporal-upscaling"],
+        "ios": {
+            "staticLibrary": "iOS/libfsr4.a",
+            "headers": "iOS/include/live",
+            "architecture": "arm64",
+            "minimumOSVersion": "26.0",
+            "overrides": ["temporal-upscaling"],
+            "api": "fsr4-live-v2",
+            "resources": "iOS/Resources",
+            "models": [
+                {"id": "int8-lite", "name": "FSR 4 Lite"},
+                {"id": "exact-fast", "name": "FSR 4 Full"},
+                {"id": "int8-lite-lossy", "name": "FSR 4 Lite RG"},
+                {"id": "lossy2", "name": "FSR 4 Full RG"},
+            ],
+        },
+    }
+
+
+def package_override(runtime: Path, version: str):
+    manifest = override_manifest(version)
+    (runtime / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (runtime / "libMetalFXOverride.dylib").symlink_to("libfsr4hook.dylib")
+
+    # Hosts require a local library in each provider. Share the larger shader assets.
+    anr = runtime.with_name(runtime.name + "ANR")
+    anr.mkdir()
+    manifest["overrides"].append("frame-generation")
+    (anr / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    shutil.copy2(runtime / "libfsr4hook.dylib", anr / "libMetalFXOverride.dylib")
+    for folder in ("build", "src", "third_party", "iOS"):
+        (anr / folder).symlink_to(Path("..") / runtime.name / folder)
+
+
+def package_anr(resources: Path):
+    shutil.copyfile(ROOT / "tools/anr/README.md", resources / "ANR-README.txt")
+
+
+def build_native(contents: Path, version: str):
+    """Generate the shared universal runtime and Steam's per-game launch helper."""
+    from itertools import product
+    helper = contents / "Helpers" / "FSR4Steam"
+    helper.parent.mkdir()
+    run(["xcrun", "clang", "-O2", "-fobjc-arc", "-arch", "arm64", f"-mmacosx-version-min={MIN_MACOS}",
+         "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
+         HERE / "TemporalProbe.m", "-o", helper.parent / "TemporalProbe"])
+    run(["xcrun", "swiftc", "-O", "-swift-version", "6", "-target", f"arm64-apple-macos{MIN_MACOS}",
+         HERE / "Sources/NativeLaunch.swift", HERE / "Sources/GameSigning.swift", HERE / "Steam/main.swift", "-o", helper])
+    # The native MetalFX bridge defaults to linear colour. Cover every
+    # depth, motion resolution, jitter and auto-exposure combination.
+    variants = [f"{d},{m},{j},0,{e}" for d, m, j, e in product(range(2), repeat=4)]
+    run([sys.executable, ROOT / "tools/native/build_runtime.py", contents / "Resources/NativeRuntime",
+         "--presets", "normal", "ultraperformance", "--variants", *variants])
+
+
 def build_app(version: str, rev: str, out: Path) -> Path:
     app = out / f"{APP_NAME}.app"
     if app.exists():
@@ -122,8 +228,14 @@ def build_app(version: str, rev: str, out: Path) -> Path:
         shutil.copytree(lproj, resources / lproj.name)
     with tempfile.TemporaryDirectory() as scratch:
         build_icon(resources, Path(scratch))
+    build_native(app / "Contents", version)
+    run([sys.executable, ROOT / "tools/native/build_ios.py", resources / "NativeRuntime/iOS",
+         "--runtime", resources / "NativeRuntime"])
+    package_override(resources / "NativeRuntime", version)
+    package_anr(resources)
     commit = subprocess.check_output(["git", "rev-parse", "--short", rev], cwd=ROOT, text=True).strip()
     count = build_payload(rev, resources / "payload.tar.gz")
+    commit += "-" + hashlib.sha256(b"".join((ROOT / name).read_bytes() for name in MODE_SOURCES)).hexdigest()[:12]
     (resources / "payload.json").write_text(json.dumps({"version": version, "commit": commit}) + "\n")
     print(f"payload: {count} files from {commit}, "
           f"{(resources / 'payload.tar.gz').stat().st_size / 1e6:.1f} MB")
@@ -138,11 +250,11 @@ def build_dmg(app: Path, version: str, out: Path) -> Path:
     if dmg.exists():
         dmg.unlink()
     with tempfile.TemporaryDirectory() as scratch:
-        stage = Path(scratch) / "FSR 4 for CrossOver"
+        stage = Path(scratch) / APP_NAME
         stage.mkdir()
         run(["ditto", app, stage / app.name])
         os.symlink("/Applications", stage / "Applications")
-        run(["hdiutil", "create", "-volname", "FSR 4 for CrossOver", "-srcfolder", stage,
+        run(["hdiutil", "create", "-volname", APP_NAME, "-srcfolder", stage,
              "-fs", "HFS+", "-format", "ULFO", "-ov", dmg])
     print(f"{dmg}: {dmg.stat().st_size / 1e6:.1f} MB")
     return dmg

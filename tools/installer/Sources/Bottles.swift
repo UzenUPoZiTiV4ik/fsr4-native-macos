@@ -12,6 +12,7 @@ struct Bottle: Identifiable, Hashable, Sendable {
     /// FSR4_PROFILE: lossy (FSR 4.1 Lite), exact-fast (FSR 4.1), ...
     let profile: String?
     let panel: Bool
+    var globalMode = false
 
     var id: String { conf.path }
 }
@@ -106,10 +107,10 @@ enum Bottles {
             installed: values["D3DMETAL_FRAMEWORK_PATH"] != nil || values["FSR4_FRAMEWORK"] != nil,
             root: values["FSR4_ROOT"],
             profile: values["FSR4_PROFILE"],
-            panel: values["FSR4_PANEL"] == "1")
+            panel: values["FSR4_PANEL"] == "1", globalMode: values["FSR4_GLOBAL_MODE"] == "1")
     }
 
-    static func list(in directory: URL? = nil) -> [Bottle] {
+    static func list(in directory: URL? = nil, apps: [URL]? = nil) -> [Bottle] {
         let environment = ProcessInfo.processInfo.environment
         let roots: [URL]
         if let directory {
@@ -117,7 +118,7 @@ enum Bottles {
         } else if environment["FSR4_INSTALLER_BOTTLES"]?.isEmpty == false {
             roots = [self.directory]
         } else {
-            roots = searchDirectories(base: self.directory, apps: SystemCheck.crossoverApps, environment: environment)
+            roots = searchDirectories(base: self.directory, apps: apps ?? SystemCheck.crossoverApps, environment: environment)
         }
         return list(in: roots)
     }

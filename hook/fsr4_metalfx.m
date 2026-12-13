@@ -9,13 +9,19 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <MetalFX/MetalFX.h>
+#import "fsr4_temporal.h"
+#import "fsr4_activity.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <stdio.h>
 #import <stdarg.h>
 #import <string.h>
 #import <unistd.h>
+#import <fcntl.h>
+#import <sys/mman.h>
+#import <dispatch/dispatch.h>
+#import <stdatomic.h>
+#import <time.h>
 #import "../src/live/fsr4_live.h"
 
 // A newer hook may be loaded beside an older encoder. Never read a V2-sized
@@ -26,10 +32,25 @@ extern void fsr4_invalidate_live_owner(void *, void *) __attribute__((weak_impor
 extern void fsr4_release_live_owner(void *, void *) __attribute__((weak_import));
 extern void fsr4_display_attach_device(void *) __attribute__((weak_import));
 
+// Positive values match the live panel profiles. Negative values select MetalFX.
+typedef NS_ENUM(int, UpscalerMode) {
+    ModeSystem = -1, ModeV3 = -2, ModeV4 = -3, ModeBBR = -4,
+    ModeUnmanaged = 0, ModeFull = 2, ModeFullRG = 4, ModeLite = 5, ModeLiteRG = 7
+};
+extern void fsr4_live_select_global_profile(int profile);
+static UpscalerMode current_mode(void);
+
 @interface Fsr4OwnerLifetime : NSObject {
 @public int flags[4]; SEL offsets[8]; SEL depthReversedSel; BOOL hasFence,replaced; IMP original;
+    UpscalerMode mode;
+    BOOL fallback;
+    uint64_t dimensions;
+    FSR4Window window;
+    FSR4Sampler *sampler;
 }
 @property(nonatomic, strong) id<MTLDevice> device;
+@property(nonatomic, copy) MTLFXTemporalScalerDescriptor *descriptor;
+@property(nonatomic, strong) id<MTLFXTemporalScaler> alternate;
 @property(nonatomic, assign) void *owner;
 @end
 
@@ -127,7 +148,7 @@ static int capture_surface(Fsr4InputSurface *surface, id<MTLTexture> texture,
 }
 
 // Returns 1 if this encode was consumed by FSR4.
-static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lifetime) {
+static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lifetime,BOOL switched) {
     if(!lifetime)return 0;
     id<MTLFXTemporalScaler> s = scaler;
     id<MTLTexture> color = s.colorTexture;
@@ -160,13 +181,16 @@ static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lif
     f->exposure = (__bridge void *)s.exposureTexture;
     f->rw = (uint32_t)rw; f->rh = (uint32_t)rh;
     f->uw = (uint32_t)uw; f->uh = (uint32_t)uh;
+    // Logical extents, including dynamic resolution, before alignment or padding.
+    lifetime->dimensions = (rw | rh | uw | uh) <= UINT16_MAX
+        ? rw | (rh << 16) | (uw << 32) | (uh << 48) : 0;
     // D3DMetal already performed the NGX -> MetalFX conversion. The public
     // MetalFX properties use the same pixel sampling / previous-current
     // conventions as FSR; no additional sign flip or exposure multiplication.
     f->jitterX = s.jitterOffsetX; f->jitterY = s.jitterOffsetY;
     f->mvScaleX = s.motionVectorScaleX; f->mvScaleY = s.motionVectorScaleY;
     f->preExposure = s.preExposure;
-    f->reset = s.reset ? 1 : 0;
+    f->reset = switched || s.reset;
     // macOS 27's private temporal scaler exposes `depthReversed` and its
     // setter but not the protocol's `isDepthReversed` getter, so the property
     // read traps with an unrecognized selector. Probe both spellings instead
@@ -206,20 +230,189 @@ static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lif
     return fsr4_encode_live_frame(f);
 }
 
+// Keep the original timestamp first for older launchers. The hook writes only
+// aggregate values to mapped memory. The kernel releases the lock on exit.
+static int activity_fd = -1;
+typedef struct { uint64_t timestamp, dimensions, fps, fallback, gpuNs; } HookActivityRecord;
+static HookActivityRecord *activity;
+
+static void report_activity(Fsr4OwnerLifetime *owner) {
+    uint64_t cost = 0, timestamp = 0;
+    FSR4Sampler *sampler = owner->sampler;
+    if (sampler && !atomic_load(&sampler->busy)) {
+        cost = sampler->cost;
+        timestamp = sampler->time;
+        sampler->cost = 0;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    fsr4_window_add(&owner->window, now, timestamp, cost);
+    // Sample every frame locally, publish at most 10 times per second per stream.
+    if (now - owner->window.published < 100000000) return;
+    owner->window.published = now;
+    uint64_t frame = owner->window.frameNs;
+    __atomic_store_n(&activity->gpuNs, owner->window.gpuNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&activity->dimensions, owner->dimensions, __ATOMIC_RELAXED);
+    __atomic_store_n(&activity->fps, frame ? (1000000000ULL + frame/2) / frame : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&activity->fallback, owner->fallback, __ATOMIC_RELAXED);
+    __atomic_store_n(&activity->timestamp, now, __ATOMIC_RELEASE);
+}
+
+static char activity_path[PATH_MAX];
+
+static void start_activity(void) {
+    NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Caches/fsr4-native-macos/activity-v1"];
+    if (![NSFileManager.defaultManager createDirectoryAtPath:directory
+        withIntermediateDirectories:YES attributes:nil error:NULL]) return;
+    NSString *file = [directory stringByAppendingFormat:@"/%d-%@.live", getpid(), NSUUID.UUID.UUIDString];
+    if (![file getFileSystemRepresentation:activity_path maxLength:sizeof(activity_path)]) return;
+    int fd = open(activity_path, O_RDWR|O_CREAT|O_EXCL|O_EXLOCK|O_NONBLOCK|O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    if (ftruncate(fd, sizeof(HookActivityRecord)) == 0) {
+        void *page = mmap(NULL, sizeof(HookActivityRecord), PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+        if (page != MAP_FAILED) {
+            activity = page;
+            activity_fd = fd;
+            return;
+        }
+    }
+    unlink(activity_path);
+    close(fd);
+}
+
+__attribute__((destructor)) static void stop_activity(void) {
+    if (activity_fd < 0) return;
+    unlink(activity_path);
+    munmap(activity, sizeof(HookActivityRecord));
+    close(activity_fd);
+}
+
+// Keep the object the game created. Only a classic scaler can switch to a
+// private variant. Metal 4 must keep its compiler and command buffer contract.
+static void switch_mode(id scaler, Fsr4OwnerLifetime *owner, UpscalerMode mode) {
+    owner->mode = mode;
+    memset(&owner->window, 0, sizeof(owner->window));
+    owner->sampler = nil;
+    owner->fallback = NO;
+    owner.alternate = nil;
+    if (mode >= ModeSystem) return;
+    NSString *variant = mode == ModeV3 ? @"V3" : mode == ModeV4 ? @"V4" : @"BBR";
+    if (owner.descriptor) {
+        if (object_getClass(scaler) == NSClassFromString([@"_MFXTemporalScalingEffect" stringByAppendingString:variant]))
+            return;
+        owner.alternate = fsr4_temporal(variant, owner.device, owner.descriptor);
+        if (owner.alternate) return;
+    }
+    owner->fallback = YES;
+    hook_log("MetalFX %s unavailable for this scaler, using system MetalFX", variant.UTF8String);
+}
+
+static BOOL prepare_alternate(id<MTLFXTemporalScaler> s, Fsr4OwnerLifetime *owner, BOOL switched) {
+    id<MTLFXTemporalScaler> t = owner.alternate;
+    @try {
+        t.inputContentWidth = s.inputContentWidth;
+        t.inputContentHeight = s.inputContentHeight;
+        t.colorTexture = s.colorTexture;
+        t.depthTexture = s.depthTexture;
+        t.motionTexture = s.motionTexture;
+        t.outputTexture = s.outputTexture;
+        t.exposureTexture = s.exposureTexture;
+        if (owner.descriptor.reactiveMaskTextureEnabled) t.reactiveMaskTexture = s.reactiveMaskTexture;
+        t.preExposure = s.preExposure;
+        t.jitterOffsetX = s.jitterOffsetX;
+        t.jitterOffsetY = s.jitterOffsetY;
+        t.motionVectorScaleX = s.motionVectorScaleX;
+        t.motionVectorScaleY = s.motionVectorScaleY;
+        if (owner->depthReversedSel)
+            t.depthReversed = ((BOOL (*)(id, SEL))objc_msgSend)(s, owner->depthReversedSel);
+        if (owner->hasFence) t.fence = s.fence;
+        if (@available(macOS 27.0, *)) {
+            if (owner->offsets[0]) t.colorContentOffsetX = s.colorContentOffsetX;
+            if (owner->offsets[1]) t.colorContentOffsetY = s.colorContentOffsetY;
+            if (owner->offsets[2]) t.depthContentOffsetX = s.depthContentOffsetX;
+            if (owner->offsets[3]) t.depthContentOffsetY = s.depthContentOffsetY;
+            if (owner->offsets[4]) t.motionContentOffsetX = s.motionContentOffsetX;
+            if (owner->offsets[5]) t.motionContentOffsetY = s.motionContentOffsetY;
+            if (owner->offsets[6]) t.outputOffsetX = s.outputOffsetX;
+            if (owner->offsets[7]) t.outputOffsetY = s.outputOffsetY;
+            if (owner.descriptor.reactiveMaskTextureEnabled) {
+                t.reactiveMaskContentOffsetX = s.reactiveMaskContentOffsetX;
+                t.reactiveMaskContentOffsetY = s.reactiveMaskContentOffsetY;
+            }
+        }
+        t.reset = switched || s.reset;
+        return YES;
+    } @catch (NSException *error) {
+        hook_log("MetalFX variant rejected input: %s", error.reason.UTF8String);
+        return NO;
+    }
+}
+
 static void hooked_encode(id self, SEL _cmd, id commandBuffer) {
     Fsr4OwnerLifetime *lifetime=objc_getAssociatedObject(self,kLifetimeAssoc);
     IMP orig=lifetime&&lifetime->original?lifetime->original:orig_encode(object_getClass(self));
-    if(g_replace_enabled&&fsr4_replace_encode(self,commandBuffer,lifetime)){
-        lifetime->replaced=YES;return;
-    }
-    if(lifetime&&lifetime->replaced&&fsr4_invalidate_live_owner){
-        fsr4_invalidate_live_owner((__bridge void*)lifetime.device,(__bridge void*)self);lifetime->replaced=NO;
-    }
     if (!orig) {
         hook_log("encode: no original IMP on %s", class_getName(object_getClass(self)));
         return;
     }
-    ((void (*)(id, SEL, id))orig)(self, _cmd, commandBuffer);
+    // Other instances of a swizzled class, including alternate scalers, pass through.
+    if (!lifetime) {
+        ((void (*)(id, SEL, id))orig)(self, _cmd, commandBuffer);
+        return;
+    }
+    UpscalerMode mode = current_mode();
+    BOOL changed = lifetime->mode != mode;
+    BOOL reset = changed && lifetime->mode != ModeUnmanaged;
+    if (changed) switch_mode(self, lifetime, mode);
+    FSR4TimedCommands *timed = nil;
+    if (activity && lifetime.descriptor && [commandBuffer respondsToSelector:@selector(addCompletedHandler:)]) {
+        if (!lifetime->sampler) lifetime->sampler = fsr4_sampler(lifetime.device);
+        FSR4Sampler *sample = lifetime->sampler;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (sample->samples && !atomic_load(&sample->busy) && !sample->cost && now - sample->time >= 50000000) {
+            atomic_store(&sample->busy, true);
+            sample->time = now;
+            [lifetime.device sampleTimestamps:&sample->cpuStart gpuTimestamp:&sample->gpuStart];
+            timed = [FSR4TimedCommands new];
+            timed.target = commandBuffer;
+            timed.samples = sample->samples;
+            commandBuffer = timed;
+        }
+    }
+    if (mode >= 0 && g_replace_enabled && fsr4_replace_encode(self,commandBuffer,lifetime,reset)) {
+        lifetime->fallback = NO;
+        if (timed) fsr4_finish_sample(lifetime->sampler, timed);
+        if (activity) report_activity(lifetime);
+        lifetime->replaced=YES;
+        return;
+    }
+    if (lifetime->replaced) {
+        if (fsr4_invalidate_live_owner)
+            fsr4_invalidate_live_owner((__bridge void*)lifetime.device,(__bridge void*)self);
+        lifetime->replaced=NO;
+        reset = YES;
+    }
+    id<MTLFXTemporalScaler> s = self;
+    if (mode > 0) lifetime->fallback = YES;
+    if (lifetime.alternate && !prepare_alternate(s, lifetime, changed)) {
+        lifetime.alternate = nil;
+        lifetime->fallback = YES;
+        reset = YES;
+    }
+    if (lifetime.alternate) {
+        [lifetime.alternate encodeToCommandBuffer:commandBuffer];
+    } else {
+        BOOL force = reset && !s.reset;
+        if (force) s.reset = YES;
+        ((void (*)(id, SEL, id))orig)(self, _cmd, commandBuffer);
+        if (force) s.reset = NO;
+    }
+    if (timed) fsr4_finish_sample(lifetime->sampler, timed);
+    if (activity) {
+        NSUInteger rw = s.inputContentWidth ?: s.inputWidth, rh = s.inputContentHeight ?: s.inputHeight;
+        lifetime->dimensions = rw | (rh << 16) | (s.outputWidth << 32) | (s.outputHeight << 48);
+        report_activity(lifetime);
+    }
 }
 
 static void install_encode(Class cls) {
@@ -253,6 +446,7 @@ static id hooked_new(id self, SEL _cmd, id device) {
         install_encode(object_getClass(scaler));
         Fsr4OwnerLifetime *lifetime=objc_getAssociatedObject(scaler,kLifetimeAssoc);
         lifetime->original=orig_encode(object_getClass(scaler));
+        if (getenv("FSR4_GLOBAL_MODE")) lifetime.descriptor = self;
     }
     return scaler;
 }
@@ -276,14 +470,109 @@ static void swizzle_new(Class cls, SEL sel, IMP repl, IMP *slot) {
     hook_log("swizzled %s %s", class_getName(cls), sel_getName(sel));
 }
 
+#ifdef FSR4_NATIVE_OVERRIDE
+#import <dlfcn.h>
+
+// Only the packaged provider opts in to discovery. The CrossOver framework
+// hook must remain inert in bottles that have no explicit FSR4_ROOT.
+void fsr4_configure_provider(void) {
+    Dl_info info;
+    if (!dladdr((const void *)&fsr4_configure_provider, &info) || !info.dli_fname) return;
+    @autoreleasepool {
+        NSString *root = [@(info.dli_fname).stringByResolvingSymlinksInPath stringByDeletingLastPathComponent];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm isReadableFileAtPath:[root stringByAppendingPathComponent:@"manifest.json"]] ||
+            ![fm isReadableFileAtPath:[root stringByAppendingPathComponent:@"build/runtime-msl-v1"]]) return;
+        setenv("FSR4_ROOT", root.fileSystemRepresentation, 1);
+        setenv("FSR4_GLOBAL_MODE", "1", 1);
+        setenv("FSR4_SETTINGS", "none", 1);
+        setenv("FSR4_COMPILE", "0", 1);
+        setenv("FSR4_PANEL", "0", 1);
+        setenv("FSR4_RCAS", "0", 1);
+    }
+}
+#endif
+
+// Observe the parent directory because atomic saves replace the file inode.
+// The render thread only consumes an in-memory selection at frame boundaries.
+static dispatch_source_t modeWatcher;
+static _Atomic(int) requestedMode, appliedMode;
+
+static UpscalerMode parse_mode(NSString *name) {
+    if ([name isEqualToString:@"system"]) return ModeSystem;
+    if ([name isEqualToString:@"V3"]) return ModeV3;
+    if ([name isEqualToString:@"V4"]) return ModeV4;
+    if ([name isEqualToString:@"BBR"]) return ModeBBR;
+    if ([name isEqualToString:@"lite"]) return ModeLite;
+    if ([name isEqualToString:@"liteRG"]) return ModeLiteRG;
+    if ([name isEqualToString:@"fullRG"]) return ModeFullRG;
+    return ModeFull;
+}
+
+static UpscalerMode current_mode(void) {
+    UpscalerMode mode = atomic_load(&requestedMode);
+    if (mode != atomic_load(&appliedMode)) {
+        @synchronized([MTLFXTemporalScalerDescriptor class]) {
+            mode = atomic_load(&requestedMode);
+            if (mode != atomic_load(&appliedMode)) {
+                if (mode > 0) fsr4_live_select_global_profile(mode);
+                atomic_store(&appliedMode, mode);
+            }
+        }
+    }
+    return mode;
+}
+
+static void start_global_mode(void) {
+    NSString *directory = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/fsr4-native-macos"];
+    NSString *path = [directory stringByAppendingPathComponent:@"override-mode"];
+    [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES
+                                            attributes:nil error:NULL];
+    int fd = open(directory.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        modeWatcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd,
+            DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        if (modeWatcher) {
+            dispatch_source_set_cancel_handler(modeWatcher, ^{ close(fd); });
+            dispatch_source_set_event_handler(modeWatcher, ^{
+                @autoreleasepool {
+                    NSString *value = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+                    if (value.length) atomic_store(&requestedMode, parse_mode(value));
+                }
+            });
+        } else close(fd);
+    }
+    NSString *name = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    UpscalerMode mode = parse_mode(name.length ? name : @(getenv("FSR4_GLOBAL_MODE")));
+    atomic_store(&requestedMode, mode);
+    atomic_store(&appliedMode, mode);
+    if (modeWatcher) dispatch_resume(modeWatcher);
+    else hook_log("Cannot watch the upscaler preference, using launch mode");
+    if (mode < 0) return;
+    BOOL lite = mode == ModeLite || mode == ModeLiteRG;
+    BOOL rg = mode == ModeFullRG || mode == ModeLiteRG;
+    setenv("FSR4_VERSION", lite ? "4.1.2" : "4.1.1", 1);
+    setenv("FSR4_PROFILE", lite ? (rg ? "int8-lite-lossy" : "int8-lite") :
+                                (rg ? "lossy2" : "exact-fast"), 1);
+    if (rg) setenv("FSR4_LOSSY_GRID", "1", 1);
+}
+
 __attribute__((constructor))
 static void fsr4_hook_init(void) {
     // CrossOver 26 needs the hook inside its own D3DMetal, so the library is
     // loaded in every bottle. Only a bottle with our keys may swizzle; the
     // rest must keep stock MetalFX behavior.
     const char *root = getenv("FSR4_ROOT");
+#ifdef FSR4_NATIVE_OVERRIDE
+    if (!root || !root[0]) {
+        fsr4_configure_provider();
+        root = getenv("FSR4_ROOT");
+    }
+#endif
     if (!root || !root[0]) return;
     @autoreleasepool {
+    if (getenv("FSR4_GLOBAL_MODE")) start_activity();
     hook_log("loaded pid=%d", getpid());
     const char *replace=getenv("FSR4_REPLACE");g_replace_enabled=!(replace&&replace[0]=='0');
     if(!g_replace_enabled){hook_log("SR native passthrough: FSR4_REPLACE=0, original methods retained");return;}
@@ -292,6 +581,7 @@ static void fsr4_hook_init(void) {
         hook_log("MTLFXTemporalScalerDescriptor missing");
         return;
     }
+    if (getenv("FSR4_GLOBAL_MODE")) start_global_mode();
     swizzle_new(desc, @selector(newTemporalScalerWithDevice:), (IMP)hooked_new, &g_orig_new);
     swizzle_new(desc, @selector(newTemporalScalerWithDevice:compiler:), (IMP)hooked_new4, &g_orig_new4);
     }

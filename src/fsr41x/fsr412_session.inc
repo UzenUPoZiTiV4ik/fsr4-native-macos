@@ -15,7 +15,36 @@ bool load_kernel_entry(const std::string &dir,NSDictionary *entry,const std::str
         error="Experimental tensor PRE requires Apple GPU family 10 and a PRE kernel";return false;
     }
     NSError *e=nil;
-    auto lib=[device_ newLibraryWithURL:[NSURL fileURLWithPath:ns(dir+"/"+utf8(entry[@"library"]))] error:&e];
+    NSString *file=entry[@"library"];
+    if (![file isKindOfClass:NSString.class] || !file.length) {error="missing shader file: "+stage;return false;}
+    NSString *path=ns(dir+"/"+utf8(file));
+    id<MTLLibrary> lib=nil;
+    if ([file.pathExtension isEqual:@"metal"]) {
+        // The generated MSL has already been translated and reflected at
+        // package time. Preserve the offline compiler's per-stage math policy.
+        MTLCompileOptions *options=[MTLCompileOptions new];
+        options.languageVersion=(stage == "post_mpp" || k.preTensorProjection)
+            ? MTLLanguageVersion4_0 : MTLLanguageVersion2_3;
+        NSString *mode=entry[@"metal_math_mode"] ?: @"default";
+        if ([mode isEqual:@"ordered-no-contract"]) {
+            options.mathMode=MTLMathModeSafe;
+            options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        } else if ([mode isEqual:@"relaxed-fastfn"]) {
+            options.mathMode=MTLMathModeRelaxed;
+            options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;
+        } else if (![mode isEqual:@"default"]) {
+            error="unsupported runtime math mode: "+stage;return false;
+        }
+        // The scalar HLSL oracle needs offline -O0. Native passes replace it.
+        if ([entry[@"metal_optimization"] isEqual:@"-O0"]) {
+            error="diagnostic kernel requires offline compilation: "+stage;return false;
+        }
+        NSString *source=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
+        if (source) lib=[device_ newLibraryWithSource:source options:options error:&e];
+    } else {
+        lib=[device_ newLibraryWithURL:[NSURL fileURLWithPath:path] error:&e];
+    }
+    if (!lib) {error=std::string(family)+" library "+stage+": "+metal_error(e);return false;}
     auto fn=lib?[lib newFunctionWithName:entry[@"entry"]]:nil;
     NSArray *wg=entry[@"wgsize"];if(wg.count!=3) {error=wgError;return false;}
     k.threads=MTLSizeMake([wg[0] unsignedIntValue],[wg[1] unsignedIntValue],[wg[2] unsignedIntValue]);
@@ -116,7 +145,7 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         +(o.optimize && portable && o.colorspace==0?"_v5":"")+(o.pixelFix?"_px2":"");
     const std::string cacheKey=key+"_"+kernels_label(kind);
     auto existing=sessions_.find(cacheKey);if(existing!=sessions_.end())return existing->second.get();
-    if(lossy && !run(@[@"python3",ns(root_+"/tools/fsr412/model_data.py"),@"--verify",@"--root",ns(root_)],error)) return nullptr;
+    if(lossy && !sourceBundle_ && !run(@[@"python3",ns(root_+"/tools/fsr412/model_data.py"),@"--verify",@"--root",ns(root_)],error)) return nullptr;
     if(o.allowCompile && !run(@[@"python3",ns(root_+"/tools/fsr412/compile_fsr412.py"),@"--root",ns(root_),
         @"--builddir",ns(buildDir_),@"--outdir",ns(buildDir_+"/"+key),@"--res",ns(std::to_string(tier)),
         @"--depth-inverted",ns(std::to_string(p.depthReversed)),@"--low-res-mv",ns(std::to_string(p.lowResMV)),
@@ -171,6 +200,7 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
     s->scratchLayout={expected,uint64_t(w+2u)*(h+2u)*16u,0,uint64_t(w)*h*16u,expected,w,h,w*16u};
     s->postCnbAlias=portable;
     NSString *initializer=manifest[@"initializer"];
+    if (sourceBundle_) initializer=ns(buildDir_+"/"+key+"/initializer.bin");
     if(![initializer isKindOfClass:NSString.class] || !initializer.isAbsolutePath) {error="missing FSR 4.1.2 initializer provenance";return nullptr;}
     NSData *init=[NSData dataWithContentsOfFile:initializer];
     if(init.length!=27392) {error="FSR 4.1.2 Lite initializer must be 27392 bytes";return nullptr;}
@@ -181,6 +211,11 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         auto receipt=json(root_+"/build/fsr412_lossy/import.json",error);
         if(!receipt) return nullptr;
         expectedHash=receipt[@"initializers"][@"initializers-lite-lossy.bin"];
+        // Packaged builds cannot run model_data.py. Pin the same approved
+        // initializer independently of the bundled receipt.
+        if (sourceBundle_ && ![expectedHash isEqual:@"899dc09a238930f67742165d0c8f741150cc3ec83780198588256aaec655d981"]) {
+            error="unexpected Lite Lossy initializer receipt";return nullptr;
+        }
     }
     if(![expectedHash isKindOfClass:NSString.class] || ![expectedHash isEqual:ns(initializerHash)] ||
        (manifest[@"initializer_sha256"] && ![manifest[@"initializer_sha256"] isEqual:ns(initializerHash)])) {

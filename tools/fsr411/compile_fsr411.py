@@ -165,7 +165,7 @@ def math_flags(name: str, profile: str, strict: bool = False) -> list[str]:
     return ["-fno-fast-math", "-ffp-contract=off"]
 
 
-def input_hash(root: Path, options: dict) -> str:
+def input_hash(root: Path, options: dict, source_only=False) -> str:
     digest = hashlib.sha256(json.dumps(options, sort_keys=True).encode())
     paths = [Path(__file__).resolve(), root / "tools/fsr402/compile_variant.py", root / "tools/fsr411/portability.py", root / "tools/fsr411/fsr411_msl.py",
              root / "tools/fsr411/lossy.py", root / "tools/fsr411/lossy2.py", root / "tools/fsr411/lossy_shaders.py",
@@ -182,7 +182,7 @@ def input_hash(root: Path, options: dict) -> str:
         digest.update(path.read_bytes())
     for tool in ("dxc", "spirv-cross", "spirv-val"):
         digest.update(hashlib.sha256((root / "tools/bin" / tool).read_bytes()).digest())
-    digest.update(run(["xcrun", "metal", "--version"]))
+    digest.update(b"runtime-msl" if source_only else run(["xcrun", "metal", "--version"]))
     return digest.hexdigest()
 
 
@@ -235,7 +235,10 @@ def build(args) -> dict:
            + (f"_tq{temporal_quality}" if temporal_quality else ""))
     output = builddir / key
     output.mkdir(parents=True, exist_ok=True)
-    shared_digest = input_hash(root, {})
+    source_only = getattr(args, "source_only", False)
+    if source_only and strict:
+        raise ValueError("strict reciprocal math requires offline compilation")
+    shared_digest = input_hash(root, {}, source_only)
     source_digest = hashlib.sha256((shared_digest + json.dumps(options, sort_keys=True)).encode()).hexdigest()
     manifest_path = output / "bindings.json"
     previous = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
@@ -408,16 +411,16 @@ def build(args) -> dict:
         name = stage["name"]
         if name not in only:
             continue
-        lib_path = output / f"{name}.metallib"
+        lib_path = output / (name + (".metal" if source_only else ".metallib"))
         if name in kernels and lib_path.exists():
             continue
         source = hlsl / stage["source"]
         text = source.read_text()
         cache = kernel_cache_dir(stage, text)
         cached_meta = cache / "binding.json"
-        if cached_meta.exists() and (cache / f"{name}.metallib").exists():
+        if cached_meta.exists() and (cache / lib_path.name).exists():
             info = json.loads(cached_meta.read_text())
-            if info.get("library_sha256") == hashlib.sha256((cache / f"{name}.metallib").read_bytes()).hexdigest():
+            if info.get("library_sha256") == hashlib.sha256((cache / lib_path.name).read_bytes()).hexdigest():
                 for file in cache.glob(name + ".*"):
                     shutil.copyfile(file, output / file.name)
                 kernels[name] = info
@@ -475,10 +478,11 @@ def build(args) -> dict:
         # which the network amplifies. Use the same ordered arithmetic in the
         # original and optimized PRE/POST, preserving half products as well.
         stage_math = math_flags(name, args.profile, strict)
-        language = "-std=metal4.0" if name == "post_mpp" else "-std=macos-metal2.3"
-        run(["xcrun", "metal", language, optimization, *stage_math,
-             "-c", metal, "-o", air], output / f"{name}.metal.log")
-        run(["xcrun", "metallib", air, "-o", lib_path])
+        if not source_only:
+            language = "-std=metal4.0" if name == "post_mpp" else "-std=macos-metal2.3"
+            run(["xcrun", "metal", language, optimization, *stage_math,
+                 "-c", metal, "-o", air], output / f"{name}.metal.log")
+            run(["xcrun", "metallib", air, "-o", lib_path])
         buffers, textures, samplers = parse_signature(msl, metal_entry)
         kernels[name] = {**stage, "entry": metal_entry, "library": lib_path.name,
                          "wgsize": wgsize(str(spv), entry, str(toolroot / "spirv-cross")),
@@ -515,6 +519,7 @@ def main():
         parser.add_argument("--" + flag, type=int, choices=(0, 1), default=default)
     parser.add_argument("--temporal-quality", type=int, choices=(0,1,2), default=0)
     parser.add_argument("--colorspace", type=int, choices=range(4), default=0)
+    parser.add_argument("--source-only", action="store_true", help="Emit MSL for runtime compilation in a separate build directory")
     parser.add_argument("--only", nargs="+")
     try:
         args = parser.parse_args()

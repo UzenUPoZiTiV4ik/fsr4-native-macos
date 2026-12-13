@@ -426,7 +426,7 @@ clean:
 	rm -f build/obj/fsr411_cli.o build/obj/fsr412_cli.o
 
 # Installer app (tools/installer): SwiftUI front end for crossover_fsr4.py.
-INSTALLER_CORE := $(filter-out %/App.swift %/ContentView.swift,$(wildcard tools/installer/Sources/*.swift))
+INSTALLER_CORE := $(filter-out %/App.swift %/ContentView.swift %/NotProtonView.swift %/FrameGeneration.swift,$(wildcard tools/installer/Sources/*.swift))
 INSTALLER_VERSION ?= dev
 
 installer:

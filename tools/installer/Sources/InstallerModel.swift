@@ -1,23 +1,6 @@
 import AppKit
 import Observation
 
-enum FSRProfile: String, CaseIterable, Identifiable {
-    case lite = "int8-lite"
-    case lossy = "lossy2"
-    case full = "exact-fast"
-
-    var id: String { rawValue }
-    var version: String { self == .lite ? "4.1.2" : "4.1.1" }
-    /// One-line mode summary shown under the Starting mode picker.
-    var summary: String {
-        switch self {
-        case .lite: String(localized: "AMD's compact INT8 model. Runs the network every frame.")
-        case .lossy: String(localized: "Six retrained layers, network on every other frame. Fewer specks in foliage.")
-        case .full: String(localized: "Full network every frame, best quality.")
-        }
-    }
-}
-
 struct Banner: Equatable {
     enum Style { case success, failure, info }
 
@@ -30,10 +13,10 @@ struct Banner: Equatable {
 @Observable
 final class InstallerModel {
     private(set) var requirements: [Requirement] = []
+    private(set) var hasMultipleApps = false
     private(set) var bottles: [Bottle] = []
     private(set) var checking = false
     var selectedID: String? = nil
-    var profile: FSRProfile = .lite
     var panel = true
 
     /// Title of the running action and its current step; nil when idle.
@@ -50,14 +33,18 @@ final class InstallerModel {
     private var runStart: String.Index?
     private var extraBottleConfigs: [URL] = []
 
-    init(payload: BundledPayload? = Payload.bundled()) {
+    private let checkBottle: @Sendable () -> [Requirement]
+
+    init(payload: BundledPayload? = Payload.bundled(),
+         checkBottle: @escaping @Sendable () -> [Requirement] = SystemCheck.bottleRequirements) {
+        self.checkBottle = checkBottle
         self.payload = payload
     }
 
     var selected: Bottle? { bottles.first { $0.id == selectedID } }
     var requirementsMet: Bool { !requirements.isEmpty && requirements.allSatisfy(\.ok) }
-    var busy: Bool { activity != nil }
-    var canInstall: Bool { requirementsMet && payload != nil && selected != nil && !busy }
+    var busy: Bool { activity != nil || checking }
+    var canInstall: Bool { payload != nil && selected != nil && !busy }
     var logURL: URL { root.appendingPathComponent("dist/crossover/hook.log") }
     var panelApp: URL { root.appendingPathComponent("dist/crossover/FSR4 Panel.app") }
 
@@ -66,11 +53,14 @@ final class InstallerModel {
     func refresh() {
         guard !checking else { return }
         checking = true
-        Task.detached(priority: .userInitiated) {
-            let requirements = SystemCheck.all()
-            let bottles = Bottles.list()
+        let recheck = !requirements.isEmpty && !requirementsMet
+        Task.detached(priority: .userInitiated) { [checkBottle] in
+            let requirements = recheck ? checkBottle() : []
+            let apps = SystemCheck.crossoverApps
+            let bottles = Bottles.list(apps: apps)
             await MainActor.run {
                 self.requirements = requirements
+                self.hasMultipleApps = apps.count > 1
                 self.apply(bottles)
                 self.checking = false
             }
@@ -90,10 +80,9 @@ final class InstallerModel {
         if selectedID != previous { syncOptions() }
     }
 
-    /// Shows the selected bottle's current mode and panel setting.
+    /// Shows the selected bottle's panel setting.
     func syncOptions() {
         guard let bottle = selected, bottle.installed else { return }
-        if let value = bottle.profile, let mode = FSRProfile(rawValue: value) { profile = mode }
         panel = bottle.panel
     }
 
@@ -107,9 +96,26 @@ final class InstallerModel {
 
     func install() {
         guard canInstall, let bottle = selected else { return }
-        var arguments = ["install", "--bottle", bottle.conf.path, "--fsr-version", profile.version, "--profile", profile.rawValue]
+        banner = nil
+        checking = true
+        Task.detached(priority: .userInitiated) { [checkBottle] in
+            let checks = checkBottle()
+            await MainActor.run {
+                self.checking = false
+                guard self.selectedID == bottle.id, !self.busy else { return }
+                self.requirements = checks
+                guard self.requirementsMet else { return }
+                self.installChecked(bottle)
+            }
+        }
+    }
+
+    private func installChecked(_ bottle: Bottle) {
+        // Validate the baseline independently of the mode chosen for game startup.
+        var arguments = ["install", "--bottle", bottle.conf.path, "--global-mode",
+                         "--fsr-version", "4.1.1", "--profile", "exact-fast"]
         if panel { arguments.append("--panel") }
-        // The same CrossOver the requirements list shows, not the script's own pick.
+        // Use the app validated for this install, including a manually selected copy.
         if let app = requirements.first(where: { $0.kind == .crossover })?.location {
             arguments += ["--crossover", app.path]
         }
@@ -199,24 +205,25 @@ final class InstallerModel {
         refresh()
     }
 
-    func chooseBottle() {
+    func chooseBottle() -> Bottle? {
         let panel = NSOpenPanel()
         panel.message = String(localized: "Choose the bottle folder containing cxbottle.conf, including on an external disk.")
         panel.prompt = String(localized: "Choose")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.directoryURL = URL(fileURLWithPath: "/Volumes")
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        guard panel.runModal() == .OK, let folder = panel.url else { return nil }
         let conf = folder.appendingPathComponent("cxbottle.conf")
         guard let bottle = Bottles.bottle(conf: conf) else {
             banner = Banner(style: .failure, title: String(localized: "Not a CrossOver bottle"),
                             message: String(localized: "The selected folder has no readable cxbottle.conf."))
-            return
+            return nil
         }
         extraBottleConfigs.append(conf)
         reloadBottles()
         selectedID = bottles.first { $0.conf.resolvingSymlinksInPath() == bottle.conf.resolvingSymlinksInPath() }?.id
         syncOptions()
+        return selected
     }
 
     func openPanel() { NSWorkspace.shared.open(panelApp) }
