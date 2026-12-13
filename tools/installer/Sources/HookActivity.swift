@@ -25,6 +25,31 @@ struct HookActivity: Identifiable, Equatable, Sendable {
     let steamID: UInt32
     let steamRoute: SteamSetupRoute?
     var session = ""
+    var frameGeneration: FrameGenerationActivity?
+
+    struct FrameGenerationActivity: Equatable, Sendable {
+        let age: UInt64
+        let source: UInt64
+        let gpuNs: UInt64
+
+        var message: String {
+            let provider: String
+            switch source {
+            case 2: provider = "ANR 2×"
+            case 3: provider = "ANR 3×"
+            case 4: provider = String(localized: "System MetalFX fallback")
+            default: provider = "MetalFX"
+            }
+            var label = age == 0 ? String(localized: "Frame generation active") : String(localized: "Frame generation paused")
+            label += " · " + provider
+            if gpuNs > 0 {
+                label += " · " + (Double(gpuNs) / 1_000_000).formatted(.number.precision(.fractionLength(2))) + " ms"
+            }
+            return label
+        }
+    }
+
+    private var hasFrames: Bool { secondsSinceFrame != nil || frameGeneration != nil }
 
     func rememberSteamSetup(options: String, defaults: UserDefaults = .standard) {
         guard let steamRoute else { return }
@@ -64,10 +89,10 @@ struct HookActivity: Identifiable, Equatable, Sendable {
 
     static func gameHosts(_ hosts: [Self], inGameFolder: (Self) -> Bool) -> [Self] {
         let rendering = Set(hosts.filter {
-            $0.steamRoute == .notProton && $0.steamID != 0 && $0.secondsSinceFrame != nil
+            $0.steamRoute == .notProton && $0.steamID != 0 && $0.hasFrames
         }.map(\.steamID))
         return hosts.filter { host in
-            if host.secondsSinceFrame != nil { return true }
+            if host.hasFrames { return true }
             if host.isHelper { return false }
             guard host.steamRoute == .notProton else { return true }
             return !rendering.contains(host.steamID) && inGameFolder(host)
@@ -80,8 +105,9 @@ struct HookActivity: Identifiable, Equatable, Sendable {
         return isHelper ? "\(title) · \(name)" : title
     }
 
-    var active: Bool { (secondsSinceFrame ?? .max) < 1 }
-    var recent: Bool { (secondsSinceFrame ?? .max) < 10 }
+    private var lastActivity: UInt64 { min(secondsSinceFrame ?? .max, frameGeneration?.age ?? .max) }
+    var active: Bool { lastActivity < 1 }
+    var recent: Bool { lastActivity < 10 }
 
     enum Indicator { case loaded, recent, active }
     var indicator: Indicator { active ? .active : (recent ? .recent : .loaded) }
@@ -100,13 +126,13 @@ struct HookActivity: Identifiable, Equatable, Sendable {
             return String(localized: "Loaded, but upscaling is not active. Make sure MetalFX is selected as the upscaler.")
         }
         var label: String
-        if active {
+        if secondsSinceFrame == 0 {
             label = String(localized: "Upscaling active")
         } else {
             let interval = RelativeDateTimeFormatter().localizedString(fromTimeInterval: -Double(secondsSinceFrame))
             label = String(localized: "Loaded, active \(interval).")
         }
-        if fallback && recent { label += " · " + String(localized: "System MetalFX fallback") }
+        if fallback && secondsSinceFrame < 10 { label += " · " + String(localized: "System MetalFX fallback") }
         return metrics.map { label + " · " + $0 } ?? label
     }
 
@@ -130,16 +156,21 @@ struct HookActivity: Identifiable, Equatable, Sendable {
             }
             guard errno == EWOULDBLOCK else { continue }
             // Legacy hooks publish only the first word, the last successful encode.
-            var record = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt32(0), UInt32(0))
+            var record = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt32(0), UInt32(0),
+                          UInt64(0), UInt64(0), UInt64(0))
             let count = withUnsafeMutableBytes(of: &record) { read(fd, $0.baseAddress, $0.count) }
-            guard count == 8 || count == 24 || count == 32 || count == 40 || count == 48 else { continue }
-            let (last, dimensions, fps, fallback, gpuNs, steamID, route) = record
+            guard count == 8 || count == 24 || count == 32 || count == 40 || count == 48 || count == 72 else { continue }
+            let (last, dimensions, fps, fallback, gpuNs, steamID, route, fgLast, fgGpuNs, fgSource) = record
             var bytes = [CChar](repeating: 0, count: 256)
             guard proc_name(pid, &bytes, UInt32(bytes.count)) > 0 else { continue }
             let name = String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             let now = now ?? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
             let age = last != 0 && last <= now ? (now - last) / 1_000_000_000 : nil
-            if let existing = hosts[pid], (existing.secondsSinceFrame ?? .max) <= (age ?? .max) { continue }
+            var fg: FrameGenerationActivity?
+            if (1...4).contains(fgSource), fgLast > 0, fgLast <= now, now - fgLast < 60_000_000_000 {
+                fg = FrameGenerationActivity(age: (now - fgLast) / 1_000_000_000, source: fgSource, gpuNs: fgGpuNs)
+            }
+            if let existing = hosts[pid], existing.lastActivity <= min(age ?? .max, fg?.age ?? .max) { continue }
             var metrics: String?
             if let age, age < 60, dimensions != 0 {
                 let sizes = [0, 16, 32, 48].map { UInt16(truncatingIfNeeded: dimensions >> $0) }
@@ -153,7 +184,8 @@ struct HookActivity: Identifiable, Equatable, Sendable {
                 metrics = text
             }
             hosts[pid] = Self(id: pid, name: name, secondsSinceFrame: age, metrics: metrics, fallback: fallback != 0,
-                              steamID: steamID, steamRoute: SteamSetupRoute(rawValue: route), session: file.lastPathComponent)
+                              steamID: steamID, steamRoute: SteamSetupRoute(rawValue: route), session: file.lastPathComponent,
+                              frameGeneration: fg)
         }
         return hosts.values.sorted { $0.id < $1.id }
     }

@@ -196,6 +196,8 @@
 "In your Steam library, right-click the game and choose **Properties → General**. Save any existing launch options, then paste this command into **Launch Options**." = "В библиотеке Steam нажмите на игру правой кнопкой мыши и выберите **Свойства → Общие**. Сохраните прежние параметры запуска и вставьте эту команду в поле **Параметры запуска**.";
 "Close Properties, then launch the game and select **MetalFX Temporal** in its graphics settings. You can use **Play** in Steam from now on." = "Закройте свойства, запустите игру и выберите **MetalFX Temporal** в настройках графики. В дальнейшем можно нажимать **Играть** в Steam.";
 "Open in Steam" = "Открыть в Steam";
+"Frame generation active" = "Генерация кадров активна";
+"Frame generation paused" = "Генерация кадров приостановлена";
 "Upscaling active" = "Масштабирование активно";
 "System MetalFX fallback" = "Используется системный MetalFX";
 "Loaded, but upscaling is not active. Make sure MetalFX is selected as the upscaler." = "Библиотека загружена, но масштабирование не активно. Убедитесь, что для масштабирования выбран MetalFX.";

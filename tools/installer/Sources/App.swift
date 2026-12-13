@@ -153,7 +153,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dot.layer?.backgroundColor = ring ? nil : color.cgColor
         dot.layer?.borderWidth = ring ? 1.5 : 0.5
         dot.layer?.borderColor = (ring ? color : NSColor.black.withAlphaComponent(0.35)).cgColor
-        let summary = activity.hosts.map { $0.displayName(titles: activity.titles) + " · " + $0.message }.joined(separator: "\n")
+        let summary = activity.hosts.map { host in
+            let upscaling = host.secondsSinceFrame != nil || host.frameGeneration == nil ? host.message : nil
+            return [host.displayName(titles: activity.titles), upscaling, host.frameGeneration?.message]
+                .compactMap { $0 }.joined(separator: " · ")
+        }.joined(separator: "\n")
         button.toolTip = summary.isEmpty ? "FSR4Mac" : summary
         button.setAccessibilityLabel(summary.isEmpty ? "FSR4Mac" : "FSR4Mac. " + summary)
     }

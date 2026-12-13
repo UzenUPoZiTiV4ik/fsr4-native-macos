@@ -631,9 +631,16 @@ private struct HookActivitySection: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(verbatim: host.displayName(titles: activity.titles))
                             .fontWeight(.medium).lineLimit(1).help(host.name)
-                        Text(verbatim: host.message)
-                            .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Group {
+                            if host.secondsSinceFrame != nil || host.frameGeneration == nil {
+                                Text(verbatim: host.message)
+                            }
+                            if let fg = host.frameGeneration {
+                                Text(verbatim: fg.message)
+                            }
+                        }
+                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .accessibilityElement(children: .combine)

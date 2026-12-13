@@ -236,6 +236,7 @@ static int activity_fd = -1;
 typedef struct {
     uint64_t timestamp, dimensions, fps, fallback, gpuNs;
     uint32_t steamID, steamRoute; // Static metadata, populated once at load.
+    uint64_t fgTimestamp, fgGpuNs, fgSource;
 } HookActivityRecord;
 
 static void identify_steam_game(HookActivityRecord *record) {
@@ -255,19 +256,36 @@ static void identify_steam_game(HookActivityRecord *record) {
 }
 static HookActivityRecord *activity;
 
-static void report_activity(Fsr4OwnerLifetime *owner) {
+static FSR4TimedCommands *begin_sample(FSR4Sampler *sample, id<MTLCommandBuffer> command) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (!sample->samples || atomic_load(&sample->busy) || sample->cost || now - sample->time < 50000000) return nil;
+    atomic_store(&sample->busy, true);
+    sample->time = now;
+    [command.device sampleTimestamps:&sample->cpuStart gpuTimestamp:&sample->gpuStart];
+    FSR4TimedCommands *timed = [FSR4TimedCommands new];
+    timed.target = command;
+    timed.samples = sample->samples;
+    return timed;
+}
+
+static uint64_t update_window(FSR4Window *window, FSR4Sampler *sampler) {
     uint64_t cost = 0, timestamp = 0;
-    FSR4Sampler *sampler = owner->sampler;
     if (sampler && !atomic_load(&sampler->busy)) {
         cost = sampler->cost;
         timestamp = sampler->time;
         sampler->cost = 0;
     }
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    fsr4_window_add(&owner->window, now, timestamp, cost);
+    fsr4_window_add(window, now, timestamp, cost);
     // Sample every frame locally, publish at most 10 times per second per stream.
-    if (now - owner->window.published < 100000000) return;
-    owner->window.published = now;
+    if (now - window->published < 100000000) return 0;
+    window->published = now;
+    return now;
+}
+
+static void report_activity(Fsr4OwnerLifetime *owner) {
+    uint64_t now = update_window(&owner->window, owner->sampler);
+    if (!now) return;
     uint64_t frame = owner->window.frameNs;
     __atomic_store_n(&activity->gpuNs, owner->window.gpuNs, __ATOMIC_RELAXED);
     __atomic_store_n(&activity->dimensions, owner->dimensions, __ATOMIC_RELAXED);
@@ -275,6 +293,42 @@ static void report_activity(Fsr4OwnerLifetime *owner) {
     __atomic_store_n(&activity->fallback, owner->fallback, __ATOMIC_RELAXED);
     __atomic_store_n(&activity->timestamp, now, __ATOMIC_RELEASE);
 }
+
+#ifdef FSR4_NATIVE_OVERRIDE
+// Separate per-interpolator window. Never attribute a late completion to a new provider.
+@interface FSR4FGMonitor : NSObject {
+@public
+    FSR4Window window;
+    FSR4Sampler *sampler;
+    unsigned source;
+}
+@end
+@implementation FSR4FGMonitor
+@end
+
+id fsr4_fg_monitor(void) { return activity ? [FSR4FGMonitor new] : nil; }
+
+id fsr4_fg_begin(FSR4FGMonitor *monitor, id command) {
+    if (!monitor || ![command respondsToSelector:@selector(addCompletedHandler:)]) return command;
+    if (!monitor->sampler) monitor->sampler = fsr4_sampler([command device]);
+    return begin_sample(monitor->sampler, command) ?: command;
+}
+
+void fsr4_fg_end(FSR4FGMonitor *monitor, id command, id sampled, unsigned source) {
+    if (!monitor || !activity) return;
+    if (sampled != command) fsr4_finish_sample(monitor->sampler, sampled);
+    if (monitor->source != source) {
+        monitor->window = (FSR4Window){0};
+        if (monitor->source) monitor->sampler = nil;
+        monitor->source = source;
+    }
+    uint64_t now = update_window(&monitor->window, monitor->sampler);
+    if (!now) return;
+    __atomic_store_n(&activity->fgGpuNs, monitor->window.gpuNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&activity->fgSource, source, __ATOMIC_RELAXED);
+    __atomic_store_n(&activity->fgTimestamp, now, __ATOMIC_RELEASE);
+}
+#endif
 
 static char activity_path[PATH_MAX];
 
@@ -387,17 +441,8 @@ static void hooked_encode(id self, SEL _cmd, id commandBuffer) {
     FSR4TimedCommands *timed = nil;
     if (activity && lifetime.descriptor && [commandBuffer respondsToSelector:@selector(addCompletedHandler:)]) {
         if (!lifetime->sampler) lifetime->sampler = fsr4_sampler(lifetime.device);
-        FSR4Sampler *sample = lifetime->sampler;
-        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (sample->samples && !atomic_load(&sample->busy) && !sample->cost && now - sample->time >= 50000000) {
-            atomic_store(&sample->busy, true);
-            sample->time = now;
-            [lifetime.device sampleTimestamps:&sample->cpuStart gpuTimestamp:&sample->gpuStart];
-            timed = [FSR4TimedCommands new];
-            timed.target = commandBuffer;
-            timed.samples = sample->samples;
-            commandBuffer = timed;
-        }
+        timed = begin_sample(lifetime->sampler, commandBuffer);
+        if (timed) commandBuffer = timed;
     }
     if (mode >= 0 && g_replace_enabled && fsr4_replace_encode(self,commandBuffer,lifetime,reset)) {
         lifetime->fallback = NO;

@@ -584,6 +584,21 @@ do {
     check(SteamSetupRoute.native.confirmed(executable, options: "path", defaults: defaults), "native path fallback")
     record(12_000_000_000)
     check(state(12_000_000_001) == true, "rendering resumed")
+    check(host(12_000_000_001).frameGeneration == nil, "older hooks do not imply frame generation")
+    var fg = (UInt64(20_000_000_000), UInt64(2_500_000), UInt64(2))
+    precondition(pwrite(fd, &fg, 24, 48) == 24)
+    let generating = host(20_000_000_001)
+    check(generating.active && generating.frameGeneration?.message.contains("ANR 2× · 2.50 ms") == true &&
+          !generating.message.contains("Upscaling active"), "FG activity independent of upscaling")
+    check(host(21_000_000_000).indicator == .recent && host(21_000_000_000).frameGeneration?.age == 1,
+          "FG pauses after one second")
+    check(host(80_000_000_000).frameGeneration == nil, "expire FG readings after a minute")
+    fg.2 = 4
+    precondition(pwrite(fd, &fg, 24, 48) == 24)
+    check(host(20_000_000_001).frameGeneration?.message.contains("MetalFX fallback") == true, "show real fallback")
+    fg.2 = 0
+    precondition(pwrite(fd, &fg, 24, 48) == 24)
+    check(host(20_000_000_001).frameGeneration == nil, "priming is not generation")
     close(fd)
     check(state(12_000_000_002) == nil && !exists(file), "stale hook record removed")
 } catch { check(false, "hook activity: \(error)") }
