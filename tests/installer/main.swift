@@ -186,7 +186,10 @@ do {
         }
     }
     check(SystemCheck.crossoverOverride?.path == clone.path, "FSR4_INSTALLER_CROSSOVER selects a copy")
-    check(SystemCheck.crossoverApps.first?.path == clone.path, "override comes first")
+    check(SystemCheck.crossoverApps.map(\.path) == [clone.path], "test discovery is exclusive")
+    check(!SystemCheck.checkCrossOver().ok, "incomplete test framework must not select a real app")
+    setenv(SystemCheck.crossoverOverrideVariable, scratch.appendingPathComponent("missing.app").path, 1)
+    check(SystemCheck.crossoverApps.isEmpty && !SystemCheck.checkCrossOver().ok, "invalid override fails closed")
 }
 
 do {

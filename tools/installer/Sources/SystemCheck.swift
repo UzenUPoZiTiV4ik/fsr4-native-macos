@@ -85,15 +85,16 @@ enum SystemCheck {
     /// copies LaunchServices has seen elsewhere (other disks). The copy the
     /// user picked with Choose… comes first.
     static var crossoverApps: [URL] {
+        // A test fixture must never fall back to an installed app, even if
+        // the path is wrong or the fixture lacks D3DMetal.
+        if ProcessInfo.processInfo.environment[crossoverOverrideVariable] != nil {
+            return crossoverOverride.map { [$0] } ?? []
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser
         var apps = crossoverApps(in: [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")])
         for app in NSWorkspace.shared.urlsForApplications(withBundleIdentifier: crossoverBundleID)
         where !apps.contains(where: { $0.path == app.path }) && isCrossOver(app) {
             apps.append(app)
-        }
-        if let override = crossoverOverride {
-            apps.removeAll { $0.path == override.path }
-            apps.insert(override, at: 0)
         }
         if let chosen = chosenCrossOver {
             apps.removeAll { $0.path == chosen.path }
@@ -140,7 +141,8 @@ enum SystemCheck {
         let apps = crossoverApps
         let choose = String(localized: "Choose…")
         // A copy picked by hand is used as is, never swapped for another one.
-        let candidates = chosenCrossOver.map { [$0] } ?? apps
+        let candidates = ProcessInfo.processInfo.environment[crossoverOverrideVariable] == nil
+            ? (chosenCrossOver.map { [$0] } ?? apps) : apps
         if let app = candidates.first(where: { d3dmetal(in: $0) != nil }) {
             let version = (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String).map { " \($0)" } ?? ""
             let folder = (app.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
