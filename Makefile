@@ -429,6 +429,10 @@ clean:
 INSTALLER_CORE := $(filter-out %/App.swift %/ContentView.swift %/NotProtonView.swift %/FrameGeneration.swift,$(wildcard tools/installer/Sources/*.swift))
 INSTALLER_VERSION ?= dev
 
+.PHONY: release
+release:
+	python3 tools/installer/release.py "$(INSTALLER_VERSION)"
+
 installer:
 	python3 tools/installer/build_app.py $(INSTALLER_VERSION) --dmg
 

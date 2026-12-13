@@ -367,7 +367,10 @@ make test-fsr411-mpp-fast   # GPU-probed M5 kernels and forced fallback
 make test-fsr-pre-m5        # forced SIMD and exact Winograd
 ```
 
-Installer app and DMG: `make installer INSTALLER_VERSION=v4.6`
+Build the installer app and DMG with `make installer INSTALLER_VERSION=v4.7`.
+For the [verified release package](docs/NATIVE_RUNTIME.md#release-build), including
+the iOS SDK, Mac ZIP, DMG, CrossOver ZIP and checksums, run
+`make release INSTALLER_VERSION=v4.7` from a clean, prepared checkout.
 
 ---
 

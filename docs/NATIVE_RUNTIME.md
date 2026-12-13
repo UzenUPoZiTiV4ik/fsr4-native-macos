@@ -8,16 +8,42 @@ its own x86_64 hook and uses the existing offline compiler workflow.
 
 ## Launcher build
 
-Run `python3 tools/installer/build_app.py 4.4 --out build/launcher` to build
+Run `python3 tools/installer/build_app.py 4.7 --out build/launcher` to build
 the SwiftUI app in a prepared checkout. The app packages the native runtime
 from the working tree alongside the bottle installer payload from the selected
-Git revision with the four mode routing files in `MODE_SOURCES` taken from the
+Git revision with the mode routing files in `MODE_SOURCES` taken from the
 working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
 and Ultra Performance networks and all 16 combinations of the four binary
 input flags for linear color. The unified game and bottle list launches Mac games directly and
 offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
 requires no background process. Its launch option is experimental until
 verified with a native Steam game.
+
+## Release build
+
+Use a clean Git checkout on Apple Silicon, macOS 26 or later, Xcode with
+the macOS and iPhoneOS SDKs, and Python 3. Import the verified Lite inputs
+once per checkout. Keep generated data under the ignored `build/` folder.
+
+```sh
+python3 tools/fsr412/import_model.py --dll /path/to/amdvkffx64.dll --with-shaders
+make release INSTALLER_VERSION=v4.7
+(cd dist/release && shasum -a 256 -c SHA256SUMS)
+```
+
+The version is an example. The release target runs the installer tests and
+builds from the current commit. It validates the extracted app signature,
+universal libraries, manifests, Mac override modes, iOS linking and resource
+copy, compares the CrossOver ZIP with the embedded payload and verifies the
+DMG. It writes `FSR4-Installer-v4.7.dmg`, `FSR4-Mac-v4.7.zip`,
+`fsr4-mac-v4.7-crossover.zip` and `SHA256SUMS` under `dist/release/`.
+The app in the DMG and Mac ZIP includes the iOS SDK. ANR assets are imported
+separately. Signing is ad hoc. The command does not notarize, tag or publish.
+
+Run `make test` separately for the broader suite. Test rendering with
+`tests/installer/override/live_modes.sh` against the extracted app on a Mac
+with Metal access. Device rendering and game compatibility require separate
+checks.
 
 ## Live activity
 

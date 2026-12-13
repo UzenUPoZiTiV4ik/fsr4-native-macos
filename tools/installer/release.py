@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Build and verify a local launcher release from a clean Git checkout."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+import build_app as installer
+
+ROOT = installer.ROOT
+
+
+def run(*args):
+    print("+", *args, flush=True)
+    subprocess.run(args, cwd=ROOT, check=True)
+
+
+def revision():
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        raise SystemExit("Release builds require a clean checkout. Use build_app.py for development.")
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
+def check_payload(app, crossover, version):
+    resources = app / "Contents/Resources"
+    for suffix in ("", "ANR"):
+        provider = resources / ("NativeRuntime" + suffix)
+        expected = installer.override_manifest(version)
+        if suffix:
+            expected["overrides"].append("frame-generation")
+        if json.loads((provider / "manifest.json").read_text()) != expected:
+            raise ValueError(f"Unexpected provider metadata in {provider}")
+        lib = provider / "libMetalFXOverride.dylib"
+        run("lipo", lib, "-verify_arch", "arm64", "x86_64")
+        run("codesign", "--verify", "--strict", "--all-architectures", lib)
+    # The source ZIP and the installer's compressed bottle payload must agree.
+    with zipfile.ZipFile(crossover) as archive, tarfile.open(resources / "payload.tar.gz") as payload:
+        names = set()
+        for item in payload:
+            if not item.isfile():
+                raise ValueError(f"Unexpected payload entry {item.name}")
+            name = f"{crossover.stem}/{item.name}"
+            if payload.extractfile(item).read() != archive.read(name):
+                raise ValueError(f"CrossOver archives differ at {item.name}")
+            names.add(name)
+        if names != set(archive.namelist()) or len(names) != len(archive.namelist()):
+            raise ValueError("CrossOver archive file lists differ")
+
+
+def release(version, out):
+    commit = revision()
+    # Fail before compiling if the local Lite import is missing or stale.
+    try:
+        installer.package_release.model_payload()
+    except FileNotFoundError as error:
+        raise SystemExit("Import the Lite model and shaders first. See docs/NATIVE_RUNTIME.md. "
+                         f"Missing {error.filename}") from error
+    run("xcrun", "--sdk", "iphoneos", "--show-sdk-path")
+    run("make", "test-installer")
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        stage = Path(tmp)
+        app = installer.build_app(version, commit, stage)
+        launcher = stage / f"FSR4-Mac-{version}.zip"
+        run("ditto", "-c", "-k", "--keepParent", app, launcher)
+        run("ditto", "-x", "-k", launcher, stage / "extracted")
+        extracted = stage / "extracted" / app.name
+        run("codesign", "--verify", "--deep", "--strict", extracted)
+        run(sys.executable, ROOT / "tools/crossover/package_release.py", version,
+            "--rev", commit, "--out", stage)
+        crossover = stage / f"fsr4-mac-{version}-crossover.zip"
+        check_payload(extracted, crossover, version)
+        run("bash", "tests/installer/override/test.sh", extracted)
+        dmg = installer.build_dmg(app, version, stage)
+        run("hdiutil", "verify", dmg)
+        if revision() != commit:
+            raise SystemExit("Git revision changed during the build")
+        artifacts = [dmg, launcher, crossover]
+        sums = stage / "SHA256SUMS"
+        sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                                for p in artifacts))
+        for path in [*artifacts, sums]:
+            path.replace(out / path.name)
+    print(f"Verified {version} from {commit} in {out}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version", help="Release version such as v4.5")
+    parser.add_argument("--out", type=Path, default=ROOT / "dist/release")
+    args = parser.parse_args()
+    if not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", args.version):
+        parser.error("Use a numeric version such as v4.5 or v4.5.1")
+    release(args.version, args.out.resolve())
