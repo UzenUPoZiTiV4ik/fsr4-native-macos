@@ -2,7 +2,7 @@ import Foundation
 
 struct BundledPayload: Sendable {
     let version: String
-    let installer: URL
+    let tools: URL
 }
 
 enum Payload {
@@ -16,9 +16,9 @@ enum Payload {
     }
 
     static func bundled(in bundle: Bundle = .main) -> BundledPayload? {
-        guard let tool = bundle.resourceURL?.appendingPathComponent("CrossOver/fsr4-bottle"),
-              FileManager.default.isExecutableFile(atPath: tool.path),
+        guard let tools = bundle.resourceURL?.appendingPathComponent("CrossOver"),
+              FileManager.default.fileExists(atPath: tools.appendingPathComponent("FSR4 Panel.app").path),
               let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return nil }
-        return BundledPayload(version: "v" + version, installer: tool)
+        return BundledPayload(version: "v" + version, tools: tools)
     }
 }

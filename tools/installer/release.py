@@ -40,9 +40,14 @@ def check_payload(app, crossover, version):
         if not {"arm64", "x86_64"}.issubset(archs):
             raise ValueError(f"Missing Mac architecture in {lib} ({archs})")
         run("codesign", "--verify", "--strict", "--all-architectures", lib)
-    for name in ("fsr4-bottle", "FSR4 Panel.app", "dlopen_test"):
+    if (resources / "CrossOver/fsr4-bottle").exists():
+        raise ValueError("Standalone installer included in the app")
+    for name in ("FSR4 Panel.app", "dlopen_test"):
         run("codesign", "--verify", "--strict", resources / "CrossOver" / name)
     with zipfile.ZipFile(crossover) as archive:
+        cli = archive.getinfo(f"{crossover.stem}/CrossOver/fsr4-bottle")
+        if not (cli.external_attr >> 16) & 0o111:
+            raise ValueError("Standalone installer is not executable")
         for relative in installer.package_release.prebuilt_files(resources):
             source = resources / relative
             info = archive.getinfo(f"{crossover.stem}/{relative}")

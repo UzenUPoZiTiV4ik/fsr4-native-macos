@@ -142,7 +142,7 @@ launch option for these games.
 1. Open the current FSR4Mac build and find the **CrossOver bottle** row in **Games and bottles**.
    Use **Add → Choose bottle folder…** for other locations.
 2. Close all games and bottles sharing the CrossOver app. Choose **Install** or use **Setup** to reinstall an older bottle.
-   The installer checks for CrossOver 24+ with D3DMetal and Rosetta 2.
+   The installer checks for CrossOver 24+ with D3DMetal. If Rosetta is installed, it also runs an Intel load test.
 3. Enable the optional panel for in-game controls. The panel and launcher share upscaling and frame generation.
    Import ANR separately in FSR4Mac to enable ANR choices.
 4. Launch the game through CrossOver and select **DLSS**.

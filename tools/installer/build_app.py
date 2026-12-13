@@ -29,7 +29,7 @@ def run(cmd, **kw):
 
 
 def build_crossover(resources: Path, scratch: Path):
-    """Ship the panel, installer and Intel loader probe. Reuse the panel icon."""
+    """Ship the panel and optional Intel loader probe. Reuse the panel icon."""
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     tools = resources / "CrossOver"
     app = tools / "FSR4 Panel.app"
@@ -53,14 +53,10 @@ def build_crossover(resources: Path, scratch: Path):
     shutil.copyfile(resources / "AppIcon.icns", icons / "icon.icns")
     probe = tools / "dlopen_test"
     run(["xcrun", "clang", "-arch", "x86_64", ROOT / "tools/crossover/dlopen_test.c", "-o", probe])
-    helper = tools / "fsr4-bottle"
-    shared = [HERE / "Sources" / (name + ".swift") for name in ("Shell", "SystemCheck", "Bottles", "Payload")]
-    run(["xcrun", "swiftc", "-O", "-swift-version", "6", "-parse-as-library",
-         "-target", f"arm64-apple-macos{MIN_MACOS}", *shared, HERE / "BottleTool/Install.swift", "-o", helper])
     panelProbe = app / "Contents/Helpers/TemporalProbe"
     panelProbe.parent.mkdir()
     shutil.copy2(resources.parent / "Helpers/TemporalProbe", panelProbe)
-    for binary in (app, probe, helper):
+    for binary in (app, probe):
         run(["codesign", "--force", "--sign", "-", "--timestamp=none", binary])
 
 

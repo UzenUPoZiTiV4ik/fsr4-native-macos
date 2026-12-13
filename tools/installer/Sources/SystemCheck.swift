@@ -4,13 +4,11 @@ import Metal
 
 /// One row of the requirements list.
 struct Requirement: Identifiable, Sendable {
-    enum Kind: String, Sendable { case rosetta, crossover }
+    enum Kind: String, Sendable { case crossover }
 
     /// How the user (or the app) fixes a missing requirement.
     enum Fix: Sendable {
         case open(URL)
-        /// Shell command run with administrator privileges.
-        case administrator(String)
         /// Let the user pick a CrossOver.app that was not found automatically.
         case chooseCrossOver
     }
@@ -123,20 +121,16 @@ enum SystemCheck {
     }
 
     static func bottleRequirements() -> [Requirement] {
-        [checkRosetta(), checkCrossOver()]
+        [checkCrossOver()]
     }
 
-    // MARK: Rosetta
-
-    static func checkRosetta() -> Requirement {
-        let title = String(localized: "Rosetta 2")
-        if runCommand("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]).ok {
-            return Requirement(kind: .rosetta, title: title, ok: true, detail: String(localized: "Installed"))
-        }
-        return Requirement(kind: .rosetta, title: title, ok: false,
-                           detail: String(localized: "The bottle installer runs Intel smoke tests and needs x86_64 execution."),
-                           fix: .administrator("/usr/sbin/softwareupdate --install-rosetta --agree-to-license"),
-                           fixTitle: String(localized: "Install"))
+    static func canLoadIntelCode() -> Bool {
+        #if arch(x86_64)
+        return true
+        #else
+        // Check without starting an Intel executable or triggering an install prompt.
+        return FileManager.default.isReadableFile(atPath: "/Library/Apple/usr/libexec/oah/libRosettaRuntime")
+        #endif
     }
 
     // MARK: CrossOver

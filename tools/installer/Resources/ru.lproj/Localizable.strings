@@ -1,6 +1,5 @@
 /* Russian localization. */
 "%@ has no CrossOver inside. Choose CrossOver.app or its renamed copy." = "Внутри %@ нет CrossOver. Выберите CrossOver.app или его переименованную копию.";
-"%@: setup failed" = "%@: настройка не удалась";
 "A CrossOver bottle is running" = "Бутылка CrossOver запущена";
 "AMD FSR 4 upscaling on Apple Silicon" = "Масштабирование AMD FSR 4 на Apple Silicon";
 "Cancel" = "Отменить";
@@ -25,7 +24,6 @@
 "Install Anyway" = "Всё равно установить";
 "Install in “%@”" = "Установить в «%@»";
 "Installation failed" = "Установка не удалась";
-"Installed" = "Установлена";
 "Installed from another folder (%@). Reinstall to switch to this app." = "Установлен из другой папки (%@). Переустановите, чтобы перейти на это приложение.";
 "Installed · FSR 4" = "Установлен · FSR 4";
 "Installed · FSR 4.1.1 Full" = "Установлен · FSR 4.1.1 Full";
@@ -50,7 +48,6 @@
 "Remove FSR 4 from “%@”?" = "Удалить FSR 4 из «%@»?";
 "Remove…" = "Удалить…";
 "Removing from “%@”" = "Удаление из «%@»";
-"Rosetta 2" = "Rosetta 2";
 "Runs the Windows game. Not found in /Applications or ~/Applications: install it, or choose where it is." = "Запускает Windows-игру. В /Applications и ~/Applications не найден: установите его или укажите, где он лежит.";
 "See the log for details." = "Подробности в логе.";
 "Show Files" = "Показать файлы";
@@ -63,12 +60,10 @@
 "The selected folder has no readable cxbottle.conf." = "В выбранной папке нет доступного для чтения файла cxbottle.conf.";
 "This CrossOver has no D3DMetal. Update to version 24 or newer, or choose another copy." = "В этом CrossOver нет D3DMetal. Обновите до версии 24 или новее либо выберите другую копию.";
 "This build has no FSR files. Build it with tools/installer/build_app.py." = "В этой сборке нет файлов FSR. Соберите её через tools/installer/build_app.py.";
-"Waiting for your password…" = "Ожидание пароля…";
 "half-matrix INT8 backend" = "INT8 через half-матрицы";
 "native INT8 on the neural accelerators" = "нативный INT8 на нейроускорителях";
 "Bottle installation" = "Установка в бутылку";
 "Choose CrossOver…" = "Выбрать CrossOver…";
-"The bottle installer runs Intel smoke tests and needs x86_64 execution." = "Установщику для проверки бутылки нужно запускать тесты для x86_64.";
 "Add Game…" = "Добавить игру…";
 "Choose a Mac game with an Apple Silicon executable." = "Выберите игру для Mac с поддержкой Apple Silicon.";
 "Copy Steam Launch Option" = "Скопировать параметр запуска Steam";

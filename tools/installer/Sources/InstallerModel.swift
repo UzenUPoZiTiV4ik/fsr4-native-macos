@@ -28,7 +28,6 @@ final class InstallerModel {
 
     let root = Payload.installRoot
     let payload: BundledPayload?
-    private var command: StreamingCommand?
     private var runStart: String.Index?
     private var extraBottleConfigs: [URL] = []
 
@@ -110,13 +109,8 @@ final class InstallerModel {
     }
 
     private func installChecked(_ bottle: Bottle) {
-        var arguments = ["install", "--bottle", bottle.conf.path]
-        if panel { arguments.append("--panel") }
-        // Use the app validated for this install, including a manually selected copy.
-        if let app = requirements.first(where: { $0.kind == .crossover })?.location {
-            arguments += ["--crossover", app.path]
-        }
-        runInstaller(String(localized: "Installing into “\(bottle.name)”"), arguments) { [weak self] ok, _ in
+        guard let app = requirements.first?.location else { return }
+        runInstaller(String(localized: "Installing into “\(bottle.name)”"), bottle, .install(app: app, panel: panel)) { [weak self] ok in
             guard let self else { return }
             if ok {
                 self.banner = Banner(style: .success, title: String(localized: "FSR 4 is installed in “\(bottle.name)”"),
@@ -129,7 +123,7 @@ final class InstallerModel {
 
     func restore(_ bottle: Bottle) {
         guard !busy, payload != nil else { return }
-        runInstaller(String(localized: "Removing from “\(bottle.name)”"), ["restore", "--bottle", bottle.conf.path]) { [weak self] ok, _ in
+        runInstaller(String(localized: "Removing from “\(bottle.name)”"), bottle, .restore) { [weak self] ok in
             guard let self else { return }
             if ok {
                 self.banner = Banner(style: .success, title: String(localized: "FSR 4 is removed from “\(bottle.name)”"),
@@ -147,22 +141,6 @@ final class InstallerModel {
             NSWorkspace.shared.open(url)
         case .chooseCrossOver:
             chooseCrossOver()
-        case .administrator(let command):
-            begin(requirement.title)
-            step = String(localized: "Waiting for your password…")
-            appendLog("$ sudo \(command)\n")
-            Task.detached {
-                let result = runAdministrator(command)
-                await MainActor.run {
-                    self.appendLog(result.output.isEmpty ? "" : result.output + "\n")
-                    self.finish()
-                    // -128: the password prompt was cancelled
-                    if !result.ok && !result.output.contains("-128") {
-                        self.reportFailure(String(localized: "\(requirement.title): setup failed"))
-                    }
-                    self.refresh()
-                }
-            }
         }
     }
 
@@ -226,42 +204,30 @@ final class InstallerModel {
         runStart = log.endIndex
     }
 
-    private func finish() {
-        activity = nil
-        step = ""
-        command = nil
-    }
-
-    private func runInstaller(_ title: String, _ arguments: [String], completion: @escaping @MainActor (Bool, Bool) -> Void) {
+    private func runInstaller(_ title: String, _ bottle: Bottle, _ operation: BottleInstaller.Operation,
+                              completion: @escaping @MainActor (Bool) -> Void) {
         guard let payload else { return }
         begin(title)
-        stream([payload.installer.path] + arguments, directory: nil, completion: completion)
-    }
-
-    private func stream(_ argv: [String], directory: URL?, completion: @escaping @MainActor (Bool, Bool) -> Void) {
-        appendLog("$ " + argv.map { $0.contains(" ") ? shellQuote($0) : $0 }.joined(separator: " ") + "\n")
-        let command = StreamingCommand(argv, directory: directory)
-        self.command = command
-        do {
-            try command.start(output: { [weak self] text in
-                self?.received(text)
-            }, completion: { [weak self] status, cancelled in
-                guard let self else { return }
-                self.finish()
+        appendLog("\(title) · \(bottle.conf.path)\n")
+        Task.detached(priority: .userInitiated) {
+            let installer = BottleInstaller(tools: payload.tools) { line in
+                DispatchQueue.main.async {
+                    self.appendLog(line + "\n")
+                    if line.hasPrefix("+ "), let next = Self.describe(line.dropFirst(2)) { self.step = next }
+                }
+            }
+            let result = Result { try installer.execute(operation, bottle: bottle.conf) }
+            await MainActor.run {
+                self.activity = nil
+                self.step = ""
                 self.reloadBottles()
-                completion(status == 0 && !cancelled, cancelled)
-            })
-        } catch {
-            appendLog(error.localizedDescription + "\n")
-            finish()
-            completion(false, false)
-        }
-    }
-
-    private func received(_ text: String) {
-        appendLog(text)
-        for line in text.split(separator: "\n") where line.hasPrefix("+ ") {
-            if let next = Self.describe(line.dropFirst(2)) { step = next }
+                switch result {
+                case .success: completion(true)
+                case .failure(let error):
+                    self.appendLog(error.localizedDescription + "\n")
+                    completion(false)
+                }
+            }
         }
     }
 

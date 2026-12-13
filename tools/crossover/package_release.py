@@ -16,6 +16,7 @@ import io
 import json
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -87,6 +88,18 @@ def model_payload(root=ROOT):
     return files
 
 
+def build_bottle_cli(output):
+    """Only the standalone ZIP needs a command-line entry point."""
+    installer = ROOT / "tools/installer"
+    shared = [installer / "Sources" / (name + ".swift")
+              for name in ("Shell", "SystemCheck", "Bottles", "Payload", "BottleInstaller")]
+    subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "6", "-parse-as-library",
+                    "-target", "arm64-apple-macos26.0", *shared,
+                    installer / "BottleTool/Install.swift", "-o", output], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", output], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", output], check=True)
+
+
 def prebuilt_files(resources):
     for folder in ("CrossOver", "NativeRuntime/build", "NativeRuntime/src", "NativeRuntime/third_party"):
         for path in sorted((resources / folder).rglob("*")):
@@ -112,6 +125,11 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(tar)) as src, \
             zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as dst:
         if args.prebuilt:
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = Path(tmp) / "fsr4-bottle"
+                build_bottle_cli(cli)
+                dst.write(cli, f"{name}/CrossOver/fsr4-bottle")
+                count += 1
             for relative in prebuilt_files(args.prebuilt):
                 dst.write(args.prebuilt / relative, f"{name}/{relative}")
                 count += 1

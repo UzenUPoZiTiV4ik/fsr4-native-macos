@@ -99,8 +99,11 @@ picks up atomic replacements of the preference file. At the next encode the
 hook consumes the in-memory mode, resets temporal history for each scaler
 that switches and starts a fresh FPS sample. No per-frame file polling is
 needed for this selection. A direct launch passes a fallback
-for games that cannot read the file. The installer stages and signs a copy of the local framework and tests that
-the Intel process can load the hook before enabling FSR4_GLOBAL_MODE.
+for games that cannot read the file. FSR4Mac runs the Swift bottle installer in process. The standalone CrossOver
+ZIP exposes the same installer through the fsr4-bottle command. Both stage and sign
+a copy of the local framework and verify the binary and hook signatures.
+When Rosetta is present, a separate Intel process also verifies that the hook loads.
+A failed load test blocks installation. Without Rosetta the installer skips this test.
 Managed panels write the same override-mode preference as FSR4Mac. Editing
 sharpness, pixelization or reduced-grid parameters leaves the upscaler unchanged.
 Standalone source installs keep their own panel profiles.

@@ -124,43 +124,6 @@ do {
     check(migrated["FSR4_PROFILE"] == nil && migrated["FSR4_PANEL"] == nil, "remove stale settings")
 }
 
-// MARK: Shell helpers
-
-do {
-    let tricky = "it's a \"test\" $HOME `x`"
-    let echo = runCommand("/bin/sh", ["-c", "printf %s " + shellQuote(tricky)])
-    check(echo.output == tricky, "shellQuote round trip: \(echo.output)")
-}
-
-do {
-    var output = ""
-    var result: (Int32, Bool)?
-    let command = StreamingCommand(["/bin/sh", "-c", "echo one; printf 'два\\nno newline'; exit 3"])
-    try command.start(output: { output += $0 }, completion: { result = ($0, $1) })
-    wait(10) { result != nil }
-    check(result?.0 == 3 && result?.1 == false, "exit status: \(String(describing: result))")
-    check(output == "one\nдва\nno newline\n", "streamed lines: \(output.debugDescription)")
-}
-
-do {
-    // Cancel stops the whole process group, including spawned children.
-    let pidFile = scratch.appendingPathComponent("child.pid")
-    var result: (Int32, Bool)?
-    let command = StreamingCommand(["/bin/sh", "-c", "sleep 60 & echo $! > \(shellQuote(pidFile.path)); wait"])
-    try command.start(output: { _ in }, completion: { result = ($0, $1) })
-    wait(5) { exists(pidFile) }
-    command.cancel()
-    wait(10) { result != nil }
-    check(result?.1 == true, "cancelled: \(String(describing: result))")
-    let child = Int32((try? String(contentsOf: pidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
-    check(child > 0, "child pid recorded")
-    if child > 0 {
-        wait(2) { kill(child, 0) != 0 }
-        check(kill(child, 0) != 0, "child process was stopped")
-        kill(child, SIGKILL)
-    }
-}
-
 // MARK: Step names and requirements
 
 check(InstallerModel.describe("codesign -f -s - /x/dist/crossover/D3DMetal.framework/Versions/A/D3DMetal") != nil, "D3DMetal step")
@@ -236,7 +199,7 @@ do {
     let conf = directory.appendingPathComponent("Test/cxbottle.conf")
     write("[EnvironmentVariables]", conf)
     setenv(variable, directory.path, 1)
-    let payload = BundledPayload(version: "test", installer: scratch)
+    let payload = BundledPayload(version: "test", tools: scratch)
     let discovery = InstallerModel(payload: payload) {
         [Requirement(kind: .crossover, title: "Missing", ok: false, detail: "Unavailable")]
     }
@@ -251,7 +214,7 @@ do {
 }
 
 let requirements = SystemCheck.bottleRequirements()
-check(requirements.map(\.kind) == [.rosetta, .crossover], "requirement order")
+check(requirements.map(\.kind) == [.crossover], "requirement order")
 for requirement in requirements {
     print("  \(requirement.ok ? "ok  " : "todo") \(requirement.title): \(requirement.detail)")
     check(requirement.ok || requirement.fix != nil,
@@ -687,7 +650,7 @@ do {
 }
 
 // MARK: End to end (opt-in, a few minutes)
-//   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/CrossOver/fsr4-bottle" \
+//   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/CrossOver" \
 //   FSR4_INSTALLER_CROSSOVER="/path/to/a/CrossOver copy.app" build/tests/installer_test
 // Runs InstallerModel.install() and restore() on a fake bottle. Set
 // FSR4_INSTALLER_ROOT and FSR4_INSTALLER_BOTTLES to temporary folders.
@@ -702,7 +665,7 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         let bottles = Bottles.directory
         let conf = bottles.appendingPathComponent("E2E Bottle/cxbottle.conf")
         write("[EnvironmentVariables]\n\"WINEDEBUG\" = \"-all\"\n", conf)
-        let model = InstallerModel(payload: BundledPayload(version: "e2e", installer: URL(fileURLWithPath: tool)))
+        let model = InstallerModel(payload: BundledPayload(version: "e2e", tools: URL(fileURLWithPath: tool)))
         model.refresh()
         wait(60) { !model.checking }
         model.selectedID = model.bottles.first { $0.name == "E2E Bottle" }?.id
@@ -712,6 +675,7 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         var steps = Set<String>()
         wait(120) { if !model.step.isEmpty { steps.insert(model.step) }; return !model.busy }
         check(model.banner?.style == .success, "install: \(String(describing: model.banner))\n\(model.log.suffix(2000))")
+        check(model.log.contains("dlopen_test") == SystemCheck.canLoadIntelCode(), "optional Intel probe")
         print("  steps: \(steps.sorted())")
         let installed = Bottles.list(in: bottles).first { $0.name == "E2E Bottle" }
         check(installed?.installed == true && installed?.globalMode == true && installed?.panel == false,
@@ -733,7 +697,17 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
             let restored = Bottles.values(in: (try? String(contentsOf: conf, encoding: .utf8)) ?? "")
             check(restored["FSR4_FRAMEWORK"] == nil, "framework key removed")
         }
-        print("  end to end: done")
+        // Exercise the no-Rosetta path even on Macs that can run Intel code.
+        var messages: [String] = []
+        let installer = BottleInstaller(tools: URL(fileURLWithPath: tool), intelAvailable: false) { messages.append($0) }
+        try installer.execute(.install(app: SystemCheck.crossoverOverride!, panel: true), bottle: conf)
+        check(!messages.contains { $0.contains("dlopen_test") }, "no Intel process without Rosetta")
+        check(messages.contains { $0.contains("--verify") }, "signature validation still ran")
+        check(messages.contains { $0.contains("Skipping Intel") }, "skipped probe logged")
+        check(Bottles.bottle(conf: conf)?.panel == true, "install without Rosetta")
+        try installer.execute(.restore, bottle: conf)
+        check(Bottles.bottle(conf: conf)?.installed == false, "restore without Rosetta")
+        print("  end to end: done (including simulated missing Rosetta)")
     }
 }
 

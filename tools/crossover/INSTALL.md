@@ -41,7 +41,11 @@ bottle to uninstall restores the backup. CrossOver 24/25 use a separate copy.
   with a bottle where the game runs with D3DMetal and DLSS enabled.
   CrossOver 26 is supported: see [CrossOver 26](#crossover-26-in-place-d3dmetal)
   below.
-- The installer runs x86_64 smoke tests on macOS. If they cannot run, the app offers Rosetta 2.
+
+The app installs bottles directly. Both installers verify the signed framework
+binary and hook. They also run an Intel load test when Rosetta is available.
+CrossOver may still need Rosetta to run the game.
+
 The prebuilt installer needs no Xcode, Metal Toolchain download or Python.
 
 ## Optional source build
