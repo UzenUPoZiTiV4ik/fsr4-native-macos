@@ -76,8 +76,14 @@ struct NativeLaunch: Sendable {
     var root: URL { contents.appendingPathComponent("Resources/NativeRuntime") }
     var hook: URL { root.appendingPathComponent("libfsr4hook.dylib") }
     var helper: URL { contents.appendingPathComponent("Helpers/FSR4Steam") }
+    private var resolvedHook: String? {
+        let path = hook.resolvingSymlinksInPath().path
+        guard path.hasPrefix(contents.resolvingSymlinksInPath().path + "/"),
+              !path.contains(":"), FileManager.default.isReadableFile(atPath: path) else { return nil }
+        return path
+    }
     var ready: Bool {
-        FileManager.default.isReadableFile(atPath: hook.path) &&
+        resolvedHook != nil &&
         FileManager.default.fileExists(atPath: root.appendingPathComponent("build/runtime-msl-v1").path)
     }
     var steamOptions: String { "\"\(helper.path)\" global %command%" }
@@ -88,8 +94,9 @@ struct NativeLaunch: Sendable {
             env["SteamAppId"] = steamID
             env["SteamGameId"] = steamID
         }
+        guard let path = resolvedHook else { return env }
         let libraries = (env["DYLD_INSERT_LIBRARIES"] ?? "").split(separator: ":").map(String.init)
-        env["DYLD_INSERT_LIBRARIES"] = ([hook.path] + libraries.filter { $0 != hook.path }).joined(separator: ":")
+        env["DYLD_INSERT_LIBRARIES"] = ([path] + libraries.filter { $0 != path && $0 != hook.path }).joined(separator: ":")
         env["FSR4_ROOT"] = root.path
         env["FSR4_GLOBAL_MODE"] = mode.rawValue
         if mode.profile != nil { env["FSR4_VERSION"] = mode.version }

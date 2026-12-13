@@ -201,7 +201,7 @@ struct BottleInstaller {
             try fm.removeItem(at: file)
         }
         try fm.copyItem(at: patched ? backup : binary, to: staged)
-        try fm.copyItem(at: runtime.appendingPathComponent(hook), to: stagedHook)
+        try fm.copyItem(at: runtime.appendingPathComponent(hook).resolvingSymlinksInPath(), to: stagedHook)
         try patch(staged)
         // Verify the staged framework and universal library before touching
         // CrossOver. The in-place install only replaces the two binaries.

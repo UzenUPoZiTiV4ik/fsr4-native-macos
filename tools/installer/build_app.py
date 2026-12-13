@@ -91,11 +91,11 @@ def info_plist(version: str) -> str:
     <key>Root</key><string>Contents/Resources/NativeRuntime</string>
     <key>Library</key><string>libfsr4hook.dylib</string>
     <key>iOS</key><dict>
-      <key>Library</key><string>Contents/Resources/NativeRuntime/iOS/libfsr4.a</string>
-      <key>Headers</key><string>Contents/Resources/NativeRuntime/iOS/include/live</string>
+      <key>Library</key><string>Contents/Resources/MFXSwitch/iOS/lib/libMFXSwitch.a</string>
+      <key>Headers</key><string>Contents/Resources/MFXSwitch/iOS/include</string>
       <key>MinimumOSVersion</key><string>26.0</string>
       <key>Architecture</key><string>arm64</string>
-      <key>Resources</key><string>Contents/Resources/NativeRuntime/iOS/Resources</string>
+      <key>Resources</key><string>Contents/Resources/MFXSwitch/iOS/Resources</string>
     </dict>
     <key>Profiles</key><array><string>exact-fast</string><string>int8-lite</string></array>
   </dict>
@@ -120,8 +120,32 @@ def macro_plugin_args() -> list:
     return ["-plugin-path", str(plugins)] if plugins.is_dir() else []
 
 
+# Assigned in docs/MFXSWITCH.md. A prefix alone does not establish an assignment.
+FSR_FULL = "mfx.amd.fsr.4.1.1"
+FSR_LITE = "mfx.amd.fsr.4.1.2"
+WELL_KNOWN_UPSCALERS = frozenset({FSR_FULL, FSR_LITE})
+
+
+def validate_upscaler_models(models):
+    for model in models:
+        identifier = model["id"]
+        if identifier.startswith("mfx.") and identifier not in WELL_KNOWN_UPSCALERS:
+            raise ValueError(f"Unassigned well-known upscaler ID: {identifier}")
+        if "derivedFrom" in model:
+            base = model["derivedFrom"]
+            if not isinstance(base, str) or base not in WELL_KNOWN_UPSCALERS or base == identifier:
+                raise ValueError(f"Invalid derivedFrom for {identifier}: {base!r}")
+
+
 def mfxswitch_manifest(version: str, *, release: bool = False):
-    # Paths are relative to the registered provider, independent of the Mac app.
+    # FSR4Mac currently offers the same four models on both platforms.
+    models = [
+        {"id": FSR_LITE, "name": "FSR 4 Lite"},
+        {"id": FSR_FULL, "name": "FSR 4 Full"},
+        {"id": "int8-lite-lossy", "name": "FSR 4 Lite RG", "derivedFrom": FSR_LITE},
+        {"id": "lossy2", "name": "FSR 4 Full RG", "derivedFrom": FSR_FULL},
+    ]
+    validate_upscaler_models(models)
     return {
         "schemaVersion": 1,
         "id": "io.github.uzenupozitiv4ik.fsr4-native-macos" + ("" if release else ".local"),
@@ -129,37 +153,42 @@ def mfxswitch_manifest(version: str, *, release: bool = False):
         "version": version.lstrip("v"),
         "kind": "manager",
         "overrides": ["temporal-upscaling"],
+        "api": "mfxswitch-v1",
+        "upscalerModels": models,
         "ios": {
-            "staticLibrary": "iOS/libfsr4.a",
-            "headers": "iOS/include/live",
-            "architecture": "arm64",
             "minimumOSVersion": "26.0",
             "overrides": ["temporal-upscaling"],
-            "api": "fsr4-live-v2",
-            "resources": "iOS/Resources",
-            "models": [
-                {"id": "int8-lite", "name": "FSR 4 Lite"},
-                {"id": "exact-fast", "name": "FSR 4 Full"},
-                {"id": "int8-lite-lossy", "name": "FSR 4 Lite RG"},
-                {"id": "lossy2", "name": "FSR 4 Full RG"},
-            ],
+            "api": "mfxswitch-v1",
+            "upscalerModels": [model.copy() for model in models],
         },
     }
 
 
 def package_mfxswitch(runtime: Path, version: str, *, release: bool = False):
     manifest = mfxswitch_manifest(version, release=release)
-    (runtime / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (runtime / "libMFXSwitch.dylib").symlink_to("libfsr4hook.dylib")
+    resources = runtime.parent
+    frameworks = resources.parent / "Frameworks"
+    frameworks.mkdir(exist_ok=True)
+    library = frameworks / "libMFXSwitch.dylib"
+    hook = runtime / "libfsr4hook.dylib"
+    hook.rename(library)
+    hook.symlink_to("../../Frameworks/libMFXSwitch.dylib")
 
-    # Hosts require a local library in each provider. Share the larger shader assets.
-    anr = runtime.with_name(runtime.name + "ANR")
-    anr.mkdir()
-    manifest["overrides"].append("frame-generation")
-    (anr / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    shutil.copy2(runtime / "libfsr4hook.dylib", anr / "libMFXSwitch.dylib")
-    for folder in ("build", "src", "third_party", "iOS"):
-        (anr / folder).symlink_to(Path("..") / runtime.name / folder)
+    provider = resources / "MFXSwitch"
+    provider.mkdir()
+    (runtime / "iOS").rename(provider / "iOS")
+    (provider / "include").mkdir()
+    shutil.copyfile(ROOT / "src/live/mfxswitch.h", provider / "include/mfxswitch.h")
+    for suffix in ("", "ANR"):
+        folder = resources / ("MFXSwitch" + suffix)
+        if suffix:
+            folder.mkdir()
+            manifest["overrides"].append("frame-generation")
+            for shared in ("include", "iOS"):
+                (folder / shared).symlink_to(Path("../MFXSwitch") / shared)
+        (folder / "lib").mkdir()
+        (folder / "lib/libMFXSwitch.dylib").symlink_to("../../../Frameworks/libMFXSwitch.dylib")
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 def package_anr(resources: Path):

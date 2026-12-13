@@ -70,22 +70,24 @@ def build(out, runtime=None):
         dest = out / "include" / header
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "src" / header, dest)
+    shutil.copyfile(ROOT / "src/live/ios/mfxswitch.h", out / "include/mfxswitch.h")
+    (out / "lib").mkdir()
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
         objects = []
-        for source in ("live/fsr4_ios.mm", "live/fsr4_live.mm", "fsr41x/fsr411_live.mm", "fsr41x/fsr412_live.mm"):
+        for source in ("live/ios/mfxswitch.mm", "live/fsr4_ios.mm", "live/fsr4_live.mm", "fsr41x/fsr411_live.mm", "fsr41x/fsr412_live.mm"):
             obj = scratch / Path(source).with_suffix(".o").name
-            subprocess.run([*CXX, "-Isrc", "-Isrc/common", "-Isrc/live", "-Isrc/fsr402",
+            subprocess.run([*CXX, "-Isrc", "-Isrc/common", "-Isrc/live/ios", "-Isrc/live", "-Isrc/fsr402",
                             "-Isrc/fsr41x", "-c", "src/" + source, "-o", obj], cwd=ROOT, check=True)
             objects.append(obj)
-        archive = out / "libfsr4.a"
+        archive = out / "lib/libMFXSwitch.a"
         subprocess.run(["xcrun", "libtool", "-static", "-o", archive, *objects], check=True)
         # Link as a client would. Both weakly referenced encoders must survive dead stripping.
         probe = scratch / "probe"
-        subprocess.run([*CXX, "-I", out / "include/live", "-x", "objective-c++", "-", "-x", "none",
+        subprocess.run([*CXX, "-I", out / "include", "-x", "objective-c++", "-", "-x", "none",
                         archive, "-framework", "Foundation", "-framework", "Metal", "-lz",
                         "-Wl,-dead_strip", "-o", probe], check=True, text=True,
-                       input='#include "fsr4_live.h"\n#include "fsr4_ios.h"\nint main() { return fsr4_ios_select_model(nullptr, nullptr) || fsr4_encode_live_frame_v2(nullptr); }')
+                       input='#include "mfxswitch.h"\nint main() { auto api=mfxswitch_get_api(MFXSWITCH_ABI_V1); return api->encode(nullptr); }')
         symbols = subprocess.check_output(["xcrun", "nm", "-U", probe], text=True)
         for model in ("fsr411", "fsr412"):
             if f"_{model}_encode_live_frame" not in symbols:

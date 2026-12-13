@@ -1,29 +1,19 @@
 #include "fsr4_ios.h"
+#include "mfxswitch_models.h"
 #include "fsr4_live.h"
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <unistd.h>
-#include <iterator>
 
-namespace {
-struct Entry {
-    int profile;
-    Fsr4IosModel model;
-};
-const Entry models[] = {
-    {5, {fsr4_live_profile_name(5), "FSR 4 Lite"}},
-    {2, {fsr4_live_profile_name(2), "FSR 4 Full"}},
-    {7, {fsr4_live_profile_name(7), "FSR 4 Lite RG"}},
-    {4, {fsr4_live_profile_name(4), "FSR 4 Full RG"}},
-};
-}
+static std::atomic<bool> configured{false};
 
-uint32_t fsr4_ios_model_count(void) {
-    return std::size(models);
-}
+int fsr4_ios_ignores_reactive_mask() { return configured.load(); }
+
+uint32_t fsr4_ios_model_count(void) { return upscalerModelCount(); }
 
 const Fsr4IosModel *fsr4_ios_model_at(uint32_t index) {
-    return index < fsr4_ios_model_count() ? &models[index].model : nullptr;
+    return upscalerModelAt(index);
 }
 
 int fsr4_ios_select_model(const char *assetRoot, const char *model) {
@@ -35,8 +25,9 @@ int fsr4_ios_select_model(const char *assetRoot, const char *model) {
         if (setenv("FSR4_ROOT", assetRoot, 1) || setenv("FSR4_BUILD_DIR", graphs.c_str(), 1) ||
             setenv("FSR4_SETTINGS", "none", 1) ||
             setenv("FSR4_COMPILE", "0", 1) || setenv("FSR4_PANEL", "0", 1) ||
-            setenv("FSR4_PROFILE", model, 1) || setenv("FSR4_LOSSY_GRID", "1", 1)) return 0;
+            setenv("FSR4_PROFILE", fsr4_live_profile_name(entry.profile), 1) || setenv("FSR4_LOSSY_GRID", "1", 1)) return 0;
         fsr4_live_set_profile(entry.profile);
+        configured.store(true);
         return 1;
     }
     return 0;

@@ -30,13 +30,15 @@ def revision():
 def check_payload(app, crossover, version):
     resources = app / "Contents/Resources"
     for suffix in ("", "ANR"):
-        provider = resources / ("NativeRuntime" + suffix)
+        provider = resources / ("MFXSwitch" + suffix)
         expected = installer.mfxswitch_manifest(version, release=True)
         if suffix:
             expected["overrides"].append("frame-generation")
         if json.loads((provider / "manifest.json").read_text()) != expected:
             raise ValueError(f"Unexpected provider metadata in {provider}")
-        lib = provider / "libMFXSwitch.dylib"
+        lib = (provider / "lib/libMFXSwitch.dylib").resolve(strict=True)
+        if lib != (app / "Contents/Frameworks/libMFXSwitch.dylib").resolve(strict=True):
+            raise ValueError(f"Unexpected library target in {provider}")
         archs = subprocess.check_output(["lipo", "-archs", lib], text=True).split()
         if not {"arm64", "x86_64"}.issubset(archs):
             raise ValueError(f"Missing Mac architecture in {lib} ({archs})")

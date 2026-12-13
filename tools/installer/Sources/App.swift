@@ -293,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @Observable
 final class MFXSwitchController {
     let provider = MFXSwitch(support: .applicationSupportDirectory,
-        runtime: Bundle.main.resourceURL!.appendingPathComponent("NativeRuntime"))
+        runtime: Bundle.main.resourceURL!.appendingPathComponent("MFXSwitch"))
     private(set) var registration = MFXSwitch.Entry.missing
     private(set) var current = MFXSwitch.Entry.missing
     private(set) var failure: String?

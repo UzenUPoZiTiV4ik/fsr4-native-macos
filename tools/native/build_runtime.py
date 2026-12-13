@@ -30,7 +30,7 @@ def build_hook(out, scratch):
     subprocess.run(["clang++", *flags, "-std=c++17", "-DFSR4_NATIVE_OVERRIDE=1", "-dynamiclib", obj,
                     "hook/fsr4_display_hook.mm", "hook/anr_metalfx.mm", "src/anr/anr_live.mm", "src/anr/anr_runtime.mm",
                     "-framework", "QuartzCore", "-framework", "CoreGraphics",
-                    "src/live/fsr4_live.mm", "src/live/fsr4_panel.mm",
+                    "src/live/fsr4_live.mm", "src/live/fsr4_panel.mm", "src/live/mfxswitch.mm",
                     "src/fsr41x/fsr411_live.mm", "src/fsr41x/fsr412_live.mm", "src/netal/netal_live.mm",
                     "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
                     "-install_name", "@rpath/libfsr4hook.dylib", "-o", out / "libfsr4hook.dylib"],

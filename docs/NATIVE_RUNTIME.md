@@ -263,9 +263,12 @@ HLSL or SPIR-V variant on the player's machine.
 ## Discovery for other launchers
 
 Prefer [MFXSwitch v1](MFXSWITCH.md) when following the user's
-choice. Resolve `~/Library/Application Support/MFXSwitch/default` and read
-`manifest.json` there. Use `libMFXSwitch.dylib` in that directory for macOS.
-FSR4Mac registers `NativeRuntime` by default and switches to `NativeRuntimeANR`
+choice. Check `default` under `~/Library/Application Support/MFXSwitch/`,
+then under `/Library/Application Support/MFXSwitch/` only if the user entry
+is absent. Read `manifest.json` and resolve `lib/libMFXSwitch.dylib` there.
+See [optional upscaler model selection](MFXSWITCH.md#optional-macos-upscaler-model-selection)
+for per-process control. FSR4Mac registers `Contents/Resources/MFXSwitch`
+by default and switches to `Contents/Resources/MFXSwitchANR`
 after ANR import. Both variants use the same universal hook as the manager.
 Without an explicit `FSR4_ROOT`, the packaged hook finds its assets relative
 to the loaded library. It reads `~/Library/Application Support/fsr4-native-macos/override-mode`
@@ -282,8 +285,9 @@ Use Launch Services to find the app with bundle identifier
 Resolve `Root` relative to the app bundle and `Library` relative to that root.
 Check that both paths stay inside the intended bundle, that the library has the
 host architecture, and that `build/runtime-msl-v1` exists under the root.
-Only load code from an installation the user trusts. The bundle identifier
-provides discovery and does not authenticate a publisher.
+Follow the [dylib trust policy](MFXSWITCH.md#dylib-trust) for the loading
+process. For `DYLD_INSERT_LIBRARIES`, pass the same resolved absolute library
+path you checked. The bundle identifier does not authenticate a publisher.
 
 | Key | Value for this build |
 | --- | --- |
@@ -317,32 +321,39 @@ detection. Recheck at launch and keep the normal renderer if unavailable.
 FSR4Mac ships an arm64 iOS 26+ archive for direct temporal upscaling.
 An IPA builder such as NxNative can find it through
 [MFXSwitch](MFXSWITCH.md#optional-ios-static-libraries).
-The SDK contains `iOS/libfsr4.a`, `iOS/include/` and `iOS/Resources/`.
+The SDK contains `iOS/lib/libMFXSwitch.a`, `iOS/include/` and `iOS/Resources/`.
 Both Mac registration variants expose the same SDK. Hosts implement their
 own model picker and MetalFX fallback.
 
-1. Check `ios.api == "fsr4-live-v2"` in the MFXSwitch provider manifest. Use the
-   matching archive, headers, model list and assets from that installation.
-2. Link `ios.staticLibrary` with Foundation, Metal, libc++ and zlib. Add
-   `ios.headers` to the header search paths. Preserve the adjacent
-   `include/common` directory if copying headers. An adapter that uses
-   Apple's scaler types also links MetalFX.
-3. Copy the folder at `ios.resources` (`iOS/Resources/`) as `FSR4/` in the
+1. Use the same provider installation for the archive, headers and resources.
+   The iOS catalog is `ios.upscalerModels`. FSR4Mac advertises `ios.api` as `mfxswitch-v1`.
+   Check for available operations at runtime as shown below.
+2. Link `iOS/lib/libMFXSwitch.a` with Foundation, Metal, libc++ and zlib. Add
+   `iOS/include` to the header search paths. An adapter that uses Apple's
+   scaler types also links MetalFX.
+3. Copy `iOS/Resources/` as `FSR4/` in the
    iOS app bundle. Pass the absolute path to this copy as `assetRoot`.
-   Preserve `Graphs/`, `Models/` and `Shaders/` directly inside it, including
+   FSR4Mac specifically uses `Graphs/`, `Models/` and `Shaders/`, including
    `Graphs/runtime-msl-v1`. Keep Metal sources as resources for compilation
    on device. No other provider files go into the IPA.
 
-#### Querying models
+#### Querying upscaler models
 
-Include `fsr4_ios.h` in the host or its Swift bridging header. The linked
-library exposes the same ordered IDs and display names as `ios.models`.
-FSR4Mac can build its picker before it has an asset path or Metal device.
+Include `mfxswitch.h` from `iOS/include` in the host or its Swift bridging header. The linked
+library exposes the same ordered IDs and display names as `ios.upscalerModels`.
+The host can build its picker before it has an asset path or Metal device.
 
 ```c
-for (uint32_t i = 0; i < fsr4_ios_model_count(); ++i) {
-    const Fsr4IosModel *model = fsr4_ios_model_at(i);
+const MFXSwitchAPI *api = mfxswitch_get_api(MFXSWITCH_ABI_V1);
+if (!api || api->abiVersion != MFXSWITCH_ABI_V1 ||
+    !MFXSWITCH_HAS(api, upscalerModelCount) || !MFXSWITCH_HAS(api, upscalerModelAt) ||
+    !MFXSWITCH_HAS(api, selectUpscalerModel) || !MFXSWITCH_HAS(api, encode) ||
+    !MFXSWITCH_HAS(api, invalidateOwner) || !MFXSWITCH_HAS(api, releaseOwner))
+    return; // Keep system MetalFX.
+for (uint32_t i = 0; i < api->upscalerModelCount(); ++i) {
+    const MFXSwitchUpscalerModel *model = api->upscalerModelAt(i);
     // Display model->name and save model->identifier for selection.
+    // model->derivedFrom is optional metadata for grouping variants.
 }
 ```
 
@@ -352,12 +363,12 @@ at or beyond the count returns NULL. Save IDs rather than positions.
 The catalog describes models built into the library. It does not probe GPU
 capabilities or check for missing assets. The host adds system MetalFX.
 
-#### Selecting a model
+#### Selecting an upscaler model
 
-The C entry point in [fsr4_ios.h](../src/live/fsr4_ios.h) is
+Use the validated table from [mfxswitch.h](../src/live/ios/mfxswitch.h).
 
 ```c
-int fsr4_ios_select_model(const char *assetRoot, const char *model);
+int accepted = api->selectUpscalerModel(assetRoot, model->identifier);
 ```
 
 Call once per process after the user chooses a model and before starting
@@ -366,12 +377,19 @@ to the bundled asset directory and the queried UTF-8 identifier. The
 selection is process-wide. The host owns persistence and the system option.
 For system MetalFX, skip the call and use the native scaler.
 
-| ID | Model |
-| --- | --- |
-| `int8-lite` | FSR 4 Lite |
-| `exact-fast` | FSR 4 Full |
-| `int8-lite-lossy` | FSR 4 Lite RG |
-| `lossy2` | FSR 4 Full RG |
+Use the [MFXSwitch model ID](MFXSWITCH.md#well-known-upscaler-model-ids)
+for both the macOS and iOS C APIs. FSR4Mac maps each ID to an internal
+profile. CLI arguments and `FSR4_PROFILE` still use the profile column.
+
+| MFXSwitch ID | Display name | Runtime profile |
+| --- | --- | --- |
+| `mfx.amd.fsr.4.1.2` | FSR 4 Lite | `int8-lite` |
+| `mfx.amd.fsr.4.1.1` | FSR 4 Full | `exact-fast` |
+| `int8-lite-lossy` | FSR 4 Lite RG | `int8-lite-lossy` |
+| `lossy2` | FSR 4 Full RG | `lossy2` |
+
+The two RG entries report their corresponding base ID in `derivedFrom`.
+Pass the RG entry's own identifier to select that variant.
 
 The function returns 1 when it accepts the configuration. It sets process
 environment variables for the live encoder and disables desktop settings
@@ -381,23 +399,43 @@ does not guarantee that every shader or frame is supported.
 
 ```objc
 #import <Foundation/Foundation.h>
-#include "fsr4_ios.h"
-#include "fsr4_live.h"
+#include "mfxswitch.h"
 
 // At launch. Pass nil as modelID for system MetalFX.
-static BOOL configureUpscaling(NSString *modelID) {
+static BOOL configureUpscaling(const MFXSwitchAPI *api, NSString *modelID) {
     NSString *root = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"FSR4"];
-    return modelID.length && fsr4_ios_select_model(root.fileSystemRepresentation, modelID.UTF8String);
+    return modelID.length && api->selectUpscalerModel(root.fileSystemRepresentation, modelID.UTF8String);
 }
 ```
 
-For each supported frame, populate `Fsr4LiveFrameV2` from
-[fsr4_live.h](../src/live/fsr4_live.h) with a stable owner, ABI version
-and struct size. Call `fsr4_encode_live_frame_v2(&frame)` only when
-configuration succeeded. A return of 1 means the encoder recorded work
-into the supplied command buffer. The host commits it. On 0, encode
-MetalFX for that frame. Reset history when switching paths and call
-`fsr4_release_live_owner(device, owner)` when retiring a scaler.
+Populate [`MFXSwitchFrameV1`](../src/live/ios/mfxswitch.h) for each supported frame.
+Zero-initialize the structure, set `structSize = sizeof(frame)` and
+`abiVersion = MFXSWITCH_ABI_V1`, and supply a stable scaler owner. Preserve
+the MetalFX jitter, motion scales, reset flag and logical dimensions. Each
+surface has its own allocation size and pixel offsets. For example, when a
+game supplies a reactive mask, preserve it for fallback. The optional
+[`ignoresReactiveMask()` query](MFXSWITCH.md#reactive-mask-usage) reports
+whether the selected model will ignore it.
+
+```objc
+if (mask) {
+    frame.reactiveMask = (MFXSwitchSurface){
+        (__bridge void *)mask, (uint32_t)mask.width, (uint32_t)mask.height,
+        maskOffsetX, maskOffsetY
+    };
+}
+```
+
+Call `api->encode(&frame)` only after configuration succeeds. On 1,
+the provider recorded work in the supplied command buffer. On 0, call
+`api->invalidateOwner(frame.device, frame.owner)` and encode MetalFX
+with the original inputs, including the mask. The host commits the buffer.
+Reset history when switching paths and call `api->releaseOwner(device, owner)`
+when retiring a scaler. FSR4Mac ignores the mask without forcing fallback.
+
+The FSR-specific `fsr4-live-v2` interface remains available through
+`fsr4_ios.h` and `fsr4_live.h`. Add `include` and `include/live` to the header search paths. Keep `include/common`
+when copying those headers. Its `Fsr4LiveFrameV2` layout is unchanged.
 
 To build only the archive and headers, run `python3 tools/native/build_ios.py build/ios-sdk`
 with a new output directory and the iPhoneOS SDK installed. The build

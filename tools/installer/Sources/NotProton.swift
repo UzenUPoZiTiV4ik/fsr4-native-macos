@@ -78,7 +78,7 @@ struct NotProtonPlugin: Sendable {
         else { return .repair }
         // An FSR4Mac update can replace the hook without changing the Steam config.
         for file in ["libfsr4hook.dylib", "build/anr_helpers.metal"] {
-            let bundled = launch.root.appendingPathComponent(file)
+            let bundled = launch.root.appendingPathComponent(file).resolvingSymlinksInPath()
             if fm.fileExists(atPath: bundled.path),
                !fm.contentsEqual(atPath: bundled.path, andPath: root.appendingPathComponent(file).path) {
                 return .repair
@@ -97,7 +97,7 @@ struct NotProtonPlugin: Sendable {
         defer { try? fm.removeItem(at: stage) }
         try fm.createDirectory(at: stage, withIntermediateDirectories: false)
         for name in ["libfsr4hook.dylib", "build", "src", "third_party"] {
-            let source = launch.root.appendingPathComponent(name)
+            let source = launch.root.appendingPathComponent(name).resolvingSymlinksInPath()
             if fm.fileExists(atPath: source.path) {
                 try fm.copyItem(at: source, to: stage.appendingPathComponent(name))
             }

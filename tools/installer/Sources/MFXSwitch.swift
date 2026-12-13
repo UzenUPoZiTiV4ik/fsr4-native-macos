@@ -7,7 +7,9 @@ struct MFXSwitch {
     private let id: String
     let support: URL
     let runtime: URL
-    init(support: URL, runtime: URL) {
+    private let machineDirectory: URL
+    init(support: URL, runtime: URL, machineSupport: URL = URL(fileURLWithPath: "/Library/Application Support")) {
+        self.machineDirectory = machineSupport.appendingPathComponent("MFXSwitch")
         self.support = support
         self.runtime = runtime
         // Use only known registry keys. Both bundled manifests must agree on the ID.
@@ -56,7 +58,46 @@ struct MFXSwitch {
               manifest.overrides.contains("temporal-upscaling") else { return link }
         return .previousCopy(path)
     }
-    var current: Entry { entry(selection, expected: provider) }
+    // Only an absent user default inherits the machine selection. Never write to
+    // the machine registry, even when the two scopes contain the same ID.
+    private var userDefault: Entry { entry(selection, expected: provider) }
+    private var machineDefault: Entry {
+        let link = machineDirectory.appendingPathComponent("default")
+        let state = entry(link)
+        guard case .other(let path) = state else { return state }
+        let absolute = (path as NSString).isAbsolutePath ? path : machineDirectory.appendingPathComponent(path).path
+        return .other(absolute)
+    }
+    var current: Entry {
+        let user = userDefault
+        return user == .missing ? machineDefault : user
+    }
+
+    // Lookups by ID are independent of the scope of the default symlink.
+    func registeredProvider(_ identifier: String) -> URL? {
+        guard !identifier.isEmpty, !identifier.hasPrefix("."), !identifier.contains("/"),
+              !identifier.utf8.contains(0) else { return nil }
+        for root in [directory, machineDirectory] {
+            let url = root.appendingPathComponent("providers").appendingPathComponent(identifier)
+            if entry(url) != .missing { return url }
+        }
+        return nil
+    }
+
+    static func library(in provider: URL) -> URL? {
+        let folder = provider.resolvingSymlinksInPath()
+        let lib = folder.appendingPathComponent("lib/libMFXSwitch.dylib").resolvingSymlinksInPath()
+        let resources = folder.deletingLastPathComponent()
+        let contents = resources.deletingLastPathComponent()
+        let inFrameworks = resources.lastPathComponent == "Resources" &&
+            contents.lastPathComponent == "Contents" && contents.deletingLastPathComponent().pathExtension == "app" &&
+            lib.path.hasPrefix(contents.appendingPathComponent("Frameworks").path + "/")
+        guard lib.path.hasPrefix(folder.path + "/") || inFrameworks,
+              FileManager.default.isReadableFile(atPath: lib.path),
+              (try? lib.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return lib
+    }
+
     var mode: NativeMode {
         NativeMode.saved(in: support)
     }
@@ -77,8 +118,7 @@ struct MFXSwitch {
     func register() throws {
         let withANR = hasANR
         let folder = withANR ? anrProvider : runtime
-        guard fm.isReadableFile(atPath: folder.appendingPathComponent("libMFXSwitch.dylib").path),
-              fm.isReadableFile(atPath: folder.appendingPathComponent("build/runtime-msl-v1").path),
+        guard Self.library(in: folder) != nil,
               let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
               manifest.id == id, manifest.schemaVersion == 1,
@@ -124,10 +164,8 @@ struct MFXSwitch {
                     (created.tv_nsec == best.nanos && id >= best.id)) { continue }
             }
             let folder = url.resolvingSymlinksInPath()
-            let library = folder.appendingPathComponent("libMFXSwitch.dylib").resolvingSymlinksInPath()
             let metadata = folder.appendingPathComponent("manifest.json")
-            guard library.path.hasPrefix(folder.path + "/"), fm.isReadableFile(atPath: library.path),
-                  (try? library.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+            guard Self.library(in: folder) != nil,
                   (try? metadata.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
                   let data = try? Data(contentsOf: metadata),
                   let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
@@ -142,7 +180,7 @@ struct MFXSwitch {
         let temp = directory.appendingPathComponent("." + UUID().uuidString)
         try fm.createSymbolicLink(atPath: temp.path, withDestinationPath: destination)
         defer { _ = unlink(temp.path) }
-        guard current == previous, registration == .ours else { throw CocoaError(.fileWriteFileExists) }
+        guard userDefault == previous, registration == .ours else { throw CocoaError(.fileWriteFileExists) }
         if rename(temp.path, selection.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
@@ -162,14 +200,19 @@ struct MFXSwitch {
             // Creation fails if another provider claimed the default meanwhile.
             try fm.createSymbolicLink(atPath: selection.path, withDestinationPath: target)
         case .other(let previous) where previous == approved:
-            try replaceSelection(with: target, expecting: .other(previous))
+            if userDefault == .missing {
+                guard current == .other(previous) else { throw CocoaError(.fileWriteFileExists) }
+                try fm.createSymbolicLink(atPath: selection.path, withDestinationPath: target)
+            } else {
+                try replaceSelection(with: target, expecting: .other(previous))
+            }
         default: throw CocoaError(.fileWriteFileExists)
         }
     }
 
     func clearDefault() throws {
         guard registration == .ours, current == .ours else { return }
-        if let id = try newestAlternative() {
+        if machineDefault == .missing, let id = try newestAlternative() {
             try replaceSelection(with: "providers/" + id, expecting: .ours)
         } else if current == .ours && registration == .ours {
             try unlinkEntry(selection)

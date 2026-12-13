@@ -546,9 +546,14 @@ void fsr4_configure_provider(void) {
     Dl_info info;
     if (!dladdr((const void *)&fsr4_configure_provider, &info) || !info.dli_fname) return;
     @autoreleasepool {
-        NSString *root = [@(info.dli_fname).stringByResolvingSymlinksInPath stringByDeletingLastPathComponent];
+        NSString *library = @(info.dli_fname).stringByResolvingSymlinksInPath;
+        NSString *frameworks = library.stringByDeletingLastPathComponent;
+        if (![library.lastPathComponent isEqualToString:@"libMFXSwitch.dylib"] ||
+            ![frameworks.lastPathComponent isEqualToString:@"Frameworks"]) return;
+        NSString *resources = [frameworks.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Resources"];
+        NSString *root = [resources stringByAppendingPathComponent:@"NativeRuntime"];
         NSFileManager *fm = NSFileManager.defaultManager;
-        if (![fm isReadableFileAtPath:[root stringByAppendingPathComponent:@"manifest.json"]] ||
+        if (![fm isReadableFileAtPath:[resources stringByAppendingPathComponent:@"MFXSwitch/manifest.json"]] ||
             ![fm isReadableFileAtPath:[root stringByAppendingPathComponent:@"build/runtime-msl-v1"]]) return;
         setenv("FSR4_ROOT", root.fileSystemRepresentation, 1);
         setenv("FSR4_GLOBAL_MODE", "1", 1);
@@ -563,7 +568,27 @@ void fsr4_configure_provider(void) {
 // Observe the parent directory because atomic saves replace the file inode.
 // The render thread only consumes an in-memory selection at frame boundaries.
 static dispatch_source_t modeWatcher;
-static _Atomic(int) requestedMode, appliedMode;
+static _Atomic(int) requestedMode, appliedMode, processMode;
+
+// Keep following the manager in the background even while this host pins a model.
+int fsr4_set_process_mode(int mode) {
+    if (!g_replace_enabled || !getenv("FSR4_GLOBAL_MODE")) return 0;
+    atomic_store(&processMode, mode);
+    return 1;
+}
+
+static UpscalerMode desired_mode(void) {
+    int local = atomic_load(&processMode);
+    return local ? local : atomic_load(&requestedMode);
+}
+
+int fsr4_ignores_reactive_mask(void) {
+    // Read the same selection as the next encode without changing scaler state.
+    switch (desired_mode()) {
+        case ModeFull: case ModeFullRG: case ModeLite: case ModeLiteRG: return 1;
+        default: return 0;
+    }
+}
 
 static UpscalerMode parse_mode(NSString *name) {
     if ([name isEqualToString:@"system"]) return ModeSystem;
@@ -577,10 +602,10 @@ static UpscalerMode parse_mode(NSString *name) {
 }
 
 static UpscalerMode current_mode(void) {
-    UpscalerMode mode = atomic_load(&requestedMode);
+    UpscalerMode mode = desired_mode();
     if (mode != atomic_load(&appliedMode)) {
         @synchronized([MTLFXTemporalScalerDescriptor class]) {
-            mode = atomic_load(&requestedMode);
+            mode = desired_mode();
             if (mode != atomic_load(&appliedMode)) {
                 if (mode > 0) fsr4_live_select_global_profile(mode);
                 atomic_store(&appliedMode, mode);

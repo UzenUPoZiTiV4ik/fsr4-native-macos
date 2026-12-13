@@ -191,7 +191,7 @@ provider. For direct integration with a specific FSR 4 installation, see the
 [app bundle manifest](docs/NATIVE_RUNTIME.md#discovery-for-other-launchers).
 
 **For iOS IPA builders**, read the optional [iOS static library metadata](docs/MFXSWITCH.md#optional-ios-static-libraries)
-from the registered provider. The [model selection API](docs/NATIVE_RUNTIME.md#selecting-a-model)
+from the registered provider. The [upscaler model selection API](docs/NATIVE_RUNTIME.md#selecting-an-upscaler-model)
 lets the host choose Lite, Full or either reduced-grid variant before rendering.
 
 **On macOS, keep using Apple's MetalFX Temporal API.** Load the selected
@@ -214,9 +214,11 @@ when disabled or unavailable. Apply changes on the next launch.
 
 ### 1. Resolve the user's MFXSwitch default
 
-Look in `~/Library/Application Support/MFXSwitch/`. The following Swift snippets go together.
-Pass your own trust check for the resolved library (for example, verify the
-expected publisher). A symlink, manifest or provider ID alone cannot establish trust.
+Check `~/Library/Application Support/MFXSwitch/` first. Only a missing user entry inherits the choice in `/Library/Application Support/MFXSwitch/`. The following Swift snippets go together.
+For ordinary game privileges, call `defaultMFXSwitchLibrary()`. For a process
+with additional privileges, pass an `authorize` callback that remembers the
+user's decision per resolved path or verifies a trusted publisher. See
+[MFXSwitch dylib trust](docs/MFXSWITCH.md#dylib-trust).
 For a per-game selection, replace `default` with `providers/<id>` using a
 registered provider ID. If the user disables overrides, skip loading entirely.
 
@@ -224,15 +226,34 @@ registered provider ID. If the user disables overrides, skip loading entirely.
 import Foundation
 import Darwin
 
-func defaultMFXSwitchLibrary(trusted: (URL) -> Bool) -> URL? {
-    let folder = URL.applicationSupportDirectory
-        .appendingPathComponent("MFXSwitch/default")
-        .resolvingSymlinksInPath()
-    let library = folder.appendingPathComponent("libMFXSwitch.dylib")
-        .resolvingSymlinksInPath()
-    guard library.path.hasPrefix(folder.path + "/"), !library.path.contains(":"),
+func defaultMFXSwitchLibrary(authorize: (URL) -> Bool = { _ in true }) -> URL? {
+    let user = URL.applicationSupportDirectory.appendingPathComponent("MFXSwitch/default")
+    let machine = URL(fileURLWithPath: "/Library/Application Support/MFXSwitch/default")
+    var info = stat()
+    let entry: URL
+    if lstat(user.path, &info) == 0 {
+        entry = user
+    } else {
+        guard errno == ENOENT else { return nil }
+        entry = machine
+    }
+    guard let key = try? FileManager.default.destinationOfSymbolicLink(atPath: entry.path),
+          key.hasPrefix("providers/"), key.split(separator: "/").count == 2 else { return nil }
+    let folder = entry.resolvingSymlinksInPath()
+    struct Manifest: Decodable { let id: String, schemaVersion: Int }
+    guard let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
+          let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+          manifest.schemaVersion == 1, key == "providers/" + manifest.id,
+          ![".", ".."].contains(manifest.id) else { return nil }
+    let library = folder.appendingPathComponent("lib/libMFXSwitch.dylib").resolvingSymlinksInPath()
+    let resources = folder.deletingLastPathComponent()
+    let contents = resources.deletingLastPathComponent()
+    let embedded = resources.lastPathComponent == "Resources" && contents.lastPathComponent == "Contents" &&
+        contents.deletingLastPathComponent().pathExtension == "app" &&
+        library.path.hasPrefix(contents.appendingPathComponent("Frameworks").path + "/")
+    guard embedded || library.path.hasPrefix(folder.path + "/"), !library.path.contains(":"),
           FileManager.default.isReadableFile(atPath: library.path),
-          trusted(library) else { return nil }
+          authorize(library) else { return nil }
     return library
 }
 ```
@@ -240,11 +261,14 @@ func defaultMFXSwitchLibrary(trusted: (URL) -> Bool) -> URL? {
 Hosts that offer a provider picker can read each provider's `manifest.json`
 without loading executable code. Match the architecture of the rendering
 process and check its signing policy. The FSR 4 provider includes arm64 and
-x86_64 slices. The provider manages its own settings.
+x86_64 slices. The provider manages its own settings. The C extensions are primarily for iOS.
+On macOS, [per-process upscaler model selection](docs/MFXSWITCH.md#optional-macos-upscaler-model-selection)
+is optional for both sides. Games that offer a picker should probe the loaded
+library at runtime and always include **Follow provider**.
 
 ### 2A. Launcher that starts the game
 
-If `defaultMFXSwitchLibrary` returns a URL, pass it to this function before
+Pass the exact resolved URL returned by `defaultMFXSwitchLibrary` to this function before
 `try game.run()`. Only use it with a game that allows external libraries.
 A failed preload can stop startup before MetalFX runs. Keep a normal launch
 option available.
@@ -267,7 +291,7 @@ into unloaded code. Continue with the normal renderer if loading fails.
 
 ```swift
 func loadMFXSwitchLibrary(_ library: URL) -> Bool {
-    if dlopen(library.path, RTLD_NOW | RTLD_LOCAL) != nil { return true }
+    if dlopen(library.path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST) != nil { return true }
     if let error = dlerror() { NSLog("MFXSwitch: %@", String(cString: error)) }
     return false
 }

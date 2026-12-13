@@ -6,7 +6,7 @@ scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 home="$(cd "$scratch" && pwd -P)"
 xcrun clang++ -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=26.0 \
-    -Itools/bench -Isrc/fsr41x -Isrc/common -framework Foundation -framework Metal -framework MetalFX \
+    -I"$app/Contents/Resources/MFXSwitch/include" -Itools/bench -Isrc/fsr41x -Isrc/common -framework Foundation -framework Metal -framework MetalFX \
     tests/installer/mfxswitch/live_modes.mm -o "$home/check"
 env -i HOME="$home" CFFIXED_USER_HOME="$home" "$home/check" \
-    "$app/Contents/Resources/NativeRuntime/libMFXSwitch.dylib" "$home"
+    "$app/Contents/Resources/MFXSwitch/lib/libMFXSwitch.dylib" "$home"

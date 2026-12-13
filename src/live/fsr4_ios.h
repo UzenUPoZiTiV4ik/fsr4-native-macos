@@ -1,14 +1,11 @@
 #pragma once
-#include <stdint.h>
+#include <mfxswitch.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct Fsr4IosModel {
-    const char *identifier;
-    const char *name;
-} Fsr4IosModel;
+typedef MFXSwitchUpscalerModel Fsr4IosModel;
 
 // Safe before initialization. No GPU or asset access. Results and UTF-8 strings
 // are immutable and valid for the process lifetime. Out-of-range returns NULL.

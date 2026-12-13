@@ -21,9 +21,8 @@ ANR models or compiling from source requires developer tools.
 
 1. Quit games and put FSR4Mac in its permanent location. Open the app to refresh
    its registration with [MFXSwitch](../MFXSWITCH.md). An existing MFXSwitch default stays selected.
-   Compatible hosts resolve
-   `~/Library/Application Support/MFXSwitch/default` and use the provider’s
-   `manifest.json` and `libMFXSwitch.dylib`.
+   Compatible hosts check the user registry before the machine registry
+   and use the selected provider’s `manifest.json` and `lib/libMFXSwitch.dylib`.
 2. For native Steam games, use **Setup** to copy the launch option if the app
    moved. Save any existing Steam options before editing them.
 3. For NotProton, click **Update Plugin** if prompted. In Steam, scroll to the
@@ -46,7 +45,7 @@ ANR models or compiling from source requires developer tools.
   folder through **FSR4Mac → Set Up ANR…**. Restart the game and enable
   frame generation. Check the frame generation line for the active implementation.
   ANR 3× is experimental.
-- For iOS integrations, use the [static library and model API](../NATIVE_RUNTIME.md#selecting-a-model)
+- For iOS integrations, use the [static library and upscaler model API](../NATIVE_RUNTIME.md#selecting-an-upscaler-model)
   shipped under the provider’s `iOS` directory.
 
 See [game setup and limitations](../../README.md#02--play-with-fsr-4) and the

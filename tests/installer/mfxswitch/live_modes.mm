@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include "bench_gpu.h"
+#include "mfxswitch.h"
 
 using namespace bench;
 int main(int argc, char **argv) {
@@ -18,7 +19,24 @@ int main(int argc, char **argv) {
                 require([mode writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL], "write mode");
             };
             selectMode(@"system");
-            require(dlopen(argv[1], RTLD_NOW | RTLD_LOCAL), "missing hook");
+            auto handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+            require(handle, "missing hook");
+            auto getAPI = (MFXSwitchGetAPI)dlsym(handle, "mfxswitch_get_api");
+            require(getAPI && !getAPI(2), "version negotiation");
+            auto api = getAPI(MFXSWITCH_ABI_V1);
+            require(MFXSWITCH_HAS(api, selectUpscalerModel) && api->structSize == sizeof(MFXSwitchAPI), "macOS selection API");
+            require(MFXSWITCH_HAS(api, ignoresReactiveMask) && !api->ignoresReactiveMask(), "system mask");
+            require(api->upscalerModelCount() == 4 && !api->upscalerModelAt(4), "model catalog");
+            require(!strcmp(api->upscalerModelAt(0)->identifier, "mfx.amd.fsr.4.1.2"), "first model");
+            require(!strcmp(api->upscalerModelAt(1)->identifier, "mfx.amd.fsr.4.1.1") &&
+                    !strcmp(api->upscalerModelAt(1)->name, "FSR 4 Full"), "Full ID and display name");
+            for (unsigned i = 0; i < 2; ++i) {
+                auto base = api->upscalerModelAt(i);
+                auto variant = api->upscalerModelAt(i + 2);
+                require(!base->derivedFrom && variant->derivedFrom &&
+                        !strcmp(variant->derivedFrom, base->identifier) &&
+                        strcmp(variant->identifier, base->identifier), "distinct derived model");
+            }
             id<MTLDevice> dev;
             auto queue = device_queue(dev, (MTLGPUFamily)0, "Metal unavailable");
             constexpr unsigned w = 1280, h = 720;
@@ -59,6 +77,8 @@ int main(int argc, char **argv) {
                 selectMode(mode);
                 usleep(300000);
                 encode(in.color,outputs.count == 0);
+                bool fsr = [mode hasPrefix:@"full"] || [mode hasPrefix:@"lite"];
+                require(api->ignoresReactiveMask() == fsr, "mask usage must follow the manager");
                 auto first = readback(queue,output,8,true);
                 encode(in.color,true);
                 auto clean = readback(queue,output,8,true);
@@ -92,6 +112,25 @@ int main(int argc, char **argv) {
                 }
                 encode(blank,false);
             }
+            auto verify = [&](NSString *expected) {
+                encode(in.color, true);
+                auto pixels = readback(queue, output, 8, true);
+                require([outputs[expected] isEqual:[NSData dataWithBytes:pixels.data() length:pixels.size()]],
+                        "process selection disagrees with manager reference");
+            };
+            require(api->selectUpscalerModel(nullptr, "mfx.amd.fsr.4.1.2"), "pin Lite");
+            selectMode(@"full");
+            usleep(300000);
+            verify(@"lite");
+            require(!api->selectUpscalerModel(nullptr, "missing"), "reject invalid model");
+            verify(@"lite");
+            require(api->selectUpscalerModel(nullptr, "system"), "pin system");
+            require(!api->ignoresReactiveMask(), "system pin preserves mask");
+            verify(@"system");
+            require(api->selectUpscalerModel(nullptr, nullptr), "resume manager selection");
+            require(api->ignoresReactiveMask(), "follow manager mask");
+            verify(@"full");
+            printf("Process-only model, system and follow-manager selection passed\n");
             require(![outputs[@"full"] isEqual:outputs[@"V4"]], "Full and V4 produced identical output");
             require(![outputs[@"full"] isEqual:outputs[@"lite"]], "Full and Lite produced identical output");
             return 0;
