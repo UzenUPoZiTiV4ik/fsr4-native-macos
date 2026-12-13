@@ -68,7 +68,19 @@ def check_payload(app, crossover, version):
                 raise ValueError(f"CrossOver file differs at {relative}")
 
 
+def check_provider_zip(archive, expected):
+    with zipfile.ZipFile(archive) as package:
+        for folder in ("MFXSwitch", "MFXSwitchANR"):
+            path = f"{installer.APP_NAME}.app/Contents/Resources/{folder}/manifest.json"
+            actual = json.loads(package.read(path)).get("id")
+            if actual != expected:
+                raise ValueError(f"{folder} has provider ID {actual!r}, expected {expected!r}. "
+                                 f"{installer.provider_help(expected)} Rebuild before publishing.")
+
+
 def release(version, out):
+    expected = installer.provider_id(release=True)
+    print("Release provider:", expected, flush=True)
     commit = revision()
     # Fail before compiling if the local Lite import is missing or stale.
     try:
@@ -84,6 +96,7 @@ def release(version, out):
         app = installer.build_app(version, commit, stage, release=True)
         launcher = stage / f"FSR4-Mac-{version}.zip"
         run("ditto", "-c", "-k", "--keepParent", app, launcher)
+        check_provider_zip(launcher, expected)
         run("ditto", "-x", "-k", launcher, stage / "extracted")
         extracted = stage / "extracted" / app.name
         run("codesign", "--verify", "--deep", "--strict", extracted)
@@ -109,7 +122,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="Release version such as v4.5")
     parser.add_argument("--out", type=Path, default=ROOT / "dist/release")
+    parser.add_argument("--check-repo", metavar="OWNER/REPO",
+                        help="verify the existing Mac ZIP against the intended GitHub destination")
     args = parser.parse_args()
     if not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", args.version):
         parser.error("Use a numeric version such as v4.5 or v4.5.1")
-    release(args.version, args.out.resolve())
+    try:
+        if args.check_repo:
+            archive = args.out / f"FSR4-Mac-{args.version}.zip"
+            expected = installer.repository_id(args.check_repo)
+            check_provider_zip(archive, expected)
+            print(f"{archive}: verified {expected}")
+        else:
+            release(args.version, args.out.resolve())
+    except (ValueError, KeyError, zipfile.BadZipFile) as error:
+        parser.error(str(error))

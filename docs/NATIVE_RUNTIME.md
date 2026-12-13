@@ -19,6 +19,11 @@ offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
 replaces its process with the game and passes through Steam’s arguments. FSR4Mac can be closed
 once setup is complete. See [Steam setup](PLAY.md#mac-game-on-steam).
 
+Development builds derive the MFXSwitch ID from `GITHUB_REPOSITORY` or the
+GitHub fetch URL of `origin` and append `.local`. Without either, the ID is
+derived from the checkout path. Set `MFXSWITCH_PROVIDER_ID` to override the
+base ID before the suffix is added.
+
 ## Release build
 
 Use a clean Git checkout on Apple Silicon, macOS 26 or later, Xcode with
@@ -27,9 +32,37 @@ once per checkout. Keep generated data under the ignored `build/` folder.
 
 ```sh
 python3 tools/fsr412/import_model.py --dll /path/to/amdvkffx64.dll --with-shaders
-make release INSTALLER_VERSION=v4.7
+GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v4.7
+python3 tools/installer/release.py v4.7 --check-repo OWNER/REPO
 (cd dist/release && shasum -a 256 -c SHA256SUMS)
 ```
+
+Replace `OWNER/REPO` with the GitHub destination. The release ID is
+`io.github.owner.repo` in lowercase. The ZIP check compares both bundled
+manifests with the destination before upload.
+
+For a fork, point `origin` at the fork and `upstream` at the original project.
+With this layout, omit `GH_REPO` to derive the release ID from the fork.
+If the only remote is `origin` and it points to the original project, run
+
+```sh
+git remote rename origin upstream
+git remote add origin https://github.com/OWNER/REPO.git
+```
+
+A single explicit push URL on `origin` also works. To keep the existing
+remotes, put the base ID in the gitignored `.env.local` at the checkout root.
+Replace `owner.repo` with the lowercase GitHub owner and repository name.
+
+```dotenv
+MFXSWITCH_PROVIDER_ID=io.github.owner.repo
+```
+
+Development builds append `.local` automatically. An exported
+`MFXSWITCH_PROVIDER_ID` takes precedence over the file. GitHub Actions builds
+with `GITHUB_REPOSITORY` ignore the file. An explicit `GH_REPO` rejects
+conflicting IDs. The ZIP check always uses the destination passed to
+`--check-repo`.
 
 The version is an example. The release target runs the installer tests and
 builds from the current commit. It validates the extracted app signature,
@@ -377,7 +410,7 @@ to the bundled asset directory and the queried UTF-8 identifier. The
 selection is process-wide. The host owns persistence and the system option.
 For system MetalFX, skip the call and use the native scaler.
 
-Use the [MFXSwitch model ID](MFXSWITCH.md#well-known-upscaler-model-ids)
+Use the [MFXSwitch model ID](MFXSWITCH.md#well-known-ids)
 for both the macOS and iOS C APIs. FSR4Mac maps each ID to an internal
 profile. CLI arguments and `FSR4_PROFILE` still use the profile column.
 
@@ -414,7 +447,7 @@ Zero-initialize the structure, set `structSize = sizeof(frame)` and
 the MetalFX jitter, motion scales, reset flag and logical dimensions. Each
 surface has its own allocation size and pixel offsets. For example, when a
 game supplies a reactive mask, preserve it for fallback. The optional
-[`ignoresReactiveMask()` query](MFXSWITCH.md#reactive-mask-usage) reports
+[`ignoresReactiveMask()` query](MFXSWITCH.md#reactive-masks) reports
 whether the selected model will ignore it.
 
 ```objc

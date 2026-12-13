@@ -590,13 +590,22 @@ do {
     let support = scratch.appendingPathComponent("Overrides Test/Application Support")
     let runtime = scratch.appendingPathComponent("Installed App/NativeRuntime")
     let emptySystem = scratch.appendingPathComponent("Empty System")
-    let fsr = MFXSwitch(support: support, runtime: runtime, machineSupport: emptySystem)
+    let missing = MFXSwitch(support: support, runtime: runtime, machineSupport: emptySystem)
     let fm = FileManager.default
-    check(fsr.directory.path == support.appendingPathComponent("MFXSwitch").path, "MFXSwitch registry path")
-    check((try? fsr.register()) == nil, "reject missing provider")
-    write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos","name":"FSR","overrides":["temporal-upscaling"]}"#,
-          runtime.appendingPathComponent("manifest.json"))
+    check(missing.directory.path == support.appendingPathComponent("MFXSwitch").path, "MFXSwitch registry path")
+    check((try? missing.register()) == nil, "reject missing provider")
     write("library", runtime.appendingPathComponent("lib/libMFXSwitch.dylib"))
+    for badID in ["../escape", "a/b.c", "bad..id", "", String(repeating: "a", count: 256) + ".id"] {
+        write(#"{"schemaVersion":1,"id":"\#(badID)","name":"FSR","overrides":["temporal-upscaling"]}"#,
+              runtime.appendingPathComponent("manifest.json"))
+        let invalid = MFXSwitch(support: support, runtime: runtime, machineSupport: emptySystem)
+        try invalid.registerAtLaunch()
+        check(invalid.registration == .blocked && !exists(invalid.directory), "reject unsafe provider ID")
+    }
+    write(#"{"schemaVersion":1,"id":"io.github.example.fork","name":"FSR","overrides":["temporal-upscaling"]}"#,
+          runtime.appendingPathComponent("manifest.json"))
+    let fsr = MFXSwitch(support: support, runtime: runtime, machineSupport: emptySystem)
+    check(fsr.provider.lastPathComponent == "io.github.example.fork", "register the bundled fork ID")
     write("", runtime.appendingPathComponent("build/runtime-msl-v1"))
     let system = scratch.appendingPathComponent("System Support")
     let shared = system.appendingPathComponent("MFXSwitch")
@@ -628,9 +637,10 @@ do {
     try fsr.registerAtLaunch()
     try fsr.registerAtLaunch()
     check(fsr.registration == .ours && fsr.current == .ours, "launch claims empty default once")
-    let updated = MFXSwitch(support: support, runtime: scratch.appendingPathComponent("Update/NativeRuntime"), machineSupport: emptySystem)
-    try fm.createDirectory(at: updated.runtime.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try fm.copyItem(at: runtime, to: updated.runtime)
+    let updatePath = scratch.appendingPathComponent("Update/NativeRuntime")
+    try fm.createDirectory(at: updatePath.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.copyItem(at: runtime, to: updatePath)
+    let updated = MFXSwitch(support: support, runtime: updatePath, machineSupport: emptySystem)
     try updated.registerAtLaunch()
     check(updated.registration == .ours && updated.current == .ours &&
           updated.selection.resolvingSymlinksInPath() == updated.runtime.resolvingSymlinksInPath(),
@@ -640,7 +650,7 @@ do {
     let dev = scratch.appendingPathComponent("Local/NativeRuntime")
     try fm.createDirectory(at: dev.deletingLastPathComponent(), withIntermediateDirectories: true)
     try fm.copyItem(at: runtime, to: dev)
-    write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos.local","name":"FSR","overrides":["temporal-upscaling"]}"#,
+    write(#"{"schemaVersion":1,"id":"io.github.example.fork.local","name":"FSR","overrides":["temporal-upscaling"]}"#,
           dev.appendingPathComponent("manifest.json"))
     let local = MFXSwitch(support: support, runtime: dev, machineSupport: emptySystem)
     try local.registerAtLaunch()
@@ -696,7 +706,7 @@ do {
     write("{}", marker)
     try fm.copyItem(at: runtime, to: anr)
     check((try? fsr.register()) == nil && fsr.registration == .ours, "reject missing frame generation flag")
-    write(#"{"schemaVersion":1,"id":"io.github.uzenupozitiv4ik.fsr4-native-macos","name":"FSR","overrides":["temporal-upscaling","frame-generation"]}"#,
+    write(#"{"schemaVersion":1,"id":"io.github.example.fork","name":"FSR","overrides":["temporal-upscaling","frame-generation"]}"#,
           anr.appendingPathComponent("manifest.json"))
     try fsr.register()
     check(fsr.provider.resolvingSymlinksInPath().path == anr.resolvingSymlinksInPath().path && fsr.current == .other("providers/other"), "setup preserves another default")

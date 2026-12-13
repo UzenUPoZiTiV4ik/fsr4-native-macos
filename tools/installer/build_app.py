@@ -5,11 +5,13 @@ import argparse
 import plistlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -137,6 +139,96 @@ def validate_upscaler_models(models):
                 raise ValueError(f"Invalid derivedFrom for {identifier}: {base!r}")
 
 
+def git_value(*args):
+    result = subprocess.run(["git", *args], cwd=ROOT, text=True, capture_output=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def github_repository(url):
+    match = re.fullmatch(
+        r"(?:(?:https?|ssh|git)://(?:[^/]+@)?github[.]com(?::[0-9]+)?/|git@github[.]com:)"
+        r"([^/]+/[^/]+?)(?:[.]git)?/?", url or "", re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def repository_id(repo):
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo):
+        raise ValueError("Expected a GitHub repository in OWNER/REPO format.")
+    return "io.github." + repo.lower().replace("/", ".")
+
+
+def local_release_repository():
+    # Git falls back to the fetch URL when no separate push URL is configured.
+    urls = git_value("remote", "get-url", "--push", "--all", "origin")
+    if not urls or len(urls.splitlines()) != 1:
+        return None
+    target = github_repository(urls)
+    upstream = github_repository(git_value("remote", "get-url", "upstream"))
+    if upstream:
+        return target if target and target.lower() != upstream.lower() else None
+    if git_value("config", "--get", "remote.origin.pushurl"):
+        return target
+    return None
+
+
+def local_provider_id():
+    # Read only the literal ID. Never source the file or export unrelated values.
+    try:
+        lines = (ROOT / ".env.local").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    value = None
+    for line in lines:
+        key, sep, raw = line.strip().removeprefix("export ").partition("=")
+        if key.strip() != "MFXSWITCH_PROVIDER_ID":
+            continue
+        if not sep or value is not None:
+            raise ValueError("Use one MFXSWITCH_PROVIDER_ID=... assignment in .env.local.")
+        value = raw.strip()
+        if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+            value = value[1:-1]
+    return value
+
+
+def provider_help(expected="io.github.owner.repo"):
+    return ("Check git remote -v. Point origin at the fork and upstream at the original repository. "
+            "If origin is the only remote and points to the original, run "
+            "'git remote rename origin upstream' then "
+            "'git remote add origin https://github.com/OWNER/REPO.git'. "
+            f"Alternatively, set MFXSWITCH_PROVIDER_ID={expected} in .env.local at the checkout root.")
+
+
+def provider_id(*, release: bool):
+    base = os.environ.get("MFXSWITCH_PROVIDER_ID")
+    if base is None and "GITHUB_REPOSITORY" not in os.environ:
+        base = local_provider_id()
+    # GH_REPO is an explicit publication target, including when cross-publishing in CI.
+    destination = os.environ.get("GH_REPO") if release else None
+    if destination is not None:
+        expected = repository_id(destination)
+        if base is not None and base != expected:
+            raise ValueError(f"MFXSWITCH_PROVIDER_ID conflicts with GH_REPO={destination}. "
+                             f"Remove the conflicting override from the environment or .env.local. {provider_help(expected)}")
+        base = expected
+    if base is None:
+        repo = os.environ.get("GITHUB_REPOSITORY")
+        if repo is None and release:
+            repo = local_release_repository()
+        if repo is None and not release:
+            repo = github_repository(git_value("remote", "get-url", "origin"))
+        if repo is not None:
+            base = repository_id(repo)
+        elif release:
+            raise ValueError("Cannot confirm the MFXSwitch release destination. " + provider_help())
+        else:
+            # Stable per checkout, including source trees without a GitHub remote.
+            base = "local." + str(uuid.uuid5(uuid.NAMESPACE_URL, ROOT.resolve().as_uri()))
+    identifier = base if release else base + ".local"
+    if len(identifier) > 255 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)+", base):
+        raise ValueError("Invalid MFXSwitch provider ID. Set MFXSWITCH_PROVIDER_ID to a reverse-domain ID.")
+    return identifier
+
+
 def mfxswitch_manifest(version: str, *, release: bool = False):
     # FSR4Mac currently offers the same four models on both platforms.
     models = [
@@ -148,7 +240,7 @@ def mfxswitch_manifest(version: str, *, release: bool = False):
     validate_upscaler_models(models)
     return {
         "schemaVersion": 1,
-        "id": "io.github.uzenupozitiv4ik.fsr4-native-macos" + ("" if release else ".local"),
+        "id": provider_id(release=release),
         "name": APP_NAME,
         "version": version.lstrip("v"),
         "kind": "manager",
@@ -164,8 +256,7 @@ def mfxswitch_manifest(version: str, *, release: bool = False):
     }
 
 
-def package_mfxswitch(runtime: Path, version: str, *, release: bool = False):
-    manifest = mfxswitch_manifest(version, release=release)
+def package_mfxswitch(runtime: Path, manifest: dict):
     resources = runtime.parent
     frameworks = resources.parent / "Frameworks"
     frameworks.mkdir(exist_ok=True)
@@ -183,7 +274,7 @@ def package_mfxswitch(runtime: Path, version: str, *, release: bool = False):
         folder = resources / ("MFXSwitch" + suffix)
         if suffix:
             folder.mkdir()
-            manifest["overrides"].append("frame-generation")
+            manifest = {**manifest, "overrides": [*manifest["overrides"], "frame-generation"]}
             for shared in ("include", "iOS"):
                 (folder / shared).symlink_to(Path("../MFXSwitch") / shared)
         (folder / "lib").mkdir()
@@ -216,6 +307,8 @@ def build_native(contents: Path, version: str):
 def build_app(version: str, rev: str, out: Path, *, release: bool = False) -> Path:
     if rev != "HEAD" and subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != rev:
         raise ValueError("Check out the requested revision before building the manager")
+    manifest = mfxswitch_manifest(version, release=release)
+    print("MFXSwitch provider:", manifest["id"])
     app = out / f"{APP_NAME}.app"
     if app.exists():
         shutil.rmtree(app)
@@ -233,7 +326,7 @@ def build_app(version: str, rev: str, out: Path, *, release: bool = False) -> Pa
         build_crossover(resources, Path(scratch))
     run([sys.executable, ROOT / "tools/native/build_ios.py", resources / "NativeRuntime/iOS",
          "--runtime", resources / "NativeRuntime"])
-    package_mfxswitch(resources / "NativeRuntime", version, release=release)
+    package_mfxswitch(resources / "NativeRuntime", manifest)
     package_anr(resources)
     # Ad-hoc signature: required to run on Apple Silicon. Not notarized.
     run(["codesign", "--force", "--sign", "-", "--timestamp=none", app])

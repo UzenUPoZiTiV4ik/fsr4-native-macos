@@ -60,7 +60,7 @@ See the [test environment and release checks](NATIVE_RUNTIME.md#release-checks).
 Build the FSR4Mac manager and DMG with `make installer INSTALLER_VERSION=v4.8`.
 For the [verified release package](NATIVE_RUNTIME.md#release-build), including
 the iOS SDK, Mac ZIP, DMG, CrossOver ZIP and checksums, run
-`make release INSTALLER_VERSION=v4.8` from a clean, prepared checkout.
+`GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v4.8` from a clean, prepared checkout.
 
 ---
 

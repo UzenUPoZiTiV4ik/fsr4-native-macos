@@ -437,6 +437,7 @@ installer:
 	python3 tools/installer/build_app.py $(INSTALLER_VERSION) --dmg
 
 test-installer:
+	python3 tests/installer/test_provider_id.py
 	mkdir -p build/tests
 	xcrun swiftc -swift-version 6 -target arm64-apple-macos$(FSR4_MIN_MACOS) $(INSTALLER_CORE) tests/installer/main.swift -o build/tests/installer_test
 	build/tests/installer_test

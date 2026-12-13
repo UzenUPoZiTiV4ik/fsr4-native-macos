@@ -2,8 +2,6 @@ import Foundation
 import Darwin
 
 struct MFXSwitch {
-    private static let releaseID = "io.github.uzenupozitiv4ik.fsr4-native-macos"
-    private static let localID = releaseID + ".local"
     private let id: String
     let support: URL
     let runtime: URL
@@ -12,10 +10,15 @@ struct MFXSwitch {
         self.machineDirectory = machineSupport.appendingPathComponent("MFXSwitch")
         self.support = support
         self.runtime = runtime
-        // Use only known registry keys. Both bundled manifests must agree on the ID.
+        // A provider ID is a single registry path component. Never infer a missing ID.
         let data = try? Data(contentsOf: runtime.appendingPathComponent("manifest.json"))
         let manifest = data.flatMap { try? JSONDecoder().decode(Manifest.self, from: $0) }
-        id = manifest?.id == Self.localID ? Self.localID : Self.releaseID
+        if let manifest, manifest.schemaVersion == 1, manifest.id.utf8.count <= 255,
+           manifest.id.wholeMatch(of: /[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)+/) != nil {
+            id = manifest.id
+        } else {
+            id = ""
+        }
     }
 
     var directory: URL { support.appendingPathComponent("MFXSwitch") }
@@ -48,6 +51,7 @@ struct MFXSwitch {
     var anrDirectory: URL { support.appendingPathComponent("fsr4-native-macos/ANR") }
     var hasANR: Bool { fm.isReadableFile(atPath: anrDirectory.appendingPathComponent("current/manifest.json").path) }
     var registration: Entry {
+        guard !id.isEmpty else { return .blocked }
         let link = entry(provider, expected: runtime, anrProvider)
         guard case .other(let path) = link else { return link }
         var info = stat()
@@ -118,7 +122,7 @@ struct MFXSwitch {
     func register() throws {
         let withANR = hasANR
         let folder = withANR ? anrProvider : runtime
-        guard Self.library(in: folder) != nil,
+        guard !id.isEmpty, Self.library(in: folder) != nil,
               let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
               let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
               manifest.id == id, manifest.schemaVersion == 1,
