@@ -24,9 +24,9 @@ struct NotProtonPlugin: Sendable {
         (try? String(contentsOf: marker, encoding: .utf8)) == "org.fsr4mac.notproton.v1"
     }
 
-    var configuration: Data { configuration(legacy: false) }
+    var configuration: Data { configuration(legacy: false, grouped: true) }
 
-    private func configuration(legacy: Bool) -> Data {
+    private func configuration(legacy: Bool, grouped: Bool = false) -> Data {
         var settings = launch.environment([:]).filter { $0.key.hasPrefix("FSR4_") }
         if legacy {
             settings["FSR4_GLOBAL_MODE"] = nil
@@ -45,7 +45,8 @@ struct NotProtonPlugin: Sendable {
         inject = 1
         requires = \(relative)/libfsr4hook.dylib
         """
-        return Data(([header] + lines + [""]).joined(separator: "\n").utf8)
+        let group = grouped ? ["group = FSR4Mac"] : []
+        return Data(([header] + group + lines + [""]).joined(separator: "\n").utf8)
     }
 
     enum State: Equatable { case absent, installed, repair, conflict }
@@ -55,6 +56,7 @@ struct NotProtonPlugin: Sendable {
         guard fm.fileExists(atPath: config.path) else { return hasRoot ? .repair : .absent }
         guard let bytes = try? Data(contentsOf: config) else { return .conflict }
         if bytes != configuration {
+            if bytes == configuration(legacy: false) { return .repair }
             // Recognize older managed files for explicit update or removal.
             for mode in [NativeMode.full, .lite] {
                 let candidate = NativeLaunch(contents: launch.contents, mode: mode)

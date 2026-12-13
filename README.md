@@ -124,7 +124,7 @@ click **Setup** next to the game and choose **Install Plugin**. **Update Plugin*
 refreshes the private runtime. All enabled games read the shared mode
 when they start. **Uninstall** removes the managed files.
 
-In Steam, open the game's **Properties → Compatibility** and enable **FSR 4**.
+In Steam, open the game's **Properties → Compatibility → FSR4Mac** and enable **FSR 4**.
 Turn it off there to opt out. NotProton requires per-game activation. For
 D3DMetal, enable the DLSS bridge and select DLSS Super Resolution in the game.
 Only a renderer using MetalFX Temporal will benefit. Start the game in Steam
@@ -137,9 +137,9 @@ launch option for these games.
 
 1. Use the current launcher or download the bottle-only installer from the
    [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7).
-   Drag **FSR4 Installer** to Applications.
+   Drag **FSR4Mac** to Applications.
 2. First launch: the app is not notarized. Open **System Settings → Privacy & Security → Open Anyway**
-   (or `xattr -dr com.apple.quarantine "/Applications/FSR4 Installer.app"`).
+   (or `xattr -dr com.apple.quarantine "/Applications/FSR4Mac.app"`).
 3. Find the **CrossOver bottle** row in **Games and bottles**. Use **Add → Choose bottle folder…** for other locations.
 4. Quit the game and close its bottle. Choose a mode, click **Install** next to the bottle and confirm installation. Use **Setup** for an installed bottle.
    The source installer checks the build tools, CrossOver 24+ with D3DMetal and the

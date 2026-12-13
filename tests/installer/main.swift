@@ -403,6 +403,11 @@ do {
     check(full.state == .installed && config.contains("inject = 1") &&
           config.contains("FSR4_REPLACE=1") && config.contains("FSR4_GLOBAL_MODE=1") && !config.contains("FSR4_PROFILE=") &&
           !config.contains("DYLD_") && !config.contains(contents.path), "standalone plugin")
+    check(config.contains("group = FSR4Mac\n") && config.contains("label = FSR 4\n"), "branded Steam section")
+    write(config.replacingOccurrences(of: "group = FSR4Mac\n", with: ""), full.config)
+    check(full.state == .repair, "recognize the previous ungrouped plugin")
+    try full.install()
+    check(full.state == .installed, "update the ungrouped plugin")
     check(full.configuration == lite.configuration, "plugin reads the global preference at launch")
     write("ANR helper", full.launch.root.appendingPathComponent("build/anr_helpers.metal"))
     check(full.state == .repair, "older NotProton plugin needs the frame generation update")
@@ -631,7 +636,7 @@ do {
 }
 
 // MARK: End to end (opt-in, a few minutes)
-//   FSR4_E2E="build/.../FSR4 Installer.app/Contents/Resources/payload.tar.gz" \
+//   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/payload.tar.gz" \
 //   FSR4_INSTALLER_CROSSOVER="/path/to/a/CrossOver copy.app" build/tests/installer_test
 // Runs InstallerModel.install() and restore() on a fake bottle. Set
 // FSR4_INSTALLER_ROOT and FSR4_INSTALLER_BOTTLES to temporary folders.

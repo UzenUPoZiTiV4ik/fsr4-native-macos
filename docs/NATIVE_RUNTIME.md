@@ -204,8 +204,8 @@ Without an explicit `FSR4_ROOT`, the packaged hook finds its assets relative
 to the loaded library. It reads `~/Library/Application Support/fsr4-native-macos/override-mode`
 at startup, follows changes during play and defaults to Full. The standalone builder omits the registration
 manifest. Test a packaged app with
-`tests/installer/override/test.sh "/path/to/FSR4 Installer.app"`.
-Run `tests/installer/override/live_modes.sh "/path/to/FSR4 Installer.app"` on
+`tests/installer/override/test.sh "/path/to/FSR4Mac.app"`.
+Run `tests/installer/override/live_modes.sh "/path/to/FSR4Mac.app"` on
 a Metal-capable Mac to check live transitions on a single classic scaler.
 
 ### Direct FSR 4 discovery

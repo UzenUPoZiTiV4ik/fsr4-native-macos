@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build "FSR4 Installer.app" (and optionally a DMG) for a release.
+"""Build "FSR4Mac.app" (and optionally a DMG) for a release.
 
 The app bundles the same FSR 4.1 files as the CrossOver release zip
 (tools/crossover/package_release.py) as Resources/payload.tar.gz. On install
@@ -27,7 +27,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "crossover"))
 import package_release  # noqa: E402
 
-APP_NAME = "FSR4 Installer"
+APP_NAME = "FSR4Mac"
 BUNDLE_ID = "org.fsr4mac.installer"
 MIN_MACOS = "26.0"
 SOURCES = sorted((HERE / "Sources").glob("*.swift"))
@@ -155,7 +155,7 @@ def override_manifest(version: str):
     return {
         "schemaVersion": 1,
         "id": "io.github.uzenupozitiv4ik.fsr4-native-macos",
-        "name": "AMD FSR 4",
+        "name": APP_NAME,
         "version": version.lstrip("v"),
         "kind": "manager",
         "overrides": ["temporal-upscaling"],

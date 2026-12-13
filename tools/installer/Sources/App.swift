@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @main
-struct FSR4InstallerApp: App {
+struct FSR4MacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @AppStorage("showMenuBarIcon") private var showMenuBarIcon = false
     @State private var showANRSetup = false
@@ -10,7 +10,7 @@ struct FSR4InstallerApp: App {
     @State private var overrides = OverrideController()
 
     var body: some Scene {
-        Window("FSR 4", id: "main") {
+        Window("FSR4Mac", id: "main") {
             ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup)
                 .modifier(LauncherWindow(delegate: delegate))
                 .onAppear { overrides.start() }
@@ -26,7 +26,7 @@ struct FSR4InstallerApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .toolbar) {
-                Toggle("Show FSR 4 in Menu Bar", isOn: Binding(
+                Toggle("Show FSR4Mac in Menu Bar", isOn: Binding(
                     get: { showMenuBarIcon },
                     set: { enabled in
                         showMenuBarIcon = enabled
@@ -35,7 +35,7 @@ struct FSR4InstallerApp: App {
                 ))
             }
             CommandMenu("MetalFX Overrides") {
-                Button("Register FSR 4") { overrides.perform { try overrides.provider.register() } }
+                Button("Register FSR4Mac") { overrides.perform { try overrides.provider.register() } }
                     .disabled(overrides.registration != .missing)
                 Button("Unregister") { overrides.perform { try overrides.provider.unregister() } }
                     .disabled(overrides.registration != .ours)
@@ -57,7 +57,7 @@ struct FSR4InstallerApp: App {
                     .disabled(overrides.registration == .missing)
             }
             CommandGroup(replacing: .help) {
-                Link(String(localized: "FSR 4 Guide"), destination: ContentView.guideURL)
+                Link(String(localized: "FSR4Mac Guide"), destination: ContentView.guideURL)
             }
         }
     }
@@ -113,8 +113,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dot.layer?.borderWidth = ring ? 1.5 : 0.5
         dot.layer?.borderColor = (ring ? color : NSColor.black.withAlphaComponent(0.35)).cgColor
         let summary = activity.hosts.map { $0.name + " · " + $0.message }.joined(separator: "\n")
-        button.toolTip = summary.isEmpty ? "FSR 4" : summary
-        button.setAccessibilityLabel(summary.isEmpty ? "FSR 4" : "FSR 4. " + summary)
+        button.toolTip = summary.isEmpty ? "FSR4Mac" : summary
+        button.setAccessibilityLabel(summary.isEmpty ? "FSR4Mac" : "FSR4Mac. " + summary)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

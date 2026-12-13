@@ -9,14 +9,14 @@
 
 1. Скачайте **FSR4-Installer-v4.7.dmg** из
    [последнего релиза](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest),
-   откройте его и перетащите **FSR4 Installer** в «Программы».
+   откройте его и перетащите **FSR4Mac** в «Программы».
 2. Первый запуск. Приложение не нотаризовано Apple, поэтому macOS его
    блокирует. Откройте **Системные настройки → Конфиденциальность и
    безопасность**, внизу нажмите **Всё равно открыть** (Open Anyway) и подтвердите паролем.
    Или одной командой в Терминале:
 
    ```sh
-   xattr -dr com.apple.quarantine "/Applications/FSR4 Installer.app"
+   xattr -dr com.apple.quarantine "/Applications/FSR4Mac.app"
    ```
 
 3. Приложение находит бутылки автоматически. В текущей версии проверка

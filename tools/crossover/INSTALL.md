@@ -5,13 +5,13 @@ Replaces DLSS in Windows games running under CrossOver with AMD FSR 4.1.2
 the MetalFX upscaler that D3DMetal uses for DLSS. Русская инструкция:
 [docs/GUIDE.md](../../docs/GUIDE.md).
 
-**Easier:** the FSR4 Installer app (`FSR4-Installer-<version>.dmg` on the
+**Easier:** the FSR4Mac app (`FSR4-Installer-<version>.dmg` on the
 [releases page](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest))
 finds bottles automatically. The current source installer checks prerequisites
 when you press **Install**. It is not
 notarized: on first launch open **System Settings → Privacy & Security →
 Open Anyway**, or run
-`xattr -dr com.apple.quarantine "/Applications/FSR4 Installer.app"`.
+`xattr -dr com.apple.quarantine "/Applications/FSR4Mac.app"`.
 The app keeps its copy in `~/Library/Application Support/fsr4-native-macos`.
 This zip is the same thing for Terminal users.
 

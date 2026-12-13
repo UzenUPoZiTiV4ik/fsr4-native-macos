@@ -74,7 +74,7 @@ struct NotProtonSection: View {
             if showSection {
                 Section("NotProton") {
                     if let game, plugin.supported, plugin.state != .conflict {
-                        Text("After installation, enable FSR 4 in Steam → Properties → Compatibility for \(game.name), then launch the game.")
+                        Text("After installation, enable FSR 4 in Steam → Properties → Compatibility → FSR4Mac for \(game.name), then launch the game.")
                     }
                     if !plugin.supported {
                         Text("Install NotProton 1.3 or later to use the plugin.")
@@ -102,7 +102,7 @@ struct NotProtonSection: View {
                             }
                         }
                         if game == nil && plugin.supported {
-                            Text("Turn FSR 4 on or off per game in Steam → Properties → Compatibility. Installation alone leaves it off.")
+                            Text("Turn FSR 4 on or off per game in Steam → Properties → Compatibility → FSR4Mac. Installation alone leaves it off.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
