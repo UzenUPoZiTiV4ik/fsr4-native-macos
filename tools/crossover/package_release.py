@@ -29,8 +29,7 @@ EXCLUDE_PREFIXES = (
     "build/anr",  # proprietary models, kernel packs and recordings stay local
     "tests/netal",  # initialization harness is a source-only developer tool
     "tests/", "tools/bench/", "tools/installer/", "tools/fsr411/test_", "docs/benchmarks/",
-    "docs/FSR402_", "docs/GUIDE_FSR402", "docs/HARDWARE_FSR402", "patches/",
-    "build_shaders.sh", "TESTDATA.md", "VERIFICATION.md", ".gitignore",
+    "patches/", "build_shaders.sh", ".gitignore",
 )
 
 
@@ -141,7 +140,8 @@ def main():
             info.compress_type = zipfile.ZIP_DEFLATED
             dst.writestr(info, src.extractfile(member).read())
             count += 1
-        guide = (ROOT / "tools" / "crossover" / "INSTALL.md").read_bytes()
+        # The top-level copy is two directories above the source guide.
+        guide = src.extractfile("tools/crossover/INSTALL.md").read().replace(b"](../../", b"](")
         info = zipfile.ZipInfo(f"{name}/INSTALL.md", date_time=(2026, 1, 1, 0, 0, 0))
         info.external_attr = 0o100644 << 16
         info.compress_type = zipfile.ZIP_DEFLATED

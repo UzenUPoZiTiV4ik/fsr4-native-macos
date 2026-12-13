@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,16 @@ def check_payload(app, crossover, version):
     for name in ("FSR4 Panel.app", "dlopen_test"):
         run("codesign", "--verify", "--strict", resources / "CrossOver" / name)
     with zipfile.ZipFile(crossover) as archive:
+        # Check the entry points as read from the distributed archive.
+        members = set(archive.namelist())
+        for page in ("INSTALL.md", "tools/crossover/INSTALL.md", "README.md", "docs/GUIDE.md"):
+            name = f"{crossover.stem}/{page}"
+            for link in re.findall(r"\]\(([^\s)]+)\)", archive.read(name).decode()):
+                target = link.partition("#")[0]
+                if target and "://" not in target:
+                    path = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+                    if path not in members:
+                        raise ValueError(f"Broken CrossOver ZIP link in {page}: {link}")
         cli = archive.getinfo(f"{crossover.stem}/CrossOver/fsr4-bottle")
         if not (cli.external_attr >> 16) & 0o111:
             raise ValueError("Standalone installer is not executable")
