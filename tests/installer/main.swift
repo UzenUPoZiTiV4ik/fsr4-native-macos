@@ -521,7 +521,17 @@ do {
     try fsr.registerAtLaunch()
     try fsr.registerAtLaunch()
     check(fsr.registration == .ours && fsr.current == .ours, "launch claims empty default once")
-    try fsr.unregister()
+    let updated = MetalFXOverride(support: support, runtime: scratch.appendingPathComponent("Update/NativeRuntime"))
+    try fm.createDirectory(at: updated.runtime.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.copyItem(at: runtime, to: updated.runtime)
+    try updated.registerAtLaunch()
+    check(updated.registration == .previousCopy(runtime.path) && (try? updated.register()) == nil,
+          "do not silently replace another copy at startup")
+    try updated.makeDefault()
+    check(updated.registration == .ours && updated.current == .ours &&
+          updated.selection.resolvingSymlinksInPath() == updated.runtime.resolvingSymlinksInPath(),
+          "Make Default switches the registered app behind the same default link")
+    try updated.unregister()
     try fsr.register()
     try fsr.register()
     check(fsr.registration == .ours && fsr.current == .missing, "register without claiming default")

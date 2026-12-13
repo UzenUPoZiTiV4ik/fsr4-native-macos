@@ -202,3 +202,4 @@
 "Loaded, but upscaling is not active. Make sure MetalFX is selected as the upscaler." = "Библиотека загружена, но масштабирование не активно. Убедитесь, что для масштабирования выбран MetalFX.";
 "Loaded, active %@." = "Библиотека загружена. Последняя активность — %@.";
 "Upscaler %@ ms" = "Масштабирование %@ мс";
+"This copy of FSR 4 isn’t your default MetalFX override. Would you like to make it the default?" = "Эта копия FSR 4 не используется по умолчанию для MetalFX. Сделать её вариантом по умолчанию?";

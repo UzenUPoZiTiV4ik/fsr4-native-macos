@@ -38,7 +38,17 @@ struct ContentView: View {
             Form {
                 HookActivitySection(activity: activity)
                 librarySection
-                if overrides.conflict {
+                if overrides.canMakeDefault {
+                    Section("MetalFX Overrides") {
+                        HStack(spacing: 12) {
+                            Text("This copy of FSR 4 isn’t your default MetalFX override. Would you like to make it the default?")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            Button("Make Default") { overrides.makeDefault() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                } else if overrides.conflict {
                     Section("MetalFX Overrides") {
                         Text("Another entry uses the FSR 4 provider ID. Check the registration in Finder.")
                         Button("Show in Finder") { overrides.reveal() }
@@ -94,10 +104,6 @@ struct ContentView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 modePicker
                 FrameGenerationPicker(overrides: overrides, showSetup: $showANRSetup, busy: model.busy || plugin.busy)
-                if overrides.canMakeDefault {
-                    Button("Make Default") { overrides.makeDefault() }
-                        .help("Make FSR 4 the default?")
-                }
             }
         }
         .padding(.horizontal, 20)

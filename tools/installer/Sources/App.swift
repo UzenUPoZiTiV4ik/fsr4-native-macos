@@ -215,9 +215,14 @@ final class OverrideController {
     var pending: String?
     private var started = false
 
-    var conflict: Bool { registration != .missing && registration != .ours }
+    var conflict: Bool {
+        switch registration {
+        case .blocked, .other: true
+        case .missing, .ours, .previousCopy: false
+        }
+    }
     var canMakeDefault: Bool {
-        started && !conflict && current != .ours && current != .blocked
+        started && !conflict && current != .blocked && !(current == .ours && registration == .ours)
     }
 
     func start() {

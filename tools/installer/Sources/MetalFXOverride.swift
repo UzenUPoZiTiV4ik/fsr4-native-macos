@@ -13,7 +13,7 @@ struct MetalFXOverride {
     private var fm: FileManager { .default }
 
     enum Entry: Equatable {
-        case missing, ours, other(String), blocked
+        case missing, ours, previousCopy(String), other(String), blocked
     }
 
     // readlink also sees a dangling symlink. Never replace a file or directory.
@@ -34,7 +34,15 @@ struct MetalFXOverride {
     }
     var anrDirectory: URL { support.appendingPathComponent("fsr4-native-macos/ANR") }
     var hasANR: Bool { fm.isReadableFile(atPath: anrDirectory.appendingPathComponent("current/manifest.json").path) }
-    var registration: Entry { entry(provider, expected: runtime, anrProvider) }
+    var registration: Entry {
+        let link = entry(provider, expected: runtime, anrProvider)
+        guard case .other(let path) = link,
+              let data = try? Data(contentsOf: provider.appendingPathComponent("manifest.json")),
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+              manifest.schemaVersion == 1, manifest.id == Self.id,
+              manifest.overrides.contains("temporal-upscaling") else { return link }
+        return .previousCopy(path)
+    }
     var current: Entry { entry(selection, expected: provider) }
     var mode: NativeMode {
         NativeMode.saved(in: support)
@@ -51,7 +59,9 @@ struct MetalFXOverride {
         if current == .missing { try makeDefault() }
     }
 
-    func register() throws {
+    func register() throws { try register(replacingCopy: nil) }
+
+    private func register(replacingCopy approved: Entry?) throws {
         let withANR = hasANR
         let folder = withANR ? anrProvider : runtime
         guard fm.isReadableFile(atPath: folder.appendingPathComponent("libMetalFXOverride.dylib").path),
@@ -62,17 +72,19 @@ struct MetalFXOverride {
               manifest.overrides.contains("temporal-upscaling"),
               manifest.overrides.contains("frame-generation") == withANR
         else { throw CocoaError(.fileReadCorruptFile) }
-        switch registration {
+        let existing = registration
+        switch existing {
         case .missing:
             try fm.createDirectory(at: provider.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createSymbolicLink(atPath: provider.path, withDestinationPath: folder.path)
-        case .ours:
+        case .ours, .previousCopy:
+            guard existing == .ours || existing == approved else { throw CocoaError(.fileWriteFileExists) }
             if entry(provider, expected: folder) == .ours { return }
             // Swap only this app's provider. Leave the user's default link intact.
             let temp = directory.appendingPathComponent("." + UUID().uuidString)
             try fm.createSymbolicLink(atPath: temp.path, withDestinationPath: folder.path)
             defer { _ = unlink(temp.path) }
-            guard registration == .ours else { throw CocoaError(.fileWriteFileExists) }
+            guard registration == existing else { throw CocoaError(.fileWriteFileExists) }
             if rename(temp.path, provider.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         default: throw CocoaError(.fileWriteFileExists)
         }
@@ -123,6 +135,14 @@ struct MetalFXOverride {
     }
 
     func makeDefault(replacing approved: String? = nil) throws {
+        let existing = registration
+        if case .previousCopy = existing {
+            // The default can already reference our provider ID through an older app.
+            let selected = current
+            guard selected == .ours || selected == .missing || approved.map({ selected == .other($0) }) == true
+            else { throw CocoaError(.fileWriteFileExists) }
+            try register(replacingCopy: existing)
+        }
         guard registration == .ours else { throw CocoaError(.fileNoSuchFile) }
         switch current {
         case .ours: return
