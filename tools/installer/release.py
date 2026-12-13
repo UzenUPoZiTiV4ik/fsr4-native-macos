@@ -37,7 +37,9 @@ def check_payload(app, crossover, version):
         if json.loads((provider / "manifest.json").read_text()) != expected:
             raise ValueError(f"Unexpected provider metadata in {provider}")
         lib = provider / "libMetalFXOverride.dylib"
-        run("lipo", lib, "-verify_arch", "arm64", "x86_64")
+        archs = subprocess.check_output(["lipo", "-archs", lib], text=True).split()
+        if not {"arm64", "x86_64"}.issubset(archs):
+            raise ValueError(f"Missing Mac architecture in {lib} ({archs})")
         run("codesign", "--verify", "--strict", "--all-architectures", lib)
     # The source ZIP and the installer's compressed bottle payload must agree.
     with zipfile.ZipFile(crossover) as archive, tarfile.open(resources / "payload.tar.gz") as payload:
