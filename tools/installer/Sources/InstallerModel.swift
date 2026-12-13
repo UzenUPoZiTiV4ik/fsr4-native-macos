@@ -7,6 +7,7 @@ struct Banner: Equatable {
     let style: Style
     let title: String
     let message: String
+    var showAppManagement = false
 }
 
 @MainActor
@@ -225,7 +226,14 @@ final class InstallerModel {
                 case .success: completion(true)
                 case .failure(let error):
                     self.appendLog(error.localizedDescription + "\n")
-                    completion(false)
+                    if error is FrameworkAccessError {
+                        self.banner = Banner(style: .failure,
+                            title: String(localized: "Can’t update CrossOver"),
+                            message: String(localized: "Quit CrossOver. In System Settings → Privacy & Security → App Management, allow FSR4Mac to update apps. Reopen FSR4Mac and try again. If it’s already allowed, check that you can write to the selected CrossOver app."),
+                            showAppManagement: true)
+                    } else {
+                        completion(false)
+                    }
                 }
             }
         }

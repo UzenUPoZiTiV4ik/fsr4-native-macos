@@ -584,6 +584,12 @@ private struct BannerView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                if banner.showAppManagement {
+                    Button("Open App Management") {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!)
+                    }
+                    .padding(.top, 5)
+                }
             }
             Spacer()
             Button(action: dismiss) {
@@ -594,7 +600,7 @@ private struct BannerView: View {
         }
         .padding(10)
         .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private var icon: String {

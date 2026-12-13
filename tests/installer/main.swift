@@ -130,6 +130,25 @@ check(InstallerModel.describe("codesign -f -s - /x/dist/crossover/D3DMetal.frame
 check(InstallerModel.describe("/x/CrossOver/dlopen_test D3DMetal --require-hook") != nil, "live test step")
 check(InstallerModel.describe("unrelated") == nil, "unknown command has no step")
 
+do {
+    let fm = FileManager.default
+    let directory = scratch.appendingPathComponent("read-only/Versions/A")
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    try FrameworkAccessError.check(directory)
+    let files = try fm.contentsOfDirectory(atPath: directory.path)
+    check(files.isEmpty, "framework permission check leaves no files")
+    if geteuid() != 0 {
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
+        do {
+            try FrameworkAccessError.check(directory)
+            check(false, "read-only framework accepted")
+        } catch let denial as FrameworkAccessError {
+            check(denial.directory == directory && denial.localizedDescription.contains("App Management"), "actionable framework error")
+        }
+    }
+}
+
 // MARK: Finding CrossOver (issue #9: renamed copies in ~/Applications)
 
 do {

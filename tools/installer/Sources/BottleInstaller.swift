@@ -8,6 +8,31 @@ struct InstallFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+struct FrameworkAccessError: LocalizedError {
+    let directory: URL
+    let reason: String
+
+    var errorDescription: String? {
+        "Cannot write to \(directory.path) (\(reason)). Check Privacy & Security → App Management for the app running the installer."
+    }
+
+    static func check(_ directory: URL) throws {
+        // File mode bits cannot tell us whether App Management permits a write.
+        // Use an exclusive, empty file in the exact directory we will modify.
+        let file = directory.appendingPathComponent(".fsr4-write-test-" + UUID().uuidString)
+        let descriptor = open(file.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        if descriptor < 0 {
+            let code = errno
+            if code == EACCES || code == EPERM {
+                throw FrameworkAccessError(directory: directory, reason: String(cString: strerror(code)))
+            }
+            throw InstallFailure("Cannot write to \(directory.path) (\(String(cString: strerror(code)))).")
+        }
+        defer { close(descriptor) }
+        try FileManager.default.removeItem(at: file)
+    }
+}
+
 // Stage every replacement next to its destination. Keep the previous file until
 // the loader probe and bottle write succeed, including on a shared-hook update.
 private final class Changes {
@@ -20,11 +45,25 @@ private final class Changes {
         if commit { for url in garbage { try? fm.removeItem(at: url) } }
     }
 
+    func replaceFrameworkFile(_ destination: URL, with source: URL?) throws {
+        do {
+            try replace(destination, with: source)
+        } catch let error as CocoaError where error.code == .fileWriteNoPermission {
+            throw FrameworkAccessError(directory: destination.deletingLastPathComponent(), reason: error.localizedDescription)
+        }
+    }
+
     func replace(_ destination: URL, with source: URL?) throws {
         let parent = destination.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let temp = parent.appendingPathComponent(".fsr4-" + UUID().uuidString)
-        if let source { try fm.copyItem(at: source, to: temp) }
+        if let source {
+            do { try fm.copyItem(at: source, to: temp) }
+            catch {
+                try? fm.removeItem(at: temp)
+                throw error
+            }
+        }
         let exists = fm.fileExists(atPath: destination.path)
         if exists && source != nil {
             guard renamex_np(temp.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
@@ -128,6 +167,10 @@ struct BottleInstaller {
         if !patched && !redirect && fm.fileExists(atPath: library.path) && !fm.fileExists(atPath: backup.path) {
             throw InstallFailure("An unknown hook is already installed. Check the CrossOver app before continuing.")
         }
+        if !redirect {
+            guard binary.resolvingSymlinksInPath() == binary.standardizedFileURL else { throw InstallFailure("Unexpected D3DMetal symlink.") }
+            try FrameworkAccessError.check(binary.deletingLastPathComponent())
+        }
         let copy = staging.appendingPathComponent("D3DMetal.framework")
         try fm.copyItem(at: framework, to: copy)
         let staged = copy.appendingPathComponent(relative)
@@ -169,10 +212,9 @@ struct BottleInstaller {
             try changes.replace(target, with: copy)
             settings[redirectKey] = target.appendingPathComponent(relative).path
         } else {
-            guard binary.resolvingSymlinksInPath() == binary.standardizedFileURL else { throw InstallFailure("Unexpected D3DMetal symlink.") }
-            if !patched { try changes.replace(backup, with: binary) }
-            try changes.replace(library, with: stagedHook)
-            try changes.replace(binary, with: staged)
+            if !patched { try changes.replaceFrameworkFile(backup, with: binary) }
+            try changes.replaceFrameworkFile(library, with: stagedHook)
+            try changes.replaceFrameworkFile(binary, with: staged)
             guard fm.contentsEqual(atPath: staged.path, andPath: binary.path),
                   fm.contentsEqual(atPath: stagedHook.path, andPath: library.path) else {
                 throw InstallFailure("Installed files differ from the verified copies.")
@@ -197,9 +239,10 @@ struct BottleInstaller {
         guard try Data(contentsOf: binary).range(of: load) != nil else { return }
         guard backup.resolvingSymlinksInPath().path == backup.path else { throw InstallFailure("Unexpected backup symlink.") }
         guard fm.fileExists(atPath: backup.path) else { throw InstallFailure("Missing original D3DMetal backup.") }
-        try changes.replace(binary, with: backup)
-        try changes.replace(backup, with: nil)
-        try changes.replace(binary.deletingLastPathComponent().appendingPathComponent(hook), with: nil)
+        try FrameworkAccessError.check(binary.deletingLastPathComponent())
+        try changes.replaceFrameworkFile(binary, with: backup)
+        try changes.replaceFrameworkFile(backup, with: nil)
+        try changes.replaceFrameworkFile(binary.deletingLastPathComponent().appendingPathComponent(hook), with: nil)
     }
 
     enum Operation: Sendable {

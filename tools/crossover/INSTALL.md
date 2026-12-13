@@ -226,9 +226,12 @@ case you set it yourself):
 
 - `D3DMetal.framework not found`: pass the CrossOver you play with, e.g.
   `--crossover "$HOME/Applications/CrossOver_patched.app"`. In the app: **Choose…**.
-- `cannot write …/D3DMetal.framework/Versions/A`: allow **Terminal** or
-  **FSR4Mac** in **System Settings → Privacy & Security → App
-  Management**, quit CrossOver, and retry.
+- If macOS blocks writes to `D3DMetal.framework/Versions/A`, quit CrossOver.
+  In FSR4Mac, click **Open App Management** or open **System Settings →
+  Privacy & Security → App Management**. Allow **FSR4Mac** for the launcher
+  or **Terminal** for the command-line installer. Reopen the app you allowed
+  and retry. If it already has permission, check that your account can write
+  to the selected CrossOver app.
 - Restore says another bottle still uses the D3DMetal: restore that bottle
   first; the framework stays patched until the last bottle is restored.
 - For `xcrun: error` or `metal: not found` in a source build, install the Metal Toolchain.
