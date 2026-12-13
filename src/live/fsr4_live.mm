@@ -228,6 +228,16 @@ static int profile_from_name(const char *name) {
     if (!strcmp(name, "netal") || !strcmp(name, "dlss") || !strcmp(name, "9")) return 9;
     return -1;
 }
+static void select_global_profile_locked(int profile) {
+    g_set.profile = profile;
+    // The launcher exposes profiles 4 and 7 exclusively as Reduced Grid.
+    if (profile == 4 || profile == 7) {
+        g_set.lossyGrid = fsr4_settings::LossyGrid{};
+        g_set.lossyGrid.enabled = true;
+        g_set.lossyGridOverride = -1;
+    }
+}
+
 static void settings_load_locked() {
     if (g_set.loaded) return;
     g_set.loaded = true;
@@ -255,10 +265,7 @@ static void settings_load_locked() {
     // preferences such as sharpness and allow subsequent live adjustments.
     const int initialProfile = g_set.profile;
     settings_read_file_locked();
-    if (getenv("FSR4_GLOBAL_MODE")) {
-        g_set.profile = initialProfile;
-        if (initialProfile == 4 || initialProfile == 7) g_set.lossyGrid = fsr4_settings::LossyGrid{};
-    }
+    if (getenv("FSR4_GLOBAL_MODE")) select_global_profile_locked(initialProfile);
 }
 
 // (re)read panel.conf; the panel app rewrites it when the slider moves
@@ -407,8 +414,7 @@ extern "C" const char *fsr4_live_model_version(void) {
 extern "C" void fsr4_live_select_global_profile(int profile) {
     std::lock_guard<std::mutex> lk(g_set_mu);
     settings_refresh_locked();
-    g_set.profile = profile;
-    if (profile == 4 || profile == 7) g_set.lossyGrid = fsr4_settings::LossyGrid{};
+    select_global_profile_locked(profile);
 }
 
 extern "C" void fsr4_live_set_profile(int profile) {
