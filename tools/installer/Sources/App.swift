@@ -101,6 +101,8 @@ final class ActivityMonitor {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var openLauncher: OpenWindowAction?
     let activity = ActivityMonitor()
+    private var installations: [UInt32: URL] = [:]
+    private let scanner = GameActivityScanner()
     private var statusItem: NSStatusItem?
     private final class StatusDot: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -111,7 +113,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Keep polling when the launcher window closes and only the menu item remains.
         Task { [weak self] in
             while !Task.isCancelled {
-                let hosts = await Task.detached(priority: .utility) { HookActivity.snapshot() }.value
+                guard let scanner = self?.scanner, let folders = self?.installations else { return }
+                let hosts = await scanner.snapshot(installations: folders)
                 guard let self else { return }
                 if hosts != activity.hosts {
                     for host in hosts where host.steamRoute != nil && !activity.hosts.contains(where: {
@@ -129,6 +132,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func updateGameTitles(_ games: [NotProtonGame]) {
+        installations = Dictionary(uniqueKeysWithValues: games.compactMap { game in
+            UInt32(game.id).map { ($0, game.installation) }
+        })
         activity.titles = Dictionary(uniqueKeysWithValues: games.map { ($0.id, $0.name) })
         updateIndicator()
     }

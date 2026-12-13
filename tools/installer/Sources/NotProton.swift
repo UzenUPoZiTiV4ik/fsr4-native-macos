@@ -3,6 +3,7 @@ import Foundation
 struct NotProtonGame: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
+    let installation: URL
     var launchURL: URL? {
         guard let number = UInt32(id), number > 0 else { return nil }
         return URL(string: "steam://rungameid/\(number)")

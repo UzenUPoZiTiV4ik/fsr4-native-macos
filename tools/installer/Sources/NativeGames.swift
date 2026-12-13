@@ -110,7 +110,8 @@ enum NativeGames {
             guard let tool = tools[id], isNotProtonTool(tool),
                   id != "0", FileManager.default.fileExists(atPath: install.path),
                   seen.insert(id).inserted else { return nil }
-            return NotProtonGame(id: id, name: fields(file, "name").first ?? install.lastPathComponent)
+            return NotProtonGame(id: id, name: fields(file, "name").first ?? install.lastPathComponent,
+                                 installation: install)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 

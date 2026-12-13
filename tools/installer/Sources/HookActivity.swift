@@ -24,6 +24,7 @@ struct HookActivity: Identifiable, Equatable, Sendable {
     let fallback: Bool
     let steamID: UInt32
     let steamRoute: SteamSetupRoute?
+    var session = ""
 
     func rememberSteamSetup(options: String, defaults: UserDefaults = .standard) {
         guard let steamRoute else { return }
@@ -51,7 +52,7 @@ struct HookActivity: Identifiable, Equatable, Sendable {
         "steam.exe", "steamwebhelper.exe", "steamservice.exe", "services.exe",
         "winedevice.exe", "explorer.exe", "plugplay.exe", "svchost.exe",
         "rpcss.exe", "wineboot.exe", "winemenubuilder.exe", "conhost.exe",
-        "wineserver", "wineserver64", "crashreportclient.exe", "werfault.exe"
+        "wineserver", "wineserver64", "crashreportclient.exe", "crashpad_handler.exe", "werfault.exe"
     ]
 
     private var isHelper: Bool {
@@ -60,18 +61,16 @@ struct HookActivity: Identifiable, Equatable, Sendable {
         return Self.helpers.contains(executable) ||
             (steamRoute == .notProton && executable == "expedition33_steam.exe")
     }
-    private var isShippingGame: Bool { name.lowercased().hasSuffix("-shipping.exe") }
 
-    static func gameHosts(_ hosts: [Self]) -> [Self] {
-        let gamesWithRenderer = Set(hosts.filter {
-            $0.steamRoute == .notProton && $0.steamID != 0 &&
-                ($0.isShippingGame || $0.secondsSinceFrame != nil)
+    static func gameHosts(_ hosts: [Self], inGameFolder: (Self) -> Bool) -> [Self] {
+        let rendering = Set(hosts.filter {
+            $0.steamRoute == .notProton && $0.steamID != 0 && $0.secondsSinceFrame != nil
         }.map(\.steamID))
         return hosts.filter { host in
             if host.secondsSinceFrame != nil { return true }
             if host.isHelper { return false }
-            return host.isShippingGame || host.steamRoute != .notProton ||
-                !gamesWithRenderer.contains(host.steamID)
+            guard host.steamRoute == .notProton else { return true }
+            return !rendering.contains(host.steamID) && inGameFolder(host)
         }
     }
 
@@ -154,8 +153,64 @@ struct HookActivity: Identifiable, Equatable, Sendable {
                 metrics = text
             }
             hosts[pid] = Self(id: pid, name: name, secondsSinceFrame: age, metrics: metrics, fallback: fallback != 0,
-                              steamID: steamID, steamRoute: SteamSetupRoute(rawValue: route))
+                              steamID: steamID, steamRoute: SteamSetupRoute(rawValue: route), session: file.lastPathComponent)
         }
-        return gameHosts(hosts.values.sorted { $0.id < $1.id })
+        return hosts.values.sorted { $0.id < $1.id }
+    }
+}
+
+// Only inspect a Wine process once per hook session. PIDs can be reused.
+actor GameActivityScanner {
+    private var matches: [String: Bool] = [:]
+    private var folders: [UInt32: URL] = [:]
+
+    func snapshot(installations: [UInt32: URL]) -> [HookActivity] {
+        if installations != folders {
+            folders = installations
+            matches.removeAll()
+        }
+        let hosts = HookActivity.snapshot()
+        let sessions = Set(hosts.map(\.session))
+        matches = matches.filter { sessions.contains($0.key) }
+        return HookActivity.gameHosts(hosts) { host in
+            guard let folder = installations[host.steamID] else { return false }
+            if let match = matches[host.session] { return match }
+            guard let executable = Self.wineExecutable(host.id) else { return false }
+            let match = Self.contains(executable, in: folder, appID: host.steamID)
+            matches[host.session] = match
+            return match
+        }
+    }
+
+    // macOS reports the Wine loader via proc_pidpath. Wine sets argv[0] to
+    // the Windows executable. Later arguments can name a game launched by Steam.
+    static func wineExecutable(_ pid: pid_t) -> String? {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4, size <= 4 * 1024 * 1024 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0 else { return nil }
+        // Skip argc, the macOS executable path and its NUL padding.
+        let first = bytes.prefix(size).dropFirst(MemoryLayout<Int32>.size)
+            .drop(while: { $0 != 0 }).drop(while: { $0 == 0 }).prefix(while: { $0 != 0 })
+        return first.isEmpty ? nil : String(bytes: first, encoding: .utf8)
+    }
+
+    static func contains(_ executable: String, in installation: URL, appID: UInt32) -> Bool {
+        let path = executable.replacingOccurrences(of: "\\", with: "/")
+        guard path.lowercased().hasSuffix(".exe") else { return false }
+        let file: URL
+        if path.hasPrefix("/") {
+            file = URL(fileURLWithPath: path)
+        } else {
+            guard let drive = path.first, drive.isASCII, drive.isLetter,
+                  path.dropFirst().hasPrefix(":/") else { return false }
+            let steamApps = installation.deletingLastPathComponent().deletingLastPathComponent()
+            let mapping = steamApps.appendingPathComponent("compatdata/\(appID)/pfx/dosdevices/\(drive.lowercased()):")
+            file = mapping.resolvingSymlinksInPath().appendingPathComponent(String(path.dropFirst(3)))
+        }
+        let root = installation.resolvingSymlinksInPath().standardizedFileURL.path
+        let target = file.resolvingSymlinksInPath().standardizedFileURL.path
+        return target.hasPrefix(root + "/") && FileManager.default.fileExists(atPath: target)
     }
 }

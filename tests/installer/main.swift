@@ -440,10 +440,10 @@ do {
                          steamID: "123", signing: .ordinary, temporal: true, suggested: true)
     let bottle = Bottle(name: "Example", conf: scratch.appendingPathComponent("Example/cxbottle.conf"),
                         installed: false, root: nil, profile: nil, panel: false)
-    let windows = NotProtonGame(id: "123", name: "Example")
+    let windows = NotProtonGame(id: "123", name: "Example", installation: scratch)
     let initial = LibraryItem.sorted(games: [mac], steam: [windows], bottles: [bottle])
     check(initial.count == 3 && Set(initial.map(\.id)).count == 3, "same-name rows keep distinct actions")
-    let refreshed = LibraryItem.sorted(games: [mac], steam: [windows, NotProtonGame(id: "1", name: "Alpha")], bottles: [bottle])
+    let refreshed = LibraryItem.sorted(games: [mac], steam: [windows, NotProtonGame(id: "1", name: "Alpha", installation: scratch)], bottles: [bottle])
     check(refreshed.first?.name == "Alpha", "sort across providers")
     func action(_ item: LibraryItem, ready: Bool = true, supported: Bool = true,
                 plugin: NotProtonPlugin.State = .installed) -> LibraryItem.Action {
@@ -472,15 +472,33 @@ do {
         .enumerated().map { process($0.element, pid_t($0.offset + 1)) }
     let game = process("SandFall-Win64-Shipping.exe", 10)
     let other = process("other.exe", 11, app: 123)
-    check(HookActivity.gameHosts(helpers).isEmpty, "helpers alone must not light the menu dot or confirm setup")
-    check(HookActivity.gameHosts(helpers + [game, other]) == [game, other], "show shipping game without Steam wrapper")
+    let folder = scratch.appendingPathComponent("Steam/steamapps/common/Game")
+    let drive = scratch.appendingPathComponent("Steam/steamapps/compatdata/1903340/pfx/dosdevices/s:")
+    try FileManager.default.createDirectory(at: drive.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: drive, withDestinationURL: scratch.appendingPathComponent("Steam"))
+    write("exe", folder.appendingPathComponent("Win64/Game.exe"))
+    let outside = folder.deletingLastPathComponent().appendingPathComponent("Game Demo/Other-Shipping.exe")
+    write("exe", outside)
+    try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("escape.exe"), withDestinationURL: outside)
+    check(GameActivityScanner.contains(#"S:\steamapps\common\Game\Win64\Game.exe"#, in: folder, appID: 1903340),
+          "resolve DOS drive and accept arbitrary game executable names")
+    for path in [outside.path, folder.appendingPathComponent("escape.exe").path, "C:/windows/system32/other.exe"] {
+        check(!GameActivityScanner.contains(path, in: folder, appID: 1903340), "reject unrelated paths and symlink escapes")
+    }
+    let impostor = process("Other-Shipping.exe", 13)
+    let crashpad = process("crashpad_handler.exe", 14)
+    func filtered(_ records: [HookActivity]) -> [HookActivity] {
+        HookActivity.gameHosts(records) { $0.id != impostor.id }
+    }
+    check(filtered(helpers + [impostor, crashpad]).isEmpty, "idle helpers cannot confirm Steam setup")
+    check(filtered(helpers + [game, other, impostor, crashpad]) == [game, other], "prefer actual game paths")
     check(game.displayName(titles: ["1903340": "Clair Obscur: Expedition 33"]) == "Clair Obscur: Expedition 33" &&
           game.displayName(titles: [:]) == game.name, "Steam title with executable fallback")
     for age in [UInt64(0), 80] {
         let renderers = [process("steam.exe", 1, age: age), process("Expedition33_Steam.exe", 9, age: age)]
-        check(HookActivity.gameHosts(renderers + [game, other]) == renderers + [game, other], "keep helpers that have rendered")
+        check(filtered(renderers + [game, other]) == renderers + [other], "keep helpers that have rendered")
     }
-}
+} catch { check(false, "Steam folder matching: \(error)") }
 
 // MARK: Live hook state
 do {
