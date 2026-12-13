@@ -137,7 +137,7 @@
 "Mac · Steam" = "Mac · Steam";
 "No matches. Add a game or bottle, or show all candidates." = "Ничего не найдено. Добавьте игру или бутылку либо покажите все варианты.";
 "DLSS detected" = "Обнаружен DLSS";
-"Upscaler unknown" = "Апскейлер неизвестен";
+"No upscaler detected" = "Апскейлер не обнаружен";
 "NotProton · Steam" = "NotProton · Steam";
 "All" = "Все";
 "Checking GPU…" = "Проверка GPU…";

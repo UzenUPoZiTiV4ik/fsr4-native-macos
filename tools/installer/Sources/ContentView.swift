@@ -261,7 +261,7 @@ struct ContentView: View {
                     case .notProton(let game):
                         Text("NotProton · Steam")
                         fieldSeparator
-                        Text(game.dlssDetected ? "DLSS detected" : "Upscaler unknown")
+                        Text(game.dlssDetected ? "DLSS detected" : "No upscaler detected")
                     case .bottle(let bottle):
                         Text("CrossOver bottle")
                         fieldSeparator
