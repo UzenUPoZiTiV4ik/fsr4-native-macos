@@ -6,8 +6,12 @@ python3 tests/installer/override/ios.py "$app"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 home="$(cd "$scratch" && pwd -P)"
-xcrun swiftc -swift-version 6 tools/installer/Sources/{NativeLaunch,MetalFXOverride}.swift \
+xcrun swiftc -swift-version 6 tools/installer/Sources/{NativeLaunch,MetalFXOverride,HookActivity}.swift \
     tests/installer/override/main.swift -o "$home/check"
+for route in plugin native; do
+    env -i HOME="$home" CFFIXED_USER_HOME="$home" TEST_STEAM_ROUTE="$route" "$home/check" "$home" \
+        "$app/Contents/Resources/NativeRuntime" full
+done
 for mode in full lite fullRG liteRG system V3 V4 BBR; do
     env -i HOME="$home" CFFIXED_USER_HOME="$home" "$home/check" "$home" \
         "$app/Contents/Resources/NativeRuntime" "$mode"

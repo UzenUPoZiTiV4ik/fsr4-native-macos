@@ -9,6 +9,22 @@ let provider = MetalFXOverride(support: home.appendingPathComponent("Library/App
 let mode = NativeMode(rawValue: CommandLine.arguments[3])!
 precondition(URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path == home.resolvingSymlinksInPath().path, "Home mismatch: \(NSHomeDirectory()) vs \(home.path)")
 precondition(getenv("FSR4_ROOT") == nil)
+if let route = ProcessInfo.processInfo.environment["TEST_STEAM_ROUTE"] {
+    let plugin = route == "plugin"
+    let folder = plugin ? home.appendingPathComponent(".local/share/fsr4-mac/notproton") : root
+    setenv("FSR4_ROOT", folder.path, 1)
+    setenv("FSR4_GLOBAL_MODE", "1", 1)
+    if plugin { setenv("STEAM_COMPAT_APP_ID", "1903340", 1) }
+    else { setenv("FSR4_STEAM_NATIVE", "1", 1); setenv("SteamAppId", "1091500", 1) }
+    guard dlopen(root.appendingPathComponent("libfsr4hook.dylib").path, RTLD_NOW | RTLD_LOCAL) != nil
+    else { fatalError(String(cString: dlerror())) }
+    let host = HookActivity.snapshot().first { $0.id == getpid() }
+    precondition(host?.indicator == .loaded)
+    precondition(host?.steamRoute == (plugin ? .notProton : .native))
+    precondition(host?.steamID == (plugin ? 1903340 : 1091500))
+    print("Verified Steam hook identity: " + route)
+    exit(0)
+}
 try provider.registerAtLaunch()
 let metadata = provider.selection.appendingPathComponent("manifest.json")
 let data = try Data(contentsOf: metadata)

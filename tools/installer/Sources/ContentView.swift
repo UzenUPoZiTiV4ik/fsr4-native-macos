@@ -7,9 +7,10 @@ struct ContentView: View {
     let activity: ActivityMonitor
     @Bindable var overrides: OverrideController
     @Binding var showANRSetup: Bool
-    @State private var plugin = NotProtonController(library: NativeLibrary())
+    let plugin: NotProtonController
     private var library: NativeLibrary { plugin.library }
     @State private var setup: LibraryItem?
+    @State private var launchGuide: NotProtonGame?
     @State private var confirmRunning: Bottle?
     @State private var confirmRemove: Bottle?
 
@@ -66,6 +67,9 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) {}
         } message: { path in
             Text("Replace the current default (\(path)) for compatible apps? The previous provider will stay installed.")
+        }
+        .sheet(item: $launchGuide) { game in
+            setupSheet(.notProton(game), launching: game)
         }
         .sheet(item: $setup) { item in
             if case .mac(let game) = item, game.signing.unsupported {
@@ -210,6 +214,9 @@ struct ContentView: View {
             if case .mac(let game) = item, game.steamID != nil, !game.signing.unsupported, library.launch.ready {
                 Button("Steam Launch Options…") { openSetup(item) }
                     .disabled(model.busy || library.scanning || plugin.busy)
+            } else if case .notProton = item {
+                Button("Steam Compatibility Settings…") { openSetup(item) }
+                    .disabled(model.busy || library.scanning || plugin.busy)
             }
         }
     }
@@ -278,13 +285,22 @@ struct ContentView: View {
                 switch item {
                 case .mac(let game):
                     if let id = game.steamID {
-                        if library.skipSteamSetup(id) { library.playInSteam(game) }
-                        else { openSetup(item) }
+                        let options = library.launch.steamOptions
+                        if SteamSetupRoute.native.confirmed(id, options: options) ||
+                            SteamSetupRoute.native.confirmed(game.executable.resolvingSymlinksInPath().path, options: options) {
+                            library.playInSteam(game)
+                        } else { openSetup(item) }
                     } else { library.play(game) }
                 case .notProton(let game):
                     plugin.refresh()
-                    if plugin.supported && plugin.state == .installed { plugin.play(game) }
-                    else { openSetup(item) }
+                    if !plugin.supported || plugin.state != .installed {
+                        openSetup(item)
+                    } else if SteamSetupRoute.notProton.confirmed(game.id, options: library.launch.steamOptions) {
+                        plugin.play(game)
+                    } else {
+                        plugin.error = nil
+                        launchGuide = game
+                    }
                 case .bottle: break
                 }
             }
@@ -309,9 +325,15 @@ struct ContentView: View {
         }
     }
 
-    private func setupSheet(_ item: LibraryItem) -> some View {
+    private func setupSheet(_ item: LibraryItem, launching: NotProtonGame? = nil) -> some View {
         VStack(spacing: 0) {
-            Text(item.name).font(.title2.bold()).frame(maxWidth: .infinity, alignment: .leading).padding()
+            HStack {
+                Text(item.name).font(.title2.bold()).lineLimit(1)
+                Spacer()
+                if let launching {
+                    SteamDetailsButton(steamID: launching.id) { plugin.error = String(localized: "Could not open Steam.") }
+                }
+            }.padding()
             Divider()
             Form {
                 switch item {
@@ -337,8 +359,16 @@ struct ContentView: View {
             .formStyle(.grouped)
             HStack {
                 Spacer()
-                Button("Done") { setup = nil }.keyboardShortcut(.cancelAction)
-                    .disabled(model.busy || plugin.busy)
+                if let launching, plugin.state == .installed && plugin.supported {
+                    Button("Cancel", role: .cancel) { launchGuide = nil }.keyboardShortcut(.cancelAction)
+                    Button("Launch") {
+                        if plugin.play(launching) { launchGuide = nil }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Done") { setup = nil; launchGuide = nil }.keyboardShortcut(.cancelAction)
+                        .disabled(model.busy || plugin.busy)
+                }
             }.padding()
         }
         .frame(width: 560, height: setupHeight(item))
@@ -610,13 +640,27 @@ private struct HookActivitySection: View {
     }
 }
 
+private struct SteamDetailsButton: View {
+    let steamID: String
+    let onFailure: () -> Void
+
+    var body: some View {
+        Button {
+            guard let id = UInt32(steamID), id > 0,
+                  let url = URL(string: "steam://nav/games/details/\(id)"),
+                  NSWorkspace.shared.open(url) else { onFailure(); return }
+        } label: {
+            Label("Open in Steam", systemImage: "arrow.up.right.square")
+        }
+    }
+}
+
 private struct SteamSetup: View {
     let game: NativeGame
     let steamID: String
     let library: NativeLibrary
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
-    @State private var skip = false
     @State private var failed = false
 
     var body: some View {
@@ -629,16 +673,7 @@ private struct SteamSetup: View {
                     Text("Launch through Steam").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    guard let id = UInt32(steamID), id > 0,
-                          let url = URL(string: "steam://nav/games/details/\(id)") else {
-                        failed = true
-                        return
-                    }
-                    failed = !NSWorkspace.shared.open(url)
-                } label: {
-                    Label("Open in Steam", systemImage: "arrow.up.right.square")
-                }
+                SteamDetailsButton(steamID: steamID) { failed = true }
             }
             Text("In your Steam library, right-click the game and choose **Properties → General**. Save any existing launch options, then paste this command into **Launch Options**.")
             VStack(alignment: .leading, spacing: 10) {
@@ -663,18 +698,15 @@ private struct SteamSetup: View {
             if failed { Text("Could not open Steam.").foregroundStyle(.red) }
             Divider()
             HStack {
-                Toggle("Skip these instructions next time", isOn: $skip).toggleStyle(.checkbox)
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Launch") {
                     guard library.playInSteam(game) else { failed = true; return }
-                    UserDefaults.standard.set(skip ? library.launch.steamOptions : nil, forKey: library.steamSetupKey(steamID))
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .onAppear { skip = library.skipSteamSetup(steamID) }
         .padding(24).frame(width: 540).fixedSize(horizontal: false, vertical: true)
     }
 }

@@ -111,12 +111,6 @@ final class NativeLibrary {
         return game
     }
 
-    func steamSetupKey(_ id: String) -> String { "steamLaunchOption." + id }
-
-    func skipSteamSetup(_ id: String) -> Bool {
-        UserDefaults.standard.string(forKey: steamSetupKey(id)) == launch.steamOptions
-    }
-
     @discardableResult
     func playInSteam(_ game: NativeGame) -> Bool {
         notice = nil

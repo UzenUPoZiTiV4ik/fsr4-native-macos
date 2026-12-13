@@ -233,7 +233,26 @@ static int fsr4_replace_encode(id scaler,id commandBuffer,Fsr4OwnerLifetime *lif
 // Keep the original timestamp first for older launchers. The hook writes only
 // aggregate values to mapped memory. The kernel releases the lock on exit.
 static int activity_fd = -1;
-typedef struct { uint64_t timestamp, dimensions, fps, fallback, gpuNs; } HookActivityRecord;
+typedef struct {
+    uint64_t timestamp, dimensions, fps, fallback, gpuNs;
+    uint32_t steamID, steamRoute; // Static metadata, populated once at load.
+} HookActivityRecord;
+
+static void identify_steam_game(HookActivityRecord *record) {
+    const char *root = getenv("FSR4_ROOT");
+    BOOL plugin = root && [@(root) hasSuffix:@"/.local/share/fsr4-mac/notproton"];
+    if (!plugin && !getenv("FSR4_STEAM_NATIVE")) return;
+    record->steamRoute = plugin ? 2 : 1;
+    const char *keys[] = {"STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId"};
+    for (unsigned i = plugin ? 0 : 1; i < 3; ++i) {
+        const char *value = getenv(keys[i]);
+        if (!value || !*value || strspn(value, "0123456789") != strlen(value)) continue;
+        unsigned long long appID = strtoull(value, NULL, 10);
+        if (!appID || appID > UINT32_MAX) continue;
+        record->steamID = (uint32_t)appID;
+        return;
+    }
+}
 static HookActivityRecord *activity;
 
 static void report_activity(Fsr4OwnerLifetime *owner) {
@@ -271,6 +290,7 @@ static void start_activity(void) {
     if (ftruncate(fd, sizeof(HookActivityRecord)) == 0) {
         void *page = mmap(NULL, sizeof(HookActivityRecord), PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
         if (page != MAP_FAILED) {
+            identify_steam_game(page);
             activity = page;
             activity_fd = fd;
             return;

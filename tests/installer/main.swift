@@ -413,6 +413,10 @@ do {
     check(full.state == .repair, "older NotProton plugin needs the frame generation update")
     try lite.install()
     check(full.state == .installed, "plugin update")
+    write("new hook", full.launch.hook)
+    check(full.state == .repair, "detect newer plugin even with unchanged configuration")
+    try full.install()
+    check(full.state == .installed, "clear update after installing current hook")
     try FileManager.default.removeItem(at: full.root.appendingPathComponent("libfsr4hook.dylib"))
     check(full.state == .repair, "missing hook")
     try full.install()
@@ -504,6 +508,29 @@ do {
     precondition(pwrite(fd, &gpu, 8, 32) == 8)
     check(host(1).metrics?.contains("2.57") == true && host(1).metrics?.contains("61 FPS") == true, "GPU cost beside FPS")
     check(host(30_000_000_000).metrics == host(1).metrics && host(30_000_000_000).indicator == .loaded, "keep readings after the ring expires")
+    let suite = "FSR4Mac-test-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    check(host(1).steamRoute == nil, "legacy hooks cannot confirm game setup")
+    record(0)
+    var identity = (UInt32(123), UInt32(2))
+    precondition(pwrite(fd, &identity, 8, 40) == 8)
+    host(1).rememberSteamSetup(options: "path", defaults: defaults)
+    check(SteamSetupRoute.notProton.confirmed("123", options: "path", defaults: defaults) &&
+          !SteamSetupRoute.notProton.confirmed("456", options: "path", defaults: defaults) &&
+          !SteamSetupRoute.native.confirmed("123", options: "path", defaults: defaults),
+          "loaded plugin verifies only the matching Steam game and route without frames")
+    identity.1 = 1
+    precondition(pwrite(fd, &identity, 8, 40) == 8)
+    host(1).rememberSteamSetup(options: "path", defaults: defaults)
+    check(SteamSetupRoute.native.confirmed("123", options: "path", defaults: defaults) &&
+          !SteamSetupRoute.native.confirmed("123", options: "moved", defaults: defaults),
+          "moving the native helper requires new launch options")
+    identity.0 = 0
+    precondition(pwrite(fd, &identity, 8, 40) == 8)
+    host(1).rememberSteamSetup(options: "path", defaults: defaults)
+    let executable = Bundle.main.executableURL!.resolvingSymlinksInPath().path
+    check(SteamSetupRoute.native.confirmed(executable, options: "path", defaults: defaults), "native path fallback")
     record(12_000_000_000)
     check(state(12_000_000_001) == true, "rendering resumed")
     close(fd)

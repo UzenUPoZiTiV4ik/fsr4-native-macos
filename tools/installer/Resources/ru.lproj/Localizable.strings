@@ -138,7 +138,6 @@
 "NotProton · Steam" = "NotProton · Steam";
 "All" = "Все";
 "Checking GPU…" = "Проверка GPU…";
-"FSR 4 plugin installed" = "Плагин FSR 4 установлен";
 "Filter" = "Фильтр";
 "Installed · Global mode" = "Установлен · Общий режим";
 "M5 · 1080p · %.3f ms" = "M5 · 1080p · %.3f мс";
@@ -192,7 +191,6 @@
 "Launch through Steam" = "Запуск через Steam";
 "In your Steam library, right-click the game and choose **Properties → General**. Save any existing launch options, then paste this command into **Launch Options**." = "В библиотеке Steam нажмите на игру правой кнопкой мыши и выберите **Свойства → Общие**. Сохраните прежние параметры запуска и вставьте эту команду в поле **Параметры запуска**.";
 "Close Properties, then launch the game and select **MetalFX Temporal** in its graphics settings. You can use **Play** in Steam from now on." = "Закройте свойства, запустите игру и выберите **MetalFX Temporal** в настройках графики. В дальнейшем можно нажимать **Играть** в Steam.";
-"Skip these instructions next time" = "Больше не показывать инструкции";
 "Open in Steam" = "Открыть в Steam";
 "Upscaling active" = "Масштабирование активно";
 "System MetalFX fallback" = "Используется системный MetalFX";
@@ -205,4 +203,8 @@
 "In your Steam Library, right-click %@ and choose **Properties**." = "В библиотеке Steam нажмите правой кнопкой на %@ и выберите **Свойства**.";
 "Select **Compatibility** and scroll all the way to the bottom." = "Выберите **Совместимость** и прокрутите страницу до самого конца.";
 "Under **FSR4Mac**, turn on **FSR 4**." = "В разделе **FSR4Mac** включите **FSR 4**.";
-"For each game, open Properties → Compatibility in Steam. Scroll all the way to the bottom and turn on FSR 4 under FSR4Mac." = "Для каждой игры откройте Свойства → Совместимость в Steam. Прокрутите страницу до самого конца и включите FSR 4 в разделе FSR4Mac.";
+"FSR 4 plugin needs an update" = "Необходимо обновить плагин FSR 4";
+"Uninstall NotProton Plugin…" = "Удалить плагин NotProton…";
+"Uninstall the NotProton plugin?" = "Удалить плагин NotProton?";
+"This removes the FSR 4 plugin for all NotProton games. Your games and NotProton will stay installed." = "Плагин FSR 4 будет удалён для всех игр NotProton. Игры и приложение NotProton останутся установленными.";
+"Steam Compatibility Settings…" = "Настройки совместимости Steam…";

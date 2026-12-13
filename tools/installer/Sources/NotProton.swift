@@ -69,9 +69,14 @@ struct NotProtonPlugin: Sendable {
         guard owned, fm.isReadableFile(atPath: root.appendingPathComponent("libfsr4hook.dylib").path),
               fm.fileExists(atPath: root.appendingPathComponent("build/runtime-msl-v1").path)
         else { return .repair }
-        let helpers = "build/anr_helpers.metal"
-        if fm.fileExists(atPath: launch.root.appendingPathComponent(helpers).path),
-           !fm.isReadableFile(atPath: root.appendingPathComponent(helpers).path) { return .repair }
+        // A launcher update can replace the hook without changing the Steam config.
+        for file in ["libfsr4hook.dylib", "build/anr_helpers.metal"] {
+            let bundled = launch.root.appendingPathComponent(file)
+            if fm.fileExists(atPath: bundled.path),
+               !fm.contentsEqual(atPath: bundled.path, andPath: root.appendingPathComponent(file).path) {
+                return .repair
+            }
+        }
         return .installed
     }
 

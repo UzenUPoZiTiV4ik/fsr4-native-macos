@@ -7,13 +7,21 @@ struct FSR4MacApp: App {
     @AppStorage("showMenuBarIcon") private var showMenuBarIcon = false
     @State private var showANRSetup = false
     @State private var model = InstallerModel()
+    @State private var plugin = NotProtonController(library: NativeLibrary())
+    @State private var confirmUninstall = false
     @State private var overrides = OverrideController()
 
     var body: some Scene {
         Window("FSR4Mac", id: "main") {
-            ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup)
+            ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup, plugin: plugin)
                 .modifier(LauncherWindow(delegate: delegate))
                 .onAppear { overrides.start() }
+                .alert("Uninstall the NotProton plugin?", isPresented: $confirmUninstall) {
+                    Button("Uninstall", role: .destructive) { plugin.change(remove: true) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This removes the FSR 4 plugin for all NotProton games. Your games and NotProton will stay installed.")
+                }
                 .frame(minWidth: 600, minHeight: 560)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     // Pick up Xcode, CrossOver or bottles installed meanwhile.
@@ -25,6 +33,13 @@ struct FSR4MacApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appSettings) {
+                Button("Uninstall NotProton Plugin…") {
+                    delegate.openLauncher?(id: "main")
+                    confirmUninstall = true
+                }
+                .disabled(!plugin.canUninstall || plugin.busy || model.busy)
+            }
             CommandGroup(after: .toolbar) {
                 Toggle("Show FSR4Mac in Menu Bar", isOn: Binding(
                     get: { showMenuBarIcon },
@@ -95,6 +110,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let hosts = await Task.detached(priority: .utility) { HookActivity.snapshot() }.value
                 guard let self else { return }
                 if hosts != activity.hosts {
+                    for host in hosts where host.steamRoute != nil && !activity.hosts.contains(where: {
+                        $0.id == host.id && $0.steamID == host.steamID && $0.steamRoute == host.steamRoute
+                    }) {
+                        let launch = NativeLaunch(contents: Bundle.main.bundleURL.appendingPathComponent("Contents"), mode: .full)
+                        host.rememberSteamSetup(options: launch.steamOptions)
+                    }
                     activity.hosts = hosts
                     updateIndicator()
                 }

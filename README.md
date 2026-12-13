@@ -105,7 +105,7 @@ game and choose **Copy Launch Option**. In Steam, right-click the game, open
 the command into **Launch Options**. Close Properties and click **Launch** in
 FSR 4 or **Play** in Steam. Select **MetalFX Temporal** in the game.
 
-**Skip these instructions next time** takes effect when you click **Launch**.
+FSR4Mac skips the instructions once it sees the hook load for this Steam game.
 Right-click the game in FSR 4 and choose **Steam Launch Options…** to reopen
 setup. Moving FSR 4 changes the command, so copy it again after a move.
 Restore the previous options to undo setup or before switching to a Windows
@@ -120,13 +120,16 @@ a CrossOver bottle use the bottle workflow below.
 ### NotProton plugin (experimental)
 
 With [NotProton 1.3 or newer](https://github.com/NotProtonNot/NotProton/releases),
-click **Setup** next to the game and choose **Install Plugin**. **Update Plugin**
-refreshes the private runtime. All enabled games read the shared mode
-when they start. **Uninstall** removes the managed files.
+click **Setup** next to the game and choose **Install Plugin**. The launcher shows
+**Update Plugin** when the installed plugin needs an update. All enabled games
+read the shared mode when they start. Choose **FSR4Mac → Uninstall NotProton Plugin…**
+to remove the managed files.
 
 In Steam, open the game's **Properties → Compatibility** and scroll all the way
 to the bottom. Under **FSR4Mac**, turn on **FSR 4**.
-Turn it off there to opt out. NotProton requires per-game activation. For
+The launcher repeats these steps on **Launch** until it detects the plugin loaded
+for that Steam game. Right-click the game and choose **Steam Compatibility Settings…**
+to review the steps again. Turn the switch off in Steam to opt out. For
 D3DMetal, enable the DLSS bridge and select DLSS Super Resolution in the game.
 Only a renderer using MetalFX Temporal will benefit. Start the game in Steam
 or use **Launch** for games explicitly mapped to NotProton. This

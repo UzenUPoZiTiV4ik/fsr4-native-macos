@@ -5,11 +5,12 @@ import SwiftUI
 final class NotProtonController {
     let library: NativeLibrary
     init(library: NativeLibrary) { self.library = library }
-    var detected = true
     var supported = false
     var state = NotProtonPlugin.State.absent
     var busy = false
     var error: String?
+
+    var canUninstall: Bool { state == .installed || state == .repair }
 
     private var plugin: NotProtonPlugin {
         NotProtonPlugin(home: FileManager.default.homeDirectoryForCurrentUser, launch: library.launch)
@@ -23,21 +24,24 @@ final class NotProtonController {
         let tools = NativeGames.steam.deletingLastPathComponent().appendingPathComponent("compatibilitytools.d")
         let entries = (try? FileManager.default.contentsOfDirectory(at: tools, includingPropertiesForKeys: nil)) ?? []
         let runners = entries.filter { NativeGames.isNotProtonTool($0.lastPathComponent) }
-        detected = url != nil || !runners.isEmpty
         supported = version.map(NotProtonPlugin.supportsPlugins) == true || runners.contains { tool in
             let runner = try? String(contentsOf: tool.appendingPathComponent("run"), encoding: .utf8)
             return runner?.contains("NOTPROTON_PLUGIN_LIBS") == true
         }
     }
 
-    func play(_ game: NotProtonGame) {
+    @discardableResult
+    func play(_ game: NotProtonGame) -> Bool {
+        refresh()
+        guard supported, state == .installed else { return false }
         guard let url = game.launchURL, NativeGames.notProtonGames().contains(where: { $0.id == game.id }),
               NSWorkspace.shared.open(url) else {
             error = String(localized: "Could not open Steam.")
             library.refresh()
-            return
+            return false
         }
         error = nil
+        return true
     }
 
     func change(remove: Bool = false) {
@@ -51,6 +55,11 @@ final class NotProtonController {
                 try await Task.detached(priority: .userInitiated) {
                     if remove { try installer.remove() } else { try installer.install() }
                 }.value
+                if remove {
+                    for game in library.notProtonGames {
+                        UserDefaults.standard.removeObject(forKey: SteamSetupRoute.notProton.key(game.id))
+                    }
+                }
                 refresh()
             } catch let failure {
                 refresh()
@@ -81,15 +90,15 @@ struct NotProtonSection: View {
                     step(3, Text("Under **FSR4Mac**, turn on **FSR 4**."))
                 }
             }
-        } else if plugin.state == .installed ||
-                    (plugin.library.notProtonGames.isEmpty && (plugin.detected || plugin.state != .absent)) {
+            if plugin.state == .installed && plugin.supported, let error = plugin.error {
+                Text(error).foregroundStyle(.red)
+            }
+        } else if plugin.state == .repair && plugin.supported {
             Section("NotProton") {
                 installationControls
-                if plugin.supported && plugin.state == .installed {
-                    Text("For each game, open Properties → Compatibility in Steam. Scroll all the way to the bottom and turn on FSR 4 under FSR4Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
             }
+        } else if let error = plugin.error {
+            Text(error).foregroundStyle(.red)
         }
     }
 
@@ -108,22 +117,17 @@ struct NotProtonSection: View {
         }
         if plugin.state == .conflict {
             Text("Existing plugin files are unmanaged. No files were changed.")
-        } else if plugin.supported || (game == nil && plugin.state != .absent) {
+        } else if plugin.supported {
             HStack {
-                if plugin.state == .installed {
-                    Text("FSR 4 plugin installed")
+                if plugin.state == .repair {
+                    Text("FSR 4 plugin needs an update")
                 } else {
                     Text("FSR 4 plugin")
                 }
                 Spacer()
                 if plugin.busy { ProgressView().controlSize(.small) }
-                if plugin.supported {
-                    Button(plugin.state == .absent ? "Install Plugin" : "Update Plugin") { plugin.change() }
-                        .disabled(!plugin.library.launch.ready)
-                }
-                if game == nil && plugin.state != .absent {
-                    Button("Uninstall", role: .destructive) { plugin.change(remove: true) }
-                }
+                Button(plugin.state == .absent ? "Install Plugin" : "Update Plugin") { plugin.change() }
+                    .disabled(!plugin.library.launch.ready)
             }
             .disabled(plugin.busy)
         }

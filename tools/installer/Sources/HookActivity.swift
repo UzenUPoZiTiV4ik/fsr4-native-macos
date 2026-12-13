@@ -1,12 +1,50 @@
 import Darwin
 import Foundation
 
+enum SteamSetupRoute: UInt32, Sendable {
+    case native = 1, notProton = 2
+
+    func key(_ id: String) -> String {
+        (self == .native ? "nativeSteamLoaded." : "notProtonLoaded.") + id
+    }
+
+    func confirmed(_ id: String, options: String, defaults: UserDefaults = .standard) -> Bool {
+        switch self {
+        case .native: defaults.string(forKey: key(id)) == options
+        case .notProton: defaults.bool(forKey: key(id))
+        }
+    }
+}
+
 struct HookActivity: Identifiable, Equatable, Sendable {
     let id: pid_t
     let name: String
     let secondsSinceFrame: UInt64?
     let metrics: String?
     let fallback: Bool
+    let steamID: UInt32
+    let steamRoute: SteamSetupRoute?
+
+    func rememberSteamSetup(options: String, defaults: UserDefaults = .standard) {
+        guard let steamRoute else { return }
+        let id: String
+        if steamID != 0 {
+            id = String(steamID)
+        } else {
+            // Wine executables can host many games. Only a native helper can use this fallback.
+            guard steamRoute == .native else { return }
+            var path = [CChar](repeating: 0, count: 4096)
+            guard proc_pidpath(self.id, &path, UInt32(path.count)) > 0 else { return }
+            id = URL(fileURLWithPath: String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+                                             as: UTF8.self)).resolvingSymlinksInPath().path
+        }
+        guard !steamRoute.confirmed(id, options: options, defaults: defaults) else { return }
+        switch steamRoute {
+        case .native: defaults.set(options, forKey: steamRoute.key(id))
+        case .notProton: defaults.set(true, forKey: steamRoute.key(id))
+        }
+    }
+
     var active: Bool { (secondsSinceFrame ?? .max) < 1 }
     var recent: Bool { (secondsSinceFrame ?? .max) < 10 }
 
@@ -54,10 +92,10 @@ struct HookActivity: Identifiable, Equatable, Sendable {
             }
             guard errno == EWOULDBLOCK else { continue }
             // Legacy hooks publish only the first word, the last successful encode.
-            var record = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+            var record = (UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt32(0), UInt32(0))
             let count = withUnsafeMutableBytes(of: &record) { read(fd, $0.baseAddress, $0.count) }
-            guard count == 8 || count == 24 || count == 32 || count == 40 else { continue }
-            let (last, dimensions, fps, fallback, gpuNs) = record
+            guard count == 8 || count == 24 || count == 32 || count == 40 || count == 48 else { continue }
+            let (last, dimensions, fps, fallback, gpuNs, steamID, route) = record
             var bytes = [CChar](repeating: 0, count: 256)
             guard proc_name(pid, &bytes, UInt32(bytes.count)) > 0 else { continue }
             let name = String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
@@ -76,7 +114,8 @@ struct HookActivity: Identifiable, Equatable, Sendable {
                 }
                 metrics = text
             }
-            hosts[pid] = Self(id: pid, name: name, secondsSinceFrame: age, metrics: metrics, fallback: fallback != 0)
+            hosts[pid] = Self(id: pid, name: name, secondsSinceFrame: age, metrics: metrics, fallback: fallback != 0,
+                              steamID: steamID, steamRoute: SteamSetupRoute(rawValue: route))
         }
         return hosts.values.sorted { $0.id < $1.id }
     }

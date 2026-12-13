@@ -28,7 +28,8 @@ let blocked = GameSigning.inspect(executable).unsupported
 if blocked {
     FileHandle.standardError.write(Data("FSR 4 unsupported by game signing policy. Starting normally.\n".utf8))
 }
-let env = blocked ? inherited : launch.environment(inherited)
+var env = blocked ? inherited : launch.environment(inherited)
+if !blocked { env["FSR4_STEAM_NATIVE"] = "1" }
 for key in inherited.keys where !blocked && key.hasPrefix("FSR4_") { unsetenv(key) }
 for (key, value) in env where inherited[key] != value { setenv(key, value, 1) }
 var argv = ([executable.path] + args.dropFirst(3)).map { strdup($0) }
