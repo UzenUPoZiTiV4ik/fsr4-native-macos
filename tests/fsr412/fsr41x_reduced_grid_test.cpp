@@ -243,6 +243,44 @@ void test_geometry() {
     }
 }
 
+void test_inline_resolve() {
+    Config cfg;
+    cfg.enabled = true;
+    for (bool lite : {false, true}) {
+        auto fits = [&](unsigned rw, unsigned rh, unsigned ow, unsigned oh, int cs = 0) {
+            auto g = compute(rw, rh, ow, oh, cs, lite, cfg);
+            return inline_resolve(cfg, g, rw, rh, ow, oh);
+        };
+        check(fits(1280, 720, 1920, 1080), "1080p Quality");
+        check(fits(1706, 960, 2560, 1440), "1440p Quality");
+        check(!fits(1281, 720, 1920, 1080), "over tile scale");
+        check(!fits(960, 540, 1920, 1080), "Performance retains prepared color");
+        check(!fits(1280, 720, 1920, 1080, 1), "nonlinear");
+        check(!fits(2560, 1440, 3840, 2160), "direct 4K");
+        cfg.frameSkip = 2;
+        check(!fits(1280, 720, 1920, 1080), "skip cadence");
+        cfg.frameSkip = 0;
+        cfg.useColorTile = true;
+        check(!fits(1280, 720, 1920, 1080), "explicit 16x16 tile");
+        cfg.useColorTile = false;
+        cfg.filterWidth = 1.6f;
+        check(!fits(1280, 720, 1920, 1080), "custom filter");
+        cfg.filterWidth = 0;
+    }
+    for (unsigned width : {1919u, 1920u, 2560u}) {
+        float scale = float(width * 2 / 3) / float(width);
+        for (float jitter : {-1.f, -.5f, 0.f, .5f, 1.f}) {
+            auto center = [&](unsigned x) {
+                return std::rint((scale * .5f - .5f) + scale * float(x) + jitter);
+            };
+            for (unsigned x = 0; x < width; ++x) {
+                float offset = center(x) - center(x & ~7u);
+                check(offset >= 0 && offset + 2 < 8, "inline halo fits");
+            }
+        }
+    }
+}
+
 void test_pretonemapped() {
     check(use_pretonemapped(2560, 1440, 1280, 720), "inclusive 1440p / 2x boundary");
     check(!use_pretonemapped(2561, 1440, 1600, 900), "width above 2560");
@@ -326,6 +364,7 @@ int main() {
     test_settings();
     test_eligibility();
     test_geometry();
+    test_inline_resolve();
     test_pretonemapped();
     test_overrides();
     test_frame_skip();
