@@ -243,6 +243,23 @@ void test_geometry() {
     }
 }
 
+void test_reversed_depth_ties() {
+    // Quantized depth combinations include center, column and diagonal ties.
+    // A zero also represents an out-of-bounds tap.
+    for (int code = 0; code < 1024; ++code) {
+        int d[5];
+        int best = 0;
+        for (int i = 0; i < 5; ++i) {
+            d[i] = (code >> (2*i)) & 3;
+            if (d[i] > d[best]) best = i;
+        }
+        int left = d[2] > d[1] ? 2 : 1;
+        int right = d[4] > d[3] ? 4 : 3;
+        int corner = d[right] > d[left] ? right : left;
+        check((d[corner] > d[0] ? corner : 0) == best, "reversed depth tie order");
+    }
+}
+
 void test_pretonemapped() {
     check(use_pretonemapped(2560, 1440, 1280, 720), "inclusive 1440p / 2x boundary");
     check(!use_pretonemapped(2561, 1440, 1600, 900), "width above 2560");
@@ -326,6 +343,7 @@ int main() {
     test_settings();
     test_eligibility();
     test_geometry();
+    test_reversed_depth_ties();
     test_pretonemapped();
     test_overrides();
     test_frame_skip();
