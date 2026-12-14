@@ -6,6 +6,24 @@
 
 int main() {
     using namespace fsr411;
+    assert(wide_post_fits(1280,720,1920,1080,true));
+    assert(wide_post_fits(1706,960,2560,1440,false));
+    assert(!wide_post_fits(960,540,1920,1080,false));
+    assert(!wide_post_fits(1281,720,1920,1080,true));
+    assert(!wide_post_fits(1258,720,1888,1080,true));
+    assert(!wide_post_fits(1280,719,1920,1079,false));
+    u32 layout[512];
+    for (u32 lane=0; lane<32; ++lane)
+        for (u32 i=0; i<16; ++i)
+            layout[16*lane+i]=(lane/2)*32 + (lane%2)*4 + (i/4)*8 + i%4;
+    assert(wide_post_layout(layout));
+    for (u32 &v : layout) {
+        v ^= 1u;
+        assert(!wide_post_layout(layout));
+        v ^= 1u;
+    }
+    std::memcpy(layout + 32, layout, 32*sizeof(u32));
+    assert(!wide_post_layout(layout));
     struct Case {
         const char *before;
         u32 x, y, threads;
