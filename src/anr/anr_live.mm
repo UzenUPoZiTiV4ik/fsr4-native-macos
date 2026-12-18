@@ -91,6 +91,7 @@ struct View {
     bool sceneCut = true, uiHistoryValid = false;
     uint32_t lumaParity = 0;
     bool nativeRenderDm = false;
+    bool tiledCutCopy = false;
     MTLPixelFormat outputFormat = MTLPixelFormatInvalid;
     bool history = false, swapPending = false, failed = false;
     std::chrono::steady_clock::time_point lastFrame, nextUIStats;
@@ -106,16 +107,24 @@ struct View {
         return true;
     }
 
-    bool acquire() {
+    bool acquire(bool preferExtraOutput) {
+        // Grow the 3x texture pool only when all existing outputs are in use.
+        // A free slot requires both GPU completion and presentation retirement.
+        unsigned available = kFrameSlots;
         for (unsigned i = 0; i < kFrameSlots; ++i) {
-            unsigned index = (nextSlot + i) % kFrameSlots;
-            if (slots[index].finished()) {
-                activeSlot = index;
-                nextSlot = (index + 1) % kFrameSlots;
-                return true;
+            const unsigned index = (nextSlot + i) % kFrameSlots;
+            const auto &slot = slots[index];
+            if (!slot.finished()) continue;
+            if (!preferExtraOutput || slot.extraOutput) {
+                available = index;
+                break;
             }
+            if (available == kFrameSlots) available = index;
         }
-        return false;
+        if (available == kFrameSlots) return false;
+        activeSlot = available;
+        nextSlot = (available + 1) % kFrameSlots;
+        return true;
     }
 
     bool gpu_failed() const {
@@ -495,12 +504,15 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
     NSError *metalError = nil;
     id<MTLLibrary> library = fsr4_anr_helpers(v->device, libraryPath, &metalError);
     auto pipeline = [&](NSString *name, NSUInteger threads = 256) -> id<MTLComputePipelineState> {
+        // Metal rejects a nil computeFunction before the optional fallback can run.
+        id<MTLFunction> function = [library newFunctionWithName:name];
+        if (!function) return nil;
         MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
-        pd.computeFunction = [library newFunctionWithName:name];
+        pd.computeFunction = function;
         pd.maxTotalThreadsPerThreadgroup = threads;
         pd.threadGroupSizeIsMultipleOfThreadExecutionWidth = threads == 256;
-        return pd.computeFunction ? [v->device newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
-                                                                          reflection:nil error:&metalError] : nil;
+        return [v->device newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
+                                                    reflection:nil error:&metalError];
     };
     if (!library) {
         error = "ANR helpers: " + std::string(metalError.localizedDescription.UTF8String);
@@ -513,7 +525,11 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
         Helper pass = static_cast<Helper>(i);
         const bool optional = (pass == Helper::HistoryConvert || pass == Helper::CutCopy || pass == Helper::CutCopyExtra);
         if (pass == Helper::Extra) v->pipelines[i] = v->pipelines[(unsigned)Helper::Export];
-        else if (pass == Helper::CutCopyExtra) v->pipelines[i] = v->pipelines[(unsigned)Helper::CutCopy];
+        else if (pass == Helper::CutCopy) {
+            v->pipelines[i] = pipeline(@"anr_cut_copy_16x64");
+            v->tiledCutCopy = v->pipelines[i] != nil;
+            if (!v->tiledCutCopy) v->pipelines[i] = pipeline(names[i]);
+        } else if (pass == Helper::CutCopyExtra) v->pipelines[i] = v->pipelines[(unsigned)Helper::CutCopy];
         else v->pipelines[i] = pipeline(names[i], pass == Helper::Retire ? 1 : pass == Helper::Fit ? 64 : 256);
         if (!v->pipelines[i] && !optional) {
             error = "ANR helper pipeline unavailable: " + std::string(names[i].UTF8String);
@@ -529,14 +545,6 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
             error = "ANR scene-cut buffer allocation failed";
             return {};
         }
-    }
-
-    const MTLPixelFormat colorFmt = internal_color_format(v->runtime->is_v2(), v->runtime->encoding());
-    v->color = tex(v->device, colorFmt, f.uw, f.uh);
-    v->generated = tex(v->device, colorFmt, f.uw, f.uh);
-    if (!v->color || !v->generated) {
-        error = "ANR view allocation failed";
-        return {};
     }
 
     for (auto &slot : v->slots) {
@@ -703,6 +711,7 @@ void encode_helper(View &v, id encoder, bool metal4, Helper pass,
             break;
         case Helper::CutCopy:
         case Helper::CutCopyExtra:
+            if (v.tiledCutCopy) groups.height = (height + 63) / 64;
             texture(1, output);
             texture(2, color);
             buffer(6, slot.completion, kCutOffset);
@@ -905,7 +914,9 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         const auto now = std::chrono::steady_clock::now();
         prune_stale_extras_locked(state, now);
 
-        if (!v.acquire()) {
+        const bool isV2 = v.runtime->is_v2();
+        const bool want3x = (selMode == 2) && isV2;
+        if (!v.acquire(want3x)) {
             v.history = false;
             return reject("ANR: all frame slots busy; keeping MetalFX");
         }
@@ -913,8 +924,6 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         harvest_cuts(v);
         v.runtime->set_frame_slot(v.activeSlot);
 
-        const bool isV2 = v.runtime->is_v2();
-        const bool want3x = (selMode == 2) && isV2;
         status.multiplier = want3x ? 3u : 2u;
         status.mppActive = v.runtime->mpp_active() ? 1 : 0;
         snprintf(status.release, sizeof status.release, "%s", v.runtime->release_name().c_str());
@@ -945,8 +954,8 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             v.swapPending = false;
         }
 
-        // Lazy-allocate per-slot extraOutput texture when 3x mode is active.
-        if (want3x && !slot.extraOutput) {
+        // Priming encodes the pair only, without interpolation or presentation.
+        if (want3x && !priming && !slot.extraOutput) {
             slot.extraOutput = tex(v.device, output.pixelFormat, f.uw, f.uh, MTLTextureUsageRenderTarget);
             if (!slot.extraOutput) {
                 return reject("ANR: 3x extra output texture allocation failed");
@@ -980,6 +989,17 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             && v.pipelines[(unsigned)Helper::CutCopy] != nil;
         const bool directTarget = directExport || directCutExport;
         if (!directExport && color == output) return reject("ANR: scene aliases export target");
+
+        // Native input and output are independent. Keep any conversion textures
+        // once allocated so switching HUD modes does not churn GPU allocations.
+        if (!directColor && !v.color) {
+            v.color = tex(device, internal_color_format(isV2, v.runtime->encoding()), f.uw, f.uh);
+            if (!v.color) return reject("ANR: color conversion allocation failed");
+        }
+        if (!priming && !directTarget && !v.generated) {
+            v.generated = tex(device, internal_color_format(isV2, v.runtime->encoding()), f.uw, f.uh);
+            if (!v.generated) return reject("ANR: interpolation target allocation failed");
+        }
         if (importDM) {
             const unsigned dw = renderDm ? f.rw : f.uw;
             const unsigned dh = renderDm ? f.rh : f.uh;
@@ -1194,7 +1214,12 @@ int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outS
             // Hand over t = 2/3 texture to insert immediately after, then wait for OutputReal.
             if (outExtraTexture) *outExtraTexture = (__bridge_retained void *)it->texture;
             if (outStepSeconds) *outStepSeconds = it->stepSeconds;
-            if (outTicket) *outTicket = it->ticket;
+            if (outTicket) {
+                *outTicket = it->ticket;
+                // The presenter now owns this ticket. Dropping the remaining
+                // pacing event must not free a texture still being sampled.
+                it->ticket = 0;
+            }
             it->texture = nil;
             it->phase = PresentPhase::WaitingReal;
             return 1;

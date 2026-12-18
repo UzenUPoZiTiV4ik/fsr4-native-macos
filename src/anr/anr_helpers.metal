@@ -358,16 +358,37 @@ kernel void anr_export(constant AnrConvert &p [[buffer(0)]], device const uint *
     output.write(float4(rgb, 1), pos + uint2(p.outputX, p.outputY));
 }
 
-// Fast scene-cut-only fixup for direct-to-output native export: exits on line 1 on non-cut frames.
+inline void copy_cut_pixel(constant AnrConvert &p, texture2d<float, access::write> output,
+                           texture2d<float, access::read> color, uint2 pos) {
+    float3 rgb = clean_rgb(color, pos, p);
+    if (p.qMax > 0.f) rgb = round(saturate(rgb) * p.qMax) / p.qMax;
+    if (p.outputSrgb && (p.encoding & 3u) == 1u) rgb = srgb_decode(rgb);
+    output.write(float4(rgb, 1), pos + uint2(p.outputX, p.outputY));
+}
+
+// A running v5.0 hook can still load this library after an update.
 kernel void anr_cut_copy(constant AnrConvert &p [[buffer(0)]], device const uint &cut [[buffer(6)]],
                          texture2d<float, access::write> output [[texture(1)]],
                          texture2d<float, access::read> color [[texture(2)]],
                          uint2 pos [[thread_position_in_grid]]) {
     if (!cut || any(pos >= uint2(p.width, p.height))) return;
-    float3 rgb = clean_rgb(color, pos, p);
-    if (p.qMax > 0.f) rgb = round(saturate(rgb) * p.qMax) / p.qMax;
-    if (p.outputSrgb && (p.encoding & 3u) == 1u) rgb = srgb_decode(rgb);
-    output.write(float4(rgb, 1), pos + uint2(p.outputX, p.outputY));
+    copy_cut_pixel(p, output, color, pos);
+}
+
+// A 16x16 group covers 16x64 pixels. Most frames only read the cut flag.
+kernel void anr_cut_copy_16x64(constant AnrConvert &p [[buffer(0)]], device const uint &cut [[buffer(6)]],
+                               texture2d<float, access::write> output [[texture(1)]],
+                               texture2d<float, access::read> color [[texture(2)]],
+                               uint2 tile [[threadgroup_position_in_grid]],
+                               uint2 local [[thread_position_in_threadgroup]]) {
+    if (!cut) return;
+    const uint2 origin = tile * uint2(16, 64) + local;
+    if (origin.x >= p.width) return;
+    for (uint row = 0; row < 64; row += 16) {
+        const uint2 pos = origin + uint2(0, row);
+        if (pos.y >= p.height) break;
+        copy_cut_pixel(p, output, color, pos);
+    }
 }
 kernel void anr_retire(device atomic_uint *done [[buffer(0)]]) {
     atomic_store_explicit(done,1u,memory_order_relaxed);

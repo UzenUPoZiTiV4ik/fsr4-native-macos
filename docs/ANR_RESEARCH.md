@@ -167,12 +167,18 @@ Verified on Apple M5 (`v4.5`): **6/6 PASS** - Portable **87.90 / 89.81 / 89.69 d
 - Grouped compute encoders reduce encoder creation and global barrier cost;
   memory barriers preserve pass ordering. Set `FSR4_ANR_COALESCED=0` for
   the separate-encoder A/B route.
-- Only 2x phase pipelines and tables are loaded in the game bridge.
+- V.B20 keeps the 2x and 3x phase pipelines ready for live switching. The
+  legacy V.B14 runtime loads only the 2x phase.
 - Identical pipelines are cached by shader hash, entry point and GPU device.
   Model/history state is never shared between scalers.
-- Four independent CPU-write slots retain constants, resource tables,
-  textures and fences until their GPU completion. The shared neural state
-  is ordered on the caller's queue; no CPU wait is added to the game.
+- Eight independent slots retain constants, resource tables, textures and
+  fences until GPU completion. In 3x, prefer a completed slot with an existing
+  extra output. After handoff, only the presenter releases its ticket. Clearing
+  a pacing event cannot make an in-flight output available for reuse.
+- Allocate input conversion and generated-frame scratch textures independently
+  on first use. Keep them for subsequent HUD or format transitions. Native
+  direct output uses a 16x64 scene-cut repair tile with a 16x16 fallback for
+  older helper libraries. Both dispatches copy the same pixels on a cut.
 - Previous/current buffers and recurrent histories switch via CPU bindings,
   without full-frame copies.
 - GPU-ordered history clearing makes resets safe with queued work.
@@ -216,18 +222,57 @@ Verified on Apple M5 (`v4.5`): **6/6 PASS** - Portable **87.90 / 89.81 / 89.69 d
   Mach timebase (~41.667 ns on M5). Standalone GPU durations are **not game FPS
   or a guaranteed ceiling**; thermal state and GPU clocks vary under load.
 
+### M5 allocation and frame comparison against v5.0
+
+We ran the same sequential benchmark against v5.0 (`9fc0f16`) and the
+updated bridge on battery at 1920x1080, using V.B20 and classic Metal. Each
+number is the median of four runs per build, interleaved ABBA then BAAB.
+The memory columns measure the change in Metal device allocations during
+this test. GPU time covers the entire generation command buffer.
+
+| Mode | v5.0 MiB | Updated MiB | Saved MiB | v5.0 GPU ms | Updated GPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2x PQ10 | 120.31 | 104.12 | 16.19 | 3.071 | 3.115 |
+| 3x PQ10 | 185.06 | 112.22 | 72.84 | 4.678 | 4.672 |
+| 3x linear HDR | 287.72 | 143.16 | 144.56 | 5.245 | 5.368 |
+
+Both 3x cases used one extra output instead of eight when the presenter
+released each frame immediately. A game that keeps several frames in flight
+will save less. GPU time varied across runs with no consistent overall gain.
+In isolation the 1080p cut-copy pass went from 17.9 to 5.0 microseconds on
+ordinary frames and from 79.2 to 84.7 microseconds on an actual cut.
+
+For a separate quality check we compared SHA-256 hashes of the full PQ10
+readbacks from the synthetic motion test against v5.0, including the second
+3x output. All 100 frames matched, with 20 in 2x and 30 in 3x per Metal API
+(Metal 3 and 4). This covers stationary and moving patterns with full and
+reduced resolution depth and motion. It does not establish identical results
+for arbitrary gameplay, HDR or display pacing.
+
 ## Test the real MetalFX seam
 
 ```sh
-make test-anr-live ANR_RUNTIME="$PWD/build/anr_runtime/1920x1080"
+runtime="$PWD/build/anr_runtime_v20"
+make test-anr-live test-anr-motion test-anr-ui ANR_RUNTIME="$runtime"
+build/anr_tools/anr_live_test "$PWD" "$runtime" classic --bench-cpu
+build/anr_tools/anr_live_test "$PWD" "$runtime" classic --bench-3x
+ANR_TEST_HDR=1 build/anr_tools/anr_live_test "$PWD" "$runtime" classic --bench-3x
 make test-anr-input
-python3 -m unittest discover -s tests -p 'test_anr.py'
+python3 -m unittest discover -s tests/anr -p 'test_*.py'
 ```
 
-The live test creates real MetalFX interpolators, not fake Objective-C classes.
-It verifies first-frame priming, replacement, disable/resume, three queued
-frames and a stationary generated image. Classic Metal and Metal 4 both gave
-about 0.022 RGB10 code steps of average stationary-image error. The HDR
+The benchmarks use 8 warmups and 96 measured frames on classic Metal. They
+wait for each frame, measure encode CPU time separately from command-buffer
+GPU time and report the change in device allocations since before priming.
+The 3x benchmark releases each extra output without waiting for a display.
+It measures the minimum pool size. Games with multiple frames in flight or
+HUD conversion can use more memory. The normal live test also holds one
+presentation ticket through a queue reset and ten subsequent frames.
+
+The live test creates real MetalFX interpolators and verifies first-frame
+priming, replacement, disable/resume, queued frames and a stationary image.
+Earlier runs on classic Metal and Metal 4 both gave about 0.022 RGB10 code
+steps of average stationary-image error. The HDR
 conversion route also passed, at about 1.22 normalized RGB10 steps average
 error on the synthetic linear float scene. That quantization/conversion
 error is not an HDR visual-quality guarantee for games. A source frame
@@ -416,7 +461,7 @@ motion settings. Native static evidence is retained locally in
   convention. GPU scene-cut detection (`fsr4_anr_scene_cuts()`) and >500 ms frame
   gaps re-prime history cleanly rather than blending across cuts/menus. Camera
   matrices are not fabricated: the model's explicit no-matrix path is selected.
-- Four slots are bounded. If the game queues more uncompleted frames, it falls
+- If all eight slots are still in use, the game falls
   back and primes the next accepted history instead of overwriting GPU input.
 - Submission order must be one ordered queue per interpolator. This is the
   MetalFX contract used by the tested seam; arbitrary cross-queue use is not

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #include <thread>
@@ -22,7 +23,8 @@ static id<MTLTexture> texture(id<MTLDevice> device,unsigned w,unsigned h,MTLPixe
     return [device newTextureWithDescriptor:d];
 }
 int main(int argc,char **argv){@autoreleasepool{try{
-    need(argc>=3,"usage: anr_live_test <root> <runtime> [metal4|classic] [--bench-cpu]");
+    need(argc>=3,"usage: anr_live_test <root> <runtime> [metal4|classic] [--bench-cpu|--bench-3x]");
+    const bool bench3x = argc == 5 && !strcmp(argv[4], "--bench-3x");
     setenv("FSR4_ROOT",argv[1],1);setenv("FSR4_ANR_RUNTIME",argv[2],1);setenv("FSR4_FG","anr",1);
     setenv("FSR4_ANR_STATUS_DISABLED","1",1);setenv("FSR4_FG_SETTINGS","none",1);
     const bool metal4=argc>3&&!strcmp(argv[3],"metal4");
@@ -84,14 +86,34 @@ int main(int argc,char **argv){@autoreleasepool{try{
         else{auto cb=[q commandBuffer];[(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:cb];[cb commit];[cb waitUntilCompleted];
             need(cb.status==MTLCommandBufferStatusCompleted,"Metal3 GPU failure");}
     };
+    const auto allocatedBefore = device.currentAllocatedSize;
     encode();Fsr4AnrStatus s={};fsr4_anr_get_status(&s);need(s.primed==1,"ANR did not prime actual FG hook");
     base.shouldResetHistory=NO;encode();fsr4_anr_get_status(&s);need(s.generated==1&&s.active,"ANR did not replace actual FG hook");
     if (isV2 && testSrgbView) need(!strcmp(s.encodingName, "srgb8"), "sRGB view selected an HDR network");
-    if (argc == 5 && !strcmp(argv[4], "--bench-cpu")) {
+    // Exercise the same handoff as a presenter while controlling when the
+    // extra texture becomes available again. No drawable or display wait.
+    auto takeExtra = [&](uint64_t &ticket) {
+        void *raw = nullptr;
+        const int eventKind = fsr4_anr_on_present_event((__bridge void *)device, &raw, nullptr, &ticket);
+        need(eventKind == 1 && raw && ticket, "missing extra frame or ticket");
+        return (__bridge_transfer id<MTLTexture>)raw;
+    };
+    auto finishReal = [&] {
+        const int eventKind = fsr4_anr_on_present_event((__bridge void *)device, nullptr, nullptr, nullptr);
+        need(eventKind == 2, "missing real-frame pacing event");
+    };
+    if (bench3x || (argc == 5 && !strcmp(argv[4], "--bench-cpu"))) {
         need(!metal4, "CPU benchmark uses the classic MetalFX command encoder");
+        if (bench3x) {
+            need(isV2, "3x benchmark requires V.B20");
+            setenv("FSR4_FG", "anr3x", 1);
+            fsr4_anr_refresh_settings();
+            need(fsr4_anr_selected_mode() == 2, "cannot select ANR 3x");
+        }
+        std::set<uint64_t> extraTextures;
         constexpr unsigned warmups = 8;
         constexpr unsigned samples = 96;
-        std::vector<double> cpuMs;
+        std::vector<double> cpuMs, gpuMs;
         for (unsigned i = 0; i < warmups + samples; ++i) { @autoreleasepool {
             auto command = [q commandBuffer];
             const auto start = std::chrono::steady_clock::now();
@@ -100,14 +122,29 @@ int main(int argc,char **argv){@autoreleasepool{try{
             [command commit];
             [command waitUntilCompleted];
             need(command.status == MTLCommandBufferStatusCompleted, "benchmark GPU failure");
-            if (i >= warmups) cpuMs.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+            if (bench3x) {
+                uint64_t ticket = 0;
+                auto extra = takeExtra(ticket);
+                extraTextures.insert(extra.gpuResourceID._impl);
+                finishReal();
+                fsr4_anr_release_extra_ticket(ticket, 0);
+            }
+            if (i >= warmups) {
+                cpuMs.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+                gpuMs.push_back((command.GPUEndTime - command.GPUStartTime) * 1000.0);
+            }
         }}
         fsr4_anr_get_status(&s);
         need(s.active && s.generated == 1 + warmups + samples, "benchmark hit a fallback or re-primed");
         std::sort(cpuMs.begin(), cpuMs.end());
         const double median = (cpuMs[samples / 2 - 1] + cpuMs[samples / 2]) * 0.5;
+        std::sort(gpuMs.begin(), gpuMs.end());
+        const double gpuMedian = (gpuMs[samples / 2 - 1] + gpuMs[samples / 2]) * 0.5;
+        const double allocatedMiB = (double(device.currentAllocatedSize) - allocatedBefore) / (1024 * 1024);
         std::printf("ANR live CPU encode: %.6f ms median (%u frames, %ux%u, %s)\n",
                     median, samples, w, h, device.name.UTF8String);
+        std::printf("ANR %ux sequential: GPU %.6f ms, device allocation delta %.2f MiB, %zu extra textures\n",
+                    s.multiplier, gpuMedian, allocatedMiB, extraTextures.size());
         return 0;
     }
     const uint64_t beforeNative=s.encodes;
@@ -245,6 +282,24 @@ int main(int argc,char **argv){@autoreleasepool{try{
         // The 650 ms timer sleep exceeds the 500 ms temporal-gap threshold, so the
         // first frame after pausing safely primes history before 3x generation begins.
         encode();
+        // Hold a presentation ticket across a pacing-queue reset. Neither
+        // completion of the producer nor dropping the pacing event frees it.
+        encode();
+        uint64_t heldTicket = 0;
+        auto held = takeExtra(heldTicket);
+        fsr4_anr_mode_changed(2);
+        id<MTLTexture> reusable = nil;
+        for (unsigned i = 0; i < 10; ++i) {
+            encode();
+            uint64_t ticket = 0;
+            auto extra = takeExtra(ticket);
+            need(extra != held, "reused a frame still held by the presenter");
+            need(!reusable || reusable == extra, "allocated instead of reusing a completed extra frame");
+            reusable = extra;
+            finishReal();
+            fsr4_anr_release_extra_ticket(ticket, 0);
+        }
+        fsr4_anr_release_extra_ticket(heldTicket, 0);
         CAMetalLayer *layer=[CAMetalLayer layer];
         layer.device=device;layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
         layer.drawableSize=CGSizeMake(w,h);layer.maximumDrawableCount=3;
