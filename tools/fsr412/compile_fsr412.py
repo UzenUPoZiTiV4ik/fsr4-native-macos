@@ -62,7 +62,7 @@ def source_for(row):
     return p
 
 
-def support_bundle(root, builddir, colorspace, auto_exposure):
+def support_bundle(root, builddir, colorspace, auto_exposure, source_only=False):
     # AE/RCAS have no Lite neural coefficients. Use the matching color space
     # and the split exposure ABI; a clean build can compile these three alone.
     names = ("ae", "ae_finalize", "rcas")
@@ -71,7 +71,9 @@ def support_bundle(root, builddir, colorspace, auto_exposure):
             manifest = json.loads(path.read_text())
             if manifest.get("colorspace") != colorspace or manifest.get("auto_exposure") != auto_exposure or manifest.get("auto_exposure_dispatches") != 2:
                 continue
-            if all(name in manifest["kernels"] and (path.parent / manifest["kernels"][name]["library"]).is_file() for name in names):
+            suffix = ".metal" if source_only else ".metallib"
+            libraries = [path.parent / manifest["kernels"][name]["library"] for name in names]
+            if all(file.suffix == suffix and file.is_file() for file in libraries):
                 return path.parent, manifest
         except (OSError, ValueError, KeyError):
             continue
@@ -79,6 +81,8 @@ def support_bundle(root, builddir, colorspace, auto_exposure):
                "--builddir", builddir, "--res", "1080", "--colorspace", str(colorspace),
                "--auto-exposure",str(auto_exposure),
                "--optimize", "1", "--profile", "exact-fast", "--only", *names]
+    if source_only:
+        command.append("--source-only")
     result = json.loads(run(command))
     path = Path(result["dir"]) / "bindings.json"
     return path.parent, json.loads(path.read_text())
@@ -159,18 +163,25 @@ def signed_square(text: str) -> str:
     return "".join(result)
 
 
-def compile_source(text: str, out: Path):
+def compile_source(text: str, out: Path, source_only=False):
     generated = out.with_suffix(".metal")
     generated.write_text(text)
+    return generated, stage_library(out, source_only)
+
+
+def stage_library(out, source_only, std="macos-metal2.3"):
+    source = out.with_suffix(".metal")
+    if source_only:
+        return source
     air = out.with_suffix(".air")
     lib = out.with_suffix(".metallib")
-    run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", generated, "-o", air])
+    run(["xcrun", "metal", "-std=" + std, "-O3", "-c", source, "-o", air])
     run(["xcrun", "metallib", air, "-o", lib])
-    return generated, lib
+    return lib
 
 
 def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier: int = 1080, prepared=False, stage="", pixel_fix=False,
-                  lossy=False, low_res_mv=True, depth_inverted=False, initializer=None, base_initializer=None, receipt=None, new_look=False):
+                  lossy=False, low_res_mv=True, depth_inverted=False, initializer=None, base_initializer=None, receipt=None, new_look=False, source_only=False):
     text = src.read_text()
     is_post = stage in ("post", "post_full", "post_reuse")
     if external:
@@ -214,7 +225,7 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
         variants[stage + "_direct"] = direct_color_tile(tiled, formula)
     if prepared and stage == "pre":
         text = pre_quad_routing(text)
-    generated, lib = compile_source(text, out)
+    generated, lib = compile_source(text, out, source_only)
     return generated, lib, variants
 
 
@@ -242,6 +253,7 @@ def main():
     ap.add_argument("--ultra-performance",type=int,choices=(0,1),default=0); ap.add_argument("--external-post-cnb",type=int,choices=(0,1),default=0)
     ap.add_argument("--pixelization-fix","--hair-fix",dest="pixelization_fix",type=int,choices=(0,1),default=0)
     ap.add_argument("--lossy",type=int,choices=(0,1),default=0)
+    ap.add_argument("--source-only", action="store_true")
     ap.add_argument("--new-look",type=int,choices=(0,1),default=0)
     ap.add_argument("--neural-tile-size",type=int,choices=(0,128,256,512,1024,2048),default=0)
     a=ap.parse_args(); root=Path(a.root).resolve(); bdir=Path(a.builddir).resolve()
@@ -274,7 +286,7 @@ def main():
     opts={"di":a.depth_inverted,"lm":a.low_res_mv,"jm":a.jittered_mv,"cs":a.colorspace,"ae":a.auto_exposure,"up":a.ultra_performance}
     order=["pre","pad0","pass1","pad1","pad1b","pass2","pad2","pass3","pad3","post"]
     selected={stage:pick(rows,stage,a.res,opts) for stage in order}
-    support_dir,support_manifest=support_bundle(root,bdir,a.colorspace,a.auto_exposure)
+    support_dir,support_manifest=support_bundle(root,bdir,a.colorspace,a.auto_exposure,a.source_only)
     digest=hashlib.sha256(json.dumps(vars(a),sort_keys=True).encode())
     extra=[init,Path(__file__).with_name("model_data.py"),Path(__file__).with_name("pre_opt.py")]
     if a.lossy:extra += [Path(__file__).with_name("lossy_shaders.py"),Path(__file__).with_name("lossy_weights.py"),
@@ -284,7 +296,7 @@ def main():
                  *[source_for(row) for row in selected.values()],
                  *[support_dir/support_manifest["kernels"][s]["library"] for s in ("ae","ae_finalize","rcas")]]:
         digest.update(path.read_bytes())
-    digest.update(run(["xcrun","metal","--version"]))
+    digest.update(b"runtime-msl" if a.source_only else run(["xcrun","metal","--version"]))
     fingerprint=digest.hexdigest()
     manifest_path=out/"bindings.json"
     if manifest_path.exists():
@@ -300,7 +312,7 @@ def main():
         src=source_for(row); base=out/stage
         generated,lib,variants=compile_metal(src,base,row["entry"],stage=="post" and bool(a.external_post_cnb),a.res,prepared,stage,bool(a.pixelization_fix),
             lossy=lossy_active,low_res_mv=a.low_res_mv,depth_inverted=a.depth_inverted,
-            initializer=initializer if trained else None,base_initializer=base_initializer,receipt=receipt,new_look=bool(a.new_look))
+            initializer=initializer if trained else None,base_initializer=base_initializer,receipt=receipt,new_look=bool(a.new_look), source_only=a.source_only)
         entry="fsr412_"+row["entry"]
         bufs,tex,sam=reflect_bindings(generated.read_text(),entry)
         info={"stage":stage,"entry":entry,"library":lib.name,"wgsize":row.get("wgsize",[256,1,1]),"buffers":bufs,"textures":tex,"samplers":sam,"source_sha256":row["sha256"]}
@@ -313,7 +325,7 @@ def main():
         for name, source in variants.items():
             if a.lossy:
                 continue
-            _, library = compile_source(source, out / name)
+            _, library = compile_source(source, out / name, a.source_only)
             buffers, textures, samplers = reflect_bindings(source, entry)
             side = {"pre_direct": PRE_TILE_SIDE, "post_direct": POST_TILE_SIDE}.get(name, 0)
             kernels[name] = dict(info, stage=name, library=library.name, tile_side=side,
@@ -321,14 +333,14 @@ def main():
         if stage == "post" and prepared:
             # Same POST with its colour taps read from a threadgroup tile;
             # the host selects it when the tile covers every tap.
-            compile_source(post_color_tile(generated.read_text()), out / "post_tile")
-            kernels["post_tile"] = dict(info, stage="post_tile", library="post_tile.metallib", tile_side=POST_TILE_SIDE)
+            _, library = compile_source(post_color_tile(generated.read_text()), out / "post_tile", a.source_only)
+            kernels["post_tile"] = dict(info, stage="post_tile", library=library.name, tile_side=POST_TILE_SIDE)
     if lossy_active:
         row = selected["pre"]
         base = out / "pre_reuse"
         generated, lib, _ = compile_metal(
             source_for(row), base, row["entry"], False, a.res, prepared, "pre_reuse", False,
-            lossy=True, low_res_mv=a.low_res_mv, depth_inverted=a.depth_inverted, new_look=bool(a.new_look),
+            lossy=True, low_res_mv=a.low_res_mv, depth_inverted=a.depth_inverted, new_look=bool(a.new_look), source_only=a.source_only,
         )
         entry = "fsr412_" + row["entry"]
         buffers, textures, samplers = reflect_bindings(generated.read_text(), entry)
@@ -348,7 +360,7 @@ def main():
             spec_gen, spec_lib, _ = compile_metal(
                 source_for(post_row), spec_base, post_row["entry"], bool(a.external_post_cnb), a.res, prepared, spec_stage, False,
                 lossy=True, low_res_mv=a.low_res_mv, depth_inverted=a.depth_inverted,
-                initializer=initializer if trained else None, base_initializer=base_initializer, receipt=receipt, new_look=bool(a.new_look),
+                initializer=initializer if trained else None, base_initializer=base_initializer, receipt=receipt, new_look=bool(a.new_look), source_only=a.source_only,
             )
             spec_entry = "fsr412_" + post_row["entry"]
             sb, st, ss = reflect_bindings(spec_gen.read_text(), spec_entry)
@@ -367,16 +379,14 @@ def main():
             kernels[spec_stage] = spec_info
             if prepared:
                 tiled_stage = spec_stage + "_tile"
-                compile_source(post_color_tile(spec_gen.read_text()), out / tiled_stage)
-                kernels[tiled_stage] = dict(spec_info, stage=tiled_stage, library=tiled_stage + ".metallib", tile_side=POST_TILE_SIDE)
+                _, library = compile_source(post_color_tile(spec_gen.read_text()), out / tiled_stage, a.source_only)
+                kernels[tiled_stage] = dict(spec_info, stage=tiled_stage, library=library.name, tile_side=POST_TILE_SIDE)
     if prepared:
         for stage in ("pre", "pre_reuse"):
             if stage in kernels:
-                register_pre_tile(kernels, out, stage, compile_source)
+                register_pre_tile(kernels, out, stage, lambda text, path: compile_source(text, path, a.source_only))
         base=out/"prepare_color"
-        run(["xcrun","metal","-std=macos-metal2.3","-O3","-c",base.with_suffix(".metal"),"-o",base.with_suffix(".air")])
-        run(["xcrun","metallib",base.with_suffix(".air"),"-o",base.with_suffix(".metallib")])
-        kernels["prepare_color"]={"stage":"prepare_color","entry":"fsr412_prepare_color","library":"prepare_color.metallib",
+        kernels["prepare_color"]={"stage":"prepare_color","entry":"fsr412_prepare_color","library":stage_library(base,a.source_only).name,
             "wgsize":[16,16,1],"buffers":[[0,"MLSR_Optimized_Constants"]],"textures":[[0,"r_input_color"],[1,"r_auto_exposure_texture"],[2,"rw_prepared_color"]],"samplers":[]}
     for name in ("ae","ae_finalize","rcas"):
         entry=support_manifest["kernels"][name]

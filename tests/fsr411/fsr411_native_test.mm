@@ -178,6 +178,29 @@ static bool check_winograd_raw(id<MTLDevice> device, id<MTLCommandQueue> queue,
     return true;
 }
 
+// The app compiles this shader on the device. Offline toolchains can
+// choose a different register layout, so exercise both compilers separately.
+static id<MTLLibrary> load_mpp_source(id<MTLDevice> device, NSString *path, unsigned tier,
+                                      bool forceFallback, NSError **error) {
+    NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:error];
+    if (!source) return nil;
+    NSString *directory = path.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    NSString *headerPath = [directory stringByAppendingPathComponent:@"fsr411_model.h"];
+    NSString *header = [NSString stringWithContentsOfFile:headerPath encoding:NSUTF8StringEncoding error:error];
+    if (!header) return nil;
+
+    source = [source stringByReplacingOccurrencesOfString:@"#include \"fsr411_model.h\"" withString:header];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion4_0;
+    options.preprocessorMacros = @{
+        @"FSR411_MAXW": @(tier * 8 / 9),
+        @"FSR411_MAXH": @(tier / 2),
+        @"FSR411_SPECIALIZE": @1,
+        @"FSR411_CHAIN_FORCE_FALLBACK": @(forceFallback)
+    };
+    return [device newLibraryWithSource:source options:options error:error];
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc == 4 ? argv[3] : "";
     const bool reference = !std::strcmp(mode, "--reference");
@@ -188,7 +211,7 @@ int main(int argc, char **argv) {
     const bool mppFallback = !std::strcmp(mode, "--mpp-fallback");
     const bool mppFast = !std::strcmp(mode, "--mpp-fast") || mppFallback;
     const bool specialized = !std::strcmp(mode, "--specialized") || !std::strcmp(mode, "--simd-specialized") || winograd || compactDs || mppFast;
-    if (argc != 3 && !reference && !specialized && !simd) { std::fprintf(stderr, "Usage: %s <metallib> <native-dir> [--reference|--specialized|--mpp-fast|--mpp-fallback|--simd|--simd-specialized|--simd-winograd|--simd-compact-ds]\n", argv[0]); return 2; }
+    if (argc != 3 && !reference && !specialized && !simd) { std::fprintf(stderr, "Usage: %s <metallib|mpp.metal> <native-dir> [--reference|--specialized|--mpp-fast|--mpp-fallback|--simd|--simd-specialized|--simd-winograd|--simd-compact-ds]\n", argv[0]); return 2; }
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device || (!reference && !simd && ![device supportsFamily:MTLGPUFamilyApple10])
@@ -197,14 +220,23 @@ int main(int argc, char **argv) {
             return 2;
         }
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
-        if (!library) { std::fprintf(stderr, "Metal load failed: %s\n", error.description.UTF8String); return 1; }
         const std::string directory = argv[2];
         const auto weight_bytes = read_file((directory + "/fsr411_native_weights.bin").c_str());
         const auto parameter_bytes = read_file((directory + "/fsr411_native_params.bin").c_str());
         NSData *json = [NSData dataWithContentsOfFile:@((directory + "/fsr411_native_manifest.json").c_str())];
         NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:json options:0 error:&error];
         if (!manifest || [manifest[@"parameter_size"] unsignedIntValue] != sizeof(fsr411::PassParams)) return 1;
+        NSString *libraryPath = @(argv[1]);
+        id<MTLLibrary> library = nil;
+        if (mppFast && [libraryPath.pathExtension isEqualToString:@"metal"]) {
+            library = load_mpp_source(device, libraryPath, [manifest[@"tier"] unsignedIntValue], mppFallback, &error);
+        } else {
+            library = [device newLibraryWithURL:[NSURL fileURLWithPath:libraryPath] error:&error];
+        }
+        if (!library) {
+            std::fprintf(stderr, "Metal load failed: %s\n", error.description.UTF8String);
+            return 1;
+        }
         id<MTLBuffer> weights = [device newBufferWithBytes:weight_bytes.data() length:weight_bytes.size() options:MTLResourceStorageModeShared];
         std::vector<__fp16> half_bytes(weight_bytes.size());
         for (size_t i = 0; i < weight_bytes.size(); ++i) half_bytes[i] = __fp16(signed_byte(weight_bytes[i]));
@@ -261,8 +293,12 @@ int main(int argc, char **argv) {
             if (specialized) {
                 // Build once from the unmodified manifest parameters. Every
                 // case changes dimensions and POST's appended output offset.
+                const bool lite = [manifest[@"profile"] isEqual:@"int8-lite"];
+                const uint32_t fp32 = registerOnly && [manifest[@"model"] isEqual:@"normal"] &&
+                    (lite || [manifest[@"profile"] isEqual:@"exact"]) && ![entry[@"kind"] isEqual:@"ds"]
+                    ? fsr411::prove_fp32_epilogues(weight_bytes.data(), weight_bytes.size(), original, lite) : 0u;
                 const auto metadata = fsr411::specialize_metadata(original,
-                    [entry[@"output_offset_base"] isEqual:@"scratch_append"]);
+                    [entry[@"output_offset_base"] isEqual:@"scratch_append"], fp32);
                 MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
                 [values setConstantValues:metadata.values type:MTLDataTypeUInt4
                                 withRange:NSMakeRange(0, fsr411::kPassSpecializationCount)];

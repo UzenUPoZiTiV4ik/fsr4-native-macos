@@ -154,12 +154,18 @@ test-fsr411-cache-gpu: build/tests/fsr411_cache_fallback_test
 build/tests/fsr411_mpp.metallib: src/fsr41x/shaders/fsr411_mpp.metal src/fsr41x/fsr411_model.h Makefile
 	$(call build_test_metallib,metal4.0)
 
-build/tests/fsr411_mpp_specialized.metallib: src/fsr41x/shaders/fsr411_mpp.metal src/fsr41x/fsr411_model.h Makefile
-	$(call build_test_metallib,metal4.0,-DFSR411_SPECIALIZE=1)
+# These two libraries run locally. Target the host's major OS version so the
+# compiler sees the same MPP layouts as the on-device compiler. Metal 4.0
+# otherwise defaults to macOS 26 even on 27, where the M5 probe can return 0.
+MPP_TEST_MACOS ?= $(shell sw_vers -productVersion | cut -d. -f1).0
+MPP_TEST_FLAGS = -mmacosx-version-min=$(MPP_TEST_MACOS) -DFSR411_SPECIALIZE=1
 
-# M5 always takes the cooperative chains; this library exercises their fallback.
+build/tests/fsr411_mpp_specialized.metallib: src/fsr41x/shaders/fsr411_mpp.metal src/fsr41x/fsr411_model.h Makefile
+	$(call build_test_metallib,metal4.0,$(MPP_TEST_FLAGS))
+
+# Force the fallback with the same target as the fast path.
 build/tests/fsr411_mpp_fallback.metallib: src/fsr41x/shaders/fsr411_mpp.metal src/fsr41x/fsr411_model.h Makefile
-	$(call build_test_metallib,metal4.0,-DFSR411_SPECIALIZE=1 -DFSR411_CHAIN_FORCE_FALLBACK=1)
+	$(call build_test_metallib,metal4.0,$(MPP_TEST_FLAGS) -DFSR411_CHAIN_FORCE_FALLBACK=1)
 
 build/tests/fsr411_reference.metallib: src/fsr41x/shaders/fsr411_reference.metal src/fsr41x/fsr411_model.h Makefile
 	$(call build_test_metallib,metal3.0)
@@ -230,6 +236,10 @@ dist/crossover/fsr411_live_regions_test: tests/fsr411/fsr411_live_regions_test.m
 test-fsr411-live: dist/crossover/fsr411_live_regions_test
 	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp classic switch
 	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp mtl4 switch
+	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp classic fast
+	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp mtl4 fast
+	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp classic fast-rcas
+	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp mtl4 fast-rcas
 
 $(eval $(call compile_mm,build/tests/fsr412_optimization_test,tests/fsr412/fsr412_optimization_test.mm,src/fsr41x/fsr412_runtime.h $(FSR41_RUNTIME_HEADERS),-isysroot $(SDKROOT)))
 
@@ -312,11 +322,19 @@ test-fsr411-simd-quantize: build/tests/fsr411_quantize_test build/tests/fsr411_s
 $(eval $(call compile_mm,build/tests/fsr411_mpp_ab,tools/bench/fsr411_mpp_ab.mm,tools/bench/bench_gpu.h src/fsr41x/fsr412_runtime.h $(FSR41_RUNTIME_HEADERS),-isysroot $(SDKROOT)))
 
 # Isolated GPU parity for all real Normal/Ultra/2160 models. No float network.
+.PHONY: test-fsr411-mpp-runtime
+test-fsr411-mpp-runtime: MPP_FAST_LIBRARY = src/fsr41x/shaders/fsr411_mpp.metal
+test-fsr411-mpp-runtime: MPP_FALLBACK_LIBRARY = src/fsr41x/shaders/fsr411_mpp.metal
+test-fsr411-mpp-runtime: build/tests/fsr411_native_test
+
+test-fsr411-mpp-fast: MPP_FAST_LIBRARY = build/tests/fsr411_mpp_specialized.metallib
+test-fsr411-mpp-fast: MPP_FALLBACK_LIBRARY = build/tests/fsr411_mpp_fallback.metallib
 test-fsr411-mpp-fast: build/tests/fsr411_native_test build/tests/fsr411_mpp_specialized.metallib build/tests/fsr411_mpp_fallback.metallib
+test-fsr411-mpp-fast test-fsr411-mpp-runtime:
 	@set -e; for dir in fsr412_native_1080 fsr412_native_1080_ultraperformance fsr412_native_2160 fsr411_native_1080 fsr411_native_1080_ultraperformance fsr411_native_2160 fsr411_native_1080_lossy2 fsr411_native_1080_ultraperformance_lossy2 fsr411_native_2160_lossy2; do \
 	  test -f build/$$dir/fsr411_native_manifest.json || { echo "missing build/$$dir; import/generate models first"; exit 1; }; \
-	  build/tests/fsr411_native_test build/tests/fsr411_mpp_specialized.metallib build/$$dir --mpp-fast; \
-	  build/tests/fsr411_native_test build/tests/fsr411_mpp_fallback.metallib build/$$dir --mpp-fallback; \
+	  build/tests/fsr411_native_test $(MPP_FAST_LIBRARY) build/$$dir --mpp-fast; \
+	  build/tests/fsr411_native_test $(MPP_FALLBACK_LIBRARY) build/$$dir --mpp-fallback; \
 	done
 
 bench-fsr-m5: build/tests/fsr411_mpp_ab

@@ -130,6 +130,7 @@ struct FrameConstants {
     uint32_t width, height, reset, width_lr;
     uint32_t height_lr; float preExposure, previousPreExposure; uint32_t rcas;
     float sharpness, pad;
+    uint32_t outputOrigin[2], outputExtent[2];
 };
 struct SpdConstants {
     uint32_t mips, groups, offset[2];
@@ -143,7 +144,7 @@ struct LiteLossyConstants { uint32_t flags, tileSize, phase, reserved; };
 using NeuralTileConstants = fsr412_tiling::Control;
 struct RegionConstants { uint32_t source[4], destination[4]; };
 struct TensorSizes { uint32_t v[17][4]; };
-static_assert(sizeof(FrameConstants) == 104 && sizeof(SpdConstants) == 40,
+static_assert(offsetof(FrameConstants, outputOrigin) == 104 && sizeof(FrameConstants) == 120 && sizeof(SpdConstants) == 40,
               "FSR 4.1.1 frame constant ABI");
 static_assert(sizeof(TensorSizes) == 272 && sizeof(RcasConstants) == 32,
               "FSR 4.1.1 tensor/RCAS ABI");
@@ -188,9 +189,10 @@ inline bool shader_bundle_files_ready(const std::string &directory) {
         return [attributes[NSFileType] isEqual:NSFileTypeRegular] &&
             [attributes[NSFileSize] unsignedLongLongValue]>0 && [files isReadableFileAtPath:path];
     };
-    // Inspect every entry: the loader also loads optional helpers. Requiring
-    // generated pass files permits its fallback when a native pass is absent.
+    // Requiring generated pass files permits fallback when a native pass is
+    // absent. POST MPP has its own fallback to the required standard POST.
     for(NSString *name in entries) {
+        if ([name isEqualToString:@"post_mpp"]) continue;
         NSDictionary *entry=entries[name];
         if(![entry isKindOfClass:[NSDictionary class]] || !readyFile(entry[@"library"]) ||
            ![entry[@"entry"] isKindOfClass:[NSString class]] || ![entry[@"entry"] length]) return false;
@@ -287,6 +289,7 @@ struct NativePass {
     unsigned tileX = 1, tileY = 1, threads = 128, offset = 0;
     bool inputDispatch = false, hasSkip = false;
     bool winograd = false;
+    uint32_t fp32Epilogues = 0;
 };
 struct Session {
     std::string key;
@@ -389,6 +392,7 @@ class Runtime {
 public:
     Runtime(id<MTLDevice> dev, const std::string &root, const std::string &buildDir)
         : device_(dev), root_(root), buildDir_(buildDir),
+          sourceBundle_([NSFileManager.defaultManager fileExistsAtPath:ns(buildDir+"/runtime-msl-v1")]),
           supportsApple10_(dev && [dev supportsFamily:static_cast<MTLGPUFamily>(1010)]) {}
 
     bool copy_output(id cb, View &lifetime, id<MTLTexture> source, Fsr4InputRect sourceRect,
@@ -454,7 +458,13 @@ public:
                 netOpts.ultraPerformance = rgGeom.ultraPerformance;
             }
         }
-        const Options &options = requested.reducedGrid.enabled ? netOpts : requested;
+        // A distributed MSL bundle is read-only. Never spawn build tools in
+        // the host game, even if a requested shader variant is missing.
+        if (sourceBundle_) {
+            if (!requested.reducedGrid.enabled) netOpts = requested;
+            netOpts.allowCompile = false;
+        }
+        const Options &options = (sourceBundle_ || requested.reducedGrid.enabled) ? netOpts : requested;
         const uint32_t netWidth = rgGeom.active ? rgGeom.iw : p.alignedUW;
         const uint32_t netHeight = rgGeom.active ? rgGeom.ih : p.alignedUH;
         const int tier = options.tier ? options.tier : required_tier(netWidth, netHeight);
@@ -485,11 +495,20 @@ public:
         const bool native_or_portable = kind != Kernels::Reference;
         std::string rgVariant;
         id<MTLBuffer> rgHeadsTable = nil;
+        id<MTLComputePipelineState> rgHeadsPipeline = nil;
+        bool rgMppHeads = false;
         if (rgGeom.active) {
             if (!session->native.count(13)) return fail("reduced-grid session lacks native post_cnb (pass 13)");
             if (!ensure_rg_library(error)) return fail(error);
             rgHeadsTable = ensure_rg_heads_table(options.modelLite, rgGeom.ultraPerformance, options.allowCompile, error);
             if (!rgHeadsTable) return fail(error);
+            rgHeadsPipeline = rgHeadsPso_;
+            rgMppHeads = kind==Kernels::Mpp && !rgGeom.ultraPerformance &&
+                mpp_tuning_enabled() && ensure_rg_mpp_heads(rgHeadsTable, options.modelLite);
+            if (rgMppHeads) {
+                rgHeadsPipeline = rgHeadsMppPso_;
+                rgHeadsTable = rgHeadsMppTable_[options.modelLite];
+            }
             rgVariant = session->key + "_rg_" + std::to_string(rgGeom.iw) + "x" + std::to_string(rgGeom.ih)
                 + (p.lowResMV ? "" : "_dmv")
                 + (rgGeom.fastHistory ? "_h10" : "_h16");
@@ -500,20 +519,31 @@ public:
             if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
-        // Full-grid PRE and POST must both fit. RG can drop the FP32 cache
-        // only if its final pass reads the separate RGBA16F color texture.
-        const bool directColor = session->directColorTiles && (rgGeom.active
-            ? rgGeom.usePreTonemapped && session->kernels.count("pre_rg_direct")
-            : lite_pre_tile_fits(*session, p) && lite_post_tile_fits(*session, p));
+        const bool rgPre = session->directColorTiles && rgGeom.active &&
+            rgGeom.usePreTonemapped && session->kernels.count("pre_rg_direct");
+        const bool rcas = options.rcas && options.sharpness > 0;
+        const bool needsOutputCopy = p.copyMask & FSR4_INPUT_COPY_OUTPUT;
+        // Full POST samples input color while writing the destination. Preserve
+        // the copy path when texture views or buffer-backed resources could alias.
+        // Lite post_direct reads uncached color and cannot offset the output.
+        const bool directOutput = !session->modelLite && needsOutputCopy && !rgGeom.active && !rcas &&
+            session->kernels.count("post_direct") && frame.output.pixelFormat == MTLPixelFormatRGBA16Float &&
+            frame.output != frame.color && !frame.output.parentTexture && !frame.color.parentTexture &&
+            !frame.output.buffer;
+        const bool copyOutput = needsOutputCopy && !directOutput;
         bool rgZeroTargets = false;
-        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets,
-                            metal4Buffer, directColor, error)) return fail(error);
+        // Decide once per frame. Either untiled stage and the linear RG
+        // resolve can still need the shared prepared-color texture.
+        const bool inlineColor = session->directColorTiles && !rgGeom.active &&
+            lite_pre_tile_fits(*session, p) && lite_post_tile_fits(*session, p);
+        const bool prepareColor = session->preparedColor && !inlineColor && !rgPre;
+        if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgPre, rgZeroTargets,
+                            metal4Buffer, copyOutput, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
         slot->snapshot = options.snapshot;
         slot->stageProfiler = options.stageProfiler;
-        const bool rcas = options.rcas && options.sharpness > 0;
         const bool lossy = profile_is_lossy(options.profile);
         const bool liteLossy = options.modelLite && options.profile==Profile::Int8LiteLossy;
         const bool exposureStable = p.previousPreExposure>0.f && p.preExposure>=p.previousPreExposure*.8f
@@ -563,7 +593,8 @@ public:
         }
         const bool diagnostic = !options.captureStages.empty() || slot->stageProfiler;
         const bool skipPads = native_or_portable && session->nativeBordersUnused && skipNativePad_ && !diagnostic;
-        fill_constants(*slot, *session, pNet, sizes, !rgGeom.active && rcas, options.sharpness,
+        fill_constants(*slot, *session, pNet, sizes, directOutput ? &p.outputRegion : nullptr,
+                       !rgGeom.active && rcas, options.sharpness,
                        options.pixelFix ? std::clamp(options.pixelFixFloor, 0.f, 1.f) : 0.f);
         const LossyConstants lc={skip?1u:0u,p.alignedUW/4u,p.alignedUH/4u,0};
         put(*slot,kLossy,lc);
@@ -660,7 +691,7 @@ public:
             }
             // prepare_color depends only on color and exposure. With direct
             // color and a stable neutral exposure it can overlap depth/MV copies.
-            const bool needNetPrepare = !rgSkip && session->preparedColor && !directColor;
+            const bool needNetPrepare = !rgSkip && prepareColor;
             const bool earlyPrepare = needNetPrepare && copied && b.color == frame.color &&
                 neutral && !updateExposure && !slot->snapshot && !slot->stageProfiler;
             if (earlyPrepare)
@@ -673,7 +704,7 @@ public:
                 copy(enc,m4,*slot,"snapshotDepth",b.depth,slot->snapshot->depth,renderRegion,0,0,kSnapshot+256,false);
                 copy(enc,m4,*slot,"snapshotMotion",b.motion,slot->snapshot->motion,motionRegion,0,0,kSnapshot+512,false);
             }
-            if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) b.output = view.outputCopy;
+            if (copyOutput) b.output = view.outputCopy;
             if (p.autoExposure) {
                 if(!session->splitAutoExposure) {
                     clear_buffer(enc, m4, *slot, "clearAtomic", view.spdAtomic, 9216);
@@ -757,15 +788,16 @@ public:
                     // kernels (with optional tiled colour taps) while partial
                     // tiled mode stays on the unified POST.
                     std::string stage = name;
-                    if (directColor && name == "pre") {
-                        stage = rgGeom.active ? "pre_rg_direct" : "pre_direct";
-                    } else if (directColor && name == "post") {
-                        stage = "post_direct";
+                    if (inlineColor && (name == "pre" || name == "post")) {
+                        stage += "_direct";
                     } else if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
-                        if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
+                        if (rgPre) stage = "pre_rg_direct";
+                        else if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                     } else if (name == "post") {
+                        if (session->kernels.count("post_mpp")) stage = "post_mpp";
                         const bool tileFits = lite_post_tile_fits(*session, p);
+                        if (directOutput) stage = "post_direct";
                         if (liteLossy && !partial) {
                             const std::string specialized = skip ? "post_reuse" : "post_full";
                             const std::string specializedTile = specialized + "_tile";
@@ -774,6 +806,10 @@ public:
                             else if (tileFits && session->kernels.count("post_tile")) stage = "post_tile";
                         } else if (tileFits && session->kernels.count("post_tile")) {
                             stage = "post_tile";
+                        } else if (stage == "post" && 4u*p.rw <= 3u*p.alignedUW && 4u*p.rh <= 3u*p.alignedUH &&
+                                   session->kernels.count("post_dense")) {
+                            // ceil(16 * inv_scale) + 4 fits on both axes.
+                            stage = "post_dense";
                         }
                     }
                     // Lite pad1 and pad1b clear disjoint planes. Diagnostic
@@ -790,9 +826,9 @@ public:
                     rg_dispatch(enc, m4, *slot, "rg_warp_features", rgWarp, {{slot->constants, kRgWarp}},
                                 {b.motion, b.depth, bNet.recurrent, recCur}, rgGeom.iw, rgGeom.ih, 8);
                 } else {
-                    rg_dispatch(enc, m4, *slot, "rg_heads", rgHeadsPso_,
+                    rg_dispatch(enc, m4, *slot, "rg_heads", rgHeadsPipeline,
                                 {{slot->constants, kRgHeads}, {rgHeadsTable, 0}, {view.scratch, 0}},
-                                {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16);
+                                {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16, rgMppHeads);
                 }
                 auto finalColor = rgGeom.usePreTonemapped
                     ? view.rgPreparedColor
@@ -804,8 +840,11 @@ public:
                 // RCAS removes mu-law after sharpening. Read the actual history RGB.
                 b.rcasInput = histCur;
             }
-            if (rcas) dispatch(enc,m4,*slot,*session,"rcas",MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1),b);
-            if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) {
+            if (rcas) {
+                dispatch(enc,m4,*slot,*session,"rcas",
+                         MTLSizeMake(ceil_div(p.alignedUW,16),ceil_div(p.alignedUH,16),1),b);
+            }
+            if (copyOutput) {
                 const Fsr4InputRect region{0,0,p.uw,p.uh};
                 copy(enc,m4,*slot,"copyOutput",view.outputCopy,frame.output,region,p.outputRegion.x,p.outputRegion.y,9984,false);
             }
@@ -880,12 +919,27 @@ private:
     static_assert(kSnapshot + 768 + sizeof(RegionConstants) < FrameSlot::kDone, "snapshot constant region overflow");
     id<MTLDevice> device_;
     std::string root_, buildDir_;
+#if TARGET_OS_IOS
+    static constexpr const char *shaderPath = "/Shaders/";
+    static constexpr const char *modelHeader = "/Shaders/fsr411_model.h";
+    static constexpr const char *initializerPath = "/Models/";
+    std::string modelDirectory() const { return root_ + "/Models"; }
+#else
+    static constexpr const char *shaderPath = "/src/fsr41x/shaders/";
+    static constexpr const char *modelHeader = "/src/fsr41x/fsr411_model.h";
+    static constexpr const char *initializerPath = "/third_party/fsr411/";
+    const std::string &modelDirectory() const { return buildDir_; }
+#endif
     std::map<std::string,std::unique_ptr<Session>> sessions_;
     std::map<std::string,id<MTLComputePipelineState>> helpers_;
     id<MTLLibrary> rgLib_ = nil;
     id<MTLComputePipelineState> rgPreparePso_ = nil, rgHeadsPso_ = nil, rgMotionDisplayPso_ = nil;
     std::map<uint32_t, id<MTLComputePipelineState>> rgFinalPsos_, rgWarpPsos_;
     id<MTLBuffer> rgHeadsTables_[4] = {};
+    // Normal Full and Lite share a pipeline but have different head weights.
+    id<MTLBuffer> rgHeadsMppTable_[2] = {};
+    id<MTLComputePipelineState> rgHeadsMppPso_ = nil;
+    bool rgHeadsMppAttempted_[2] = {};
     id<MTLSamplerState> sampler_ = nil;
     id<MTLTexture> exposureOne_ = nil;
     // Simd probe result per Runtime (one device): -1 unknown, 0 failed, 1 ok.
@@ -893,6 +947,7 @@ private:
     int mppEnabled_ = -1;
     std::map<std::pair<int,bool>,uint32_t> mppVerified_; // tiled no-compile source may be an older revision
     bool simdFailed_ = false;
+    const bool sourceBundle_;
     bool supportsApple10_ = false;
     static bool enabled_by_default(const char *key) {
         const char *value = std::getenv(key);
@@ -1078,9 +1133,8 @@ private:
             target = texture(format,w,h,MTLStorageModePrivate,untracked);
         return target != nil;
     }
-    bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o,
-                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4,
-                        bool directColor, std::string &error) {
+    bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o, bool prepareColor,
+                        const fsr41x_rg::Geometry &rg, bool rgPre, bool &rgZeroTargets, bool metal4, bool copyOutput, std::string &error) {
         // Only transient targets use explicit Metal 4 ordering. Classic
         // can span encoders (profiling) and depends on automatic tracking.
         // Recreate temporaries on a switch back, preserving temporal state.
@@ -1118,7 +1172,7 @@ private:
         if (rg.active) {
             rgZeroTargets = v.rgIW != rg.iw || v.rgIH != rg.ih || !v.rgRecurrent[0] || !v.rgRecurrent[1] || !v.rgHeads;
             ok &= fit(v.rgHeads, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, false);
-            if (directColor) v.rgPreReproj = nil;
+            if (rgPre) v.rgPreReproj = nil;
             else ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
             if (rg.usePreTonemapped) ok &= fit(v.rgPreparedColor, MTLPixelFormatRGBA16Float, p.rw, p.rh, metal4);
             else v.rgPreparedColor = nil;
@@ -1133,9 +1187,8 @@ private:
                 v.zeroTargets = true;
             ok &= fit(v.recurrent, MTLPixelFormatRGBA8Unorm, p.alignedUW, p.alignedUH, false);
         }
-        if (directColor) {
-            v.preparedColor = nil;
-        } else if (s.preparedColor) {
+        if (!prepareColor) v.preparedColor = nil;
+        else {
             // Lite Lossy's prepared colour is consumed only by its own PRE/
             // POST pair. Half-float storage halves the bandwidth of all three
             // passes; exact Int8Lite keeps float32 for bit-exact parity.
@@ -1180,7 +1233,7 @@ private:
         if (p.copyMask & FSR4_INPUT_COPY_COLOR) ok &= fit(v.colorCopy,MTLPixelFormatRGBA32Float,p.rw,p.rh,metal4);
         if ((p.copyMask & FSR4_INPUT_COPY_DEPTH) || depth_format(f.depth.pixelFormat)) ok &= fit(v.depthCopy,MTLPixelFormatR32Float,p.rw,p.rh,metal4);
         if (p.copyMask & FSR4_INPUT_COPY_MOTION) ok &= fit(v.motionCopy,MTLPixelFormatRG32Float,p.mvW,p.mvH,metal4);
-        if (p.copyMask & FSR4_INPUT_COPY_OUTPUT) ok &= fit(v.outputCopy,MTLPixelFormatRGBA32Float,p.uw,p.uh,metal4);
+        if (copyOutput) ok &= fit(v.outputCopy,MTLPixelFormatRGBA32Float,p.uw,p.uh,metal4);
         if (rg.active) v.rcasTemp = nil;
         else if (o.rcas && o.sharpness > 0) ok &= fit(v.rcasTemp,MTLPixelFormatRGBA16Float,p.alignedUW,p.alignedUH,metal4);
         if (p.autoExposure) {
@@ -1200,7 +1253,7 @@ private:
     bool ensure_helpers(std::string &error) {
         if (!helpers_.empty()) return true;
         NSError *e=nil;
-        NSString *source=[NSString stringWithContentsOfFile:ns(root_+"/src/fsr41x/shaders/fsr411_helpers.metal") encoding:NSUTF8StringEncoding error:&e];
+        NSString *source=[NSString stringWithContentsOfFile:ns(root_+shaderPath+"fsr411_helpers.metal") encoding:NSUTF8StringEncoding error:&e];
         if (!source) { error=metal_error(e); return false; }
         MTLCompileOptions *co=[MTLCompileOptions new]; co.languageVersion=MTLLanguageVersion2_3;
         id<MTLLibrary> lib=[device_ newLibraryWithSource:source options:co error:&e];
@@ -1232,7 +1285,7 @@ private:
     bool ensure_rg_library(std::string &error) {
         if (rgLib_) return true;
         NSError *detail = nil;
-        NSString *path = ns(root_ + "/src/fsr41x/shaders/fsr41x_reduced_grid.metal");
+        NSString *path = ns(root_ + shaderPath + "fsr41x_reduced_grid.metal");
         NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&detail];
         MTLCompileOptions *compile = [MTLCompileOptions new];
         compile.languageVersion = MTLLanguageVersion2_3;
@@ -1254,6 +1307,49 @@ private:
             return false;
         }
         rgLib_ = library;
+        return true;
+    }
+
+    bool ensure_rg_mpp_heads(id<MTLBuffer> stockTable, bool lite) {
+        if (rgHeadsMppAttempted_[lite]) return rgHeadsMppTable_[lite] != nil;
+        rgHeadsMppAttempted_[lite] = true;
+        if (stockTable.length != sizeof(fsr41x_rg::RgHeadsTable) ||
+            device_.maxThreadsPerThreadgroup.width < 256) return false;
+        fsr41x_rg::RgHeadsTable stock;
+        fsr41x_rg::RgHeadsMppTable packed;
+        memcpy(&stock, stockTable.contents, sizeof(stock));
+        if (!fsr41x_rg::pack_mpp_heads(stock, packed)) return false;
+
+        if (!rgHeadsMppPso_ && !create_rg_mpp_pipeline()) return false;
+        rgHeadsMppTable_[lite] = [device_ newBufferWithBytes:&packed length:sizeof(packed)
+                                                       options:MTLResourceStorageModeShared];
+        return rgHeadsMppTable_[lite] != nil;
+    }
+
+    bool create_rg_mpp_pipeline() {
+        NSError *detail = nil;
+        NSString *path = ns(root_ + shaderPath + "fsr41x_rg_heads_mpp.metal");
+        NSString *source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&detail];
+        MTLCompileOptions *compile = [MTLCompileOptions new];
+        compile.languageVersion = MTLLanguageVersion4_0;
+        compile.mathMode = MTLMathModeFast;
+        auto library = source ? [device_ newLibraryWithSource:source options:compile error:&detail] : nil;
+        auto function = [library newFunctionWithName:@"fsr41x_rg_heads_mpp"];
+        id<MTLComputePipelineState> pso = nil;
+        if (function) {
+            auto descriptor = [MTLComputePipelineDescriptor new];
+            descriptor.computeFunction = function;
+            descriptor.maxTotalThreadsPerThreadgroup = 256;
+            descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            pso = [device_ newComputePipelineStateWithDescriptor:descriptor
+                options:MTLPipelineOptionNone reflection:nil error:&detail];
+        }
+        if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 256 ||
+            pso.staticThreadgroupMemoryLength > device_.maxThreadgroupMemoryLength) {
+            fsr4_logf("FSR 4.1.x: using standard Reduced Grid heads (%s)", metal_error(detail).c_str());
+            return false;
+        }
+        rgHeadsMppPso_ = pso;
         return true;
     }
 
@@ -1309,7 +1405,7 @@ private:
         if (table) return table;
         const std::string model = modelLite ? "lite" : "full";
         const std::string preset = ultraPerformance ? "ultraperformance" : "normal";
-        NSString *path = ns(buildDir_ + "/rg_heads_" + model + "_" + preset + ".bin");
+        NSString *path = ns(modelDirectory() + "/rg_heads_" + model + "_" + preset + ".bin");
         if (![NSFileManager.defaultManager fileExistsAtPath:path] && allowCompile) {
             if (!run(@[@"python3", ns(root_ + "/tools/fsr412/rg_heads_weights.py"), @"--model", ns(model),
                        @"--preset", ns(preset), @"--output", path, @"--root", ns(root_)], error)) return nil;
@@ -1324,6 +1420,10 @@ private:
         return table;
     }
     bool run(NSArray<NSString *> *args, std::string &error) {
+#if TARGET_OS_IOS
+        error = "Missing bundled FSR 4 shaders. Offline compilation is unavailable on iOS.";
+        return false;
+#else
         // Keep stderr in a file: waiting with unread pipes can deadlock a cold
         // shader build. The executable and every argument are passed directly.
         NSString *log=[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID].UUIDString stringByAppendingString:@"-fsr411.log"]];
@@ -1346,6 +1446,7 @@ private:
         fsr4_logf("4.1.1 prepare complete cpuMs=%.3f",([NSDate timeIntervalSinceReferenceDate]-started)*1000);
         [[NSFileManager defaultManager] removeItemAtPath:log error:nil];
         return true;
+#endif
     }
     NSDictionary *json(const std::string &path, std::string &error) {
         NSError *e=nil; NSData *data=[NSData dataWithContentsOfFile:ns(path) options:0 error:&e];
@@ -1358,7 +1459,7 @@ private:
         NSError *e=nil;
         id<MTLFunction> fn=nil;
         if (specialize) {
-            const auto metadata=specialize_metadata(pass.parameters,dynamicOffset);
+            const auto metadata=specialize_metadata(pass.parameters,dynamicOffset,pass.fp32Epilogues);
             MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
             [values setConstantValues:metadata.values type:MTLDataTypeUInt4 withRange:NSMakeRange(0,kPassSpecializationCount)];
             fn=[lib newFunctionWithName:ns(name) constantValues:values error:&e];
@@ -1383,7 +1484,7 @@ private:
 
     bool load_native(Session &s, bool compile, Kernels kind, std::string &error) {
         const bool useMpp=kind==Kernels::Mpp, useSimd=kind==Kernels::Simd;
-        const std::string dir=buildDir_+(s.modelLite?"/fsr412_native_":"/fsr411_native_")+std::to_string(s.tier)+(s.ultraPerformance?"_ultraperformance":"")
+        const std::string dir=modelDirectory()+(s.modelLite?"/fsr412_native_":"/fsr411_native_")+std::to_string(s.tier)+(s.ultraPerformance?"_ultraperformance":"")
             +(s.profile==Profile::Lossy || s.profile==Profile::Int8LiteLossy?"_lossy":s.profile==Profile::Lossy2?"_lossy2":"");
         // ExactFast differs only in PRE/POST math and shares Exact's network.
         if (compile && s.modelLite) {
@@ -1434,8 +1535,8 @@ private:
         }
         // Native sources include only the ABI header. Compile the saved source
         // as a real Metal library; no half-network substitution is possible.
-        const char *file=useMpp?"/src/fsr41x/shaders/fsr411_mpp.metal":useSimd?"/src/fsr41x/shaders/fsr411_simd.metal":"/src/fsr41x/shaders/fsr411_reference.metal";
-        std::string sourcePath=root_+file;
+        const char *file=useMpp?"fsr411_mpp.metal":useSimd?"fsr411_simd.metal":"fsr411_reference.metal";
+        std::string sourcePath=root_+shaderPath+file;
         if(s.neuralTileSize) {
             const std::string gated=dir+"/tiled_"+kernels_label(kind)+".metal";
             if(compile && !run(@[@"python3",ns(root_+"/tools/fsr412/neural_tiling.py"),
@@ -1443,7 +1544,7 @@ private:
             sourcePath=gated;
         }
         NSString *source=[NSString stringWithContentsOfFile:ns(sourcePath) encoding:NSUTF8StringEncoding error:nil];
-        NSString *header=[NSString stringWithContentsOfFile:ns(root_+"/src/fsr41x/fsr411_model.h") encoding:NSUTF8StringEncoding error:nil];
+        NSString *header=[NSString stringWithContentsOfFile:ns(root_+modelHeader) encoding:NSUTF8StringEncoding error:nil];
         if (!source || !header) { error="missing native 4.1.1 Metal source"; return false; }
         source=[source stringByReplacingOccurrencesOfString:@"#include \"fsr411_model.h\"" withString:header];
         NSError *e=nil; MTLCompileOptions *co=[MTLCompileOptions new];
@@ -1493,6 +1594,11 @@ private:
             np.offset=[entry[@"parameter_offset"] unsignedIntValue];
             if (np.offset+sizeof(PassParams)>params.length || kNative+np.offset+sizeof(PassParams)>8192) { error="native parameter region overflow"; return false; }
             memcpy(&np.parameters,(const uint8_t *)params.bytes+np.offset,sizeof(PassParams));
+            if (useMpp && !s.ultraPerformance &&
+                s.profile==(s.modelLite ? Profile::Int8Lite : Profile::ExactFast) &&
+                mpp_tuning_enabled() && name.find("_coop_fast_") != std::string::npos &&
+                ![entry[@"kind"] isEqual:@"ds"])
+                np.fp32Epilogues=prove_fp32_epilogues(weights.bytes,weights.length,np.parameters,s.modelLite);
             const bool winogradWide = (name=="fsr411_simd_cnb" || name=="fsr411_simd_fnb32" || name=="fsr411_simd_ct32")
                 && [dispatch[@"tile"][0] unsignedIntValue]==32 && [dispatch[@"tile"][1] unsignedIntValue]==4
                 && [dispatch[@"threads"] unsignedIntValue]==128;
@@ -1619,7 +1725,7 @@ private:
                 error="FSR 4.1.1 POST CNB layout metadata mismatch";return nullptr;
             }
         }
-        NSData *init=[NSData dataWithContentsOfFile:ns(root_+"/third_party/fsr411/"+
+        NSData *init=[NSData dataWithContentsOfFile:ns(root_+initializerPath+
             (o.ultraPerformance?"initializers-ultraperformance.bin":"initializers.bin"))];
         if (init.length!=131072 || !s->scratchBytes) { error="missing real FSR 4.1.1 initializer"; return nullptr; }
         s->initializer=[device_ newBufferWithBytes:init.bytes length:init.length options:MTLResourceStorageModeShared];
@@ -1638,6 +1744,24 @@ private:
             // Native stages never execute the generated scalar shader. Avoid
             // compiling unused PSOs (and their large constant-folding graphs).
             const std::string stage=utf8(name);
+            if (stage=="post_mpp") {
+                if (!descriptorPso || !s->postCnbAlias || s->profile!=Profile::ExactFast ||
+                    s->ultraPerformance || s->postPixelsPerGroup!=16) continue;
+                Kernel k;
+                std::string detail;
+                if ([entry isKindOfClass:[NSDictionary class]] &&
+                    load_kernel_entry(buildDir_+"/"+key,entry,stage,"FSR 4.1.1",
+                                      "missing MPP POST threadgroup size",k,detail,true) &&
+                    k.threads.width==256 && k.threads.height==1 && k.threads.depth==1 &&
+                    k.pso.threadExecutionWidth==32 && k.pso.maxTotalThreadsPerThreadgroup>=256 &&
+                    k.literalTables.length==640) {
+                    s->kernels.emplace(stage,std::move(k));
+                } else {
+                    fsr4_logf("FSR 4.1.1: using the standard POST shader (%s)",
+                              detail.empty()?"unsupported MPP POST pipeline or table":detail.c_str());
+                }
+                continue;
+            }
             const int logical=stage.rfind("pass",0)==0?std::atoi(stage.c_str()+4):0;
             if(portable && logical && s->native.count(logical)) {s->kernels.emplace(stage,Kernel{});continue;}
             Kernel k;
@@ -1694,7 +1818,8 @@ private:
         put(slot, kRgFinal, final);
         put(slot, kRgWarp, warp);
     }
-    void fill_constants(FrameSlot &slot, const Session &s, const Fsr4InputPrepared &p, const TensorSizes &sizes, bool rcas, float sharpness, float pixelFixFloor) {
+    void fill_constants(FrameSlot &slot, const Session &s, const Fsr4InputPrepared &p, const TensorSizes &sizes,
+                        const Fsr4InputRect *directOutput, bool rcas, float sharpness, float pixelFixFloor) {
         FrameConstants c={};
         c.inv_size[0]=1.f/p.alignedUW; c.inv_size[1]=1.f/p.alignedUH;
         c.scale[0]=float(p.alignedUW)/p.rw; c.scale[1]=float(p.alignedUH)/p.rh;
@@ -1705,7 +1830,12 @@ private:
         memcpy(c.jitterCancellation,p.jitterCancellation,sizeof c.jitterCancellation);
         c.width=p.alignedUW; c.height=p.alignedUH; c.width_lr=p.rw; c.height_lr=p.rh;
         c.reset=p.reset; c.preExposure=p.preExposure; c.previousPreExposure=p.previousPreExposure;
-        c.rcas=rcas; c.sharpness=sharpness; c.pad=pixelFixFloor; put(slot,0,c); put(slot,kTensor,sizes);
+        c.rcas=rcas; c.sharpness=sharpness; c.pad=pixelFixFloor;
+        if (directOutput) {
+            c.outputOrigin[0]=directOutput->x; c.outputOrigin[1]=directOutput->y;
+            c.outputExtent[0]=directOutput->width; c.outputExtent[1]=directOutput->height;
+        }
+        put(slot,0,c); put(slot,kTensor,sizes);
         SpdConstants ae={}; ae.mips=std::clamp(uint32_t(std::floor(std::log2(std::max(p.rw,p.rh)))),1u,12u);
         ae.groups=ceil_div(p.rw,64)*ceil_div(p.rh,64); ae.invInputSize[0]=1.f/p.rw; ae.invInputSize[1]=1.f/p.rh;
         ae.preExposure=p.preExposure; ae.validSize[0]=p.rw; ae.validSize[1]=p.rh; put(slot,kSpd,ae);
@@ -1774,7 +1904,8 @@ private:
             if (v.rgPreparedColor) slot.resources.push_back(v.rgPreparedColor);
             if (v.rgMotionRender) slot.resources.push_back(v.rgMotionRender);
             if (v.rgPreReproj) slot.resources.push_back(v.rgPreReproj);
-            slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
+            slot.resources.insert(slot.resources.end(), {v.rgHeads,
+                                                        v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
         }
         for(const auto &k:s.kernels) if(k.second.literalTables) slot.resources.push_back(k.second.literalTables);
         for (const auto &c:v.captures) slot.resources.push_back(c.second);
@@ -1834,12 +1965,12 @@ private:
 
     void rg_dispatch(id __strong &enc, bool m4, FrameSlot &slot, const std::string &name, id<MTLComputePipelineState> pso,
                      std::initializer_list<BufferBinding> buffers, std::initializer_list<id<MTLTexture>> textures,
-                     uint32_t width, uint32_t height, uint32_t side) {
-        if (slot.stageProfiler) slot.stageProfiler->begin_stage(enc, name);
+                     uint32_t width, uint32_t height, uint32_t side, bool linear = false) {
+        if (slot.stageProfiler) slot.stageProfiler->begin_stage(enc, pso==rgHeadsMppPso_?"rg_heads_mpp":name);
         bind_dense(enc, m4, slot, name, buffers, textures);
         [enc setComputePipelineState:pso];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(width, side), ceil_div(height, side), 1)
-            threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
+            threadsPerThreadgroup:linear ? MTLSizeMake(side * side, 1, 1) : MTLSizeMake(side, side, 1)];
         barrier(enc, m4);
         if (slot.stageProfiler) slot.stageProfiler->end_stage(enc);
     }
@@ -1896,7 +2027,7 @@ private:
     static bool kernel_buffer_kind(const std::string &stage,const std::string &name,KernelBufferBinding &kind) {
         kind=KernelBufferBinding::Unknown;
         if(name=="ScratchBuffer") kind=KernelBufferBinding::Scratch;
-        else if(name=="Fsr411Tables") kind=KernelBufferBinding::LiteralTables;
+        else if(name=="Fsr411Tables" || name=="Fsr411MppWeights") kind=KernelBufferBinding::LiteralTables;
         else if(name=="Fsr411LossyConstants") kind=KernelBufferBinding::LossyConstants;
         else if(name=="Fsr411LossyMotion") kind=KernelBufferBinding::LossyMotion;
         else if(name=="Fsr411LossyPlane") kind=KernelBufferBinding::LossyPlane;
@@ -1910,9 +2041,8 @@ private:
         else if(name=="InitializerBuffer" || name=="t18_initializer") kind=KernelBufferBinding::Initializer;
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
-                stage=="pre_direct" || stage=="pre_rg_direct" || stage=="post_direct" ||
-                stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_tile" ||
+                stage=="pre" || stage=="pre_rg_direct" || stage=="pre_direct" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
+                stage=="post" || stage=="post_direct" || stage=="post_mpp" || stage=="post_dense" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
@@ -1992,9 +2122,8 @@ private:
     void dispatch(id __strong &enc,bool m4,FrameSlot &slot,const Session &s,const std::string &name,MTLSize groups,const Bindings &b,bool publish=true) {
         if(slot.stageProfiler) {
             const std::string profiled =
-                (name=="pre_direct" || name=="pre_rg_direct" || name=="pre_tile" ||
-                 name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_direct" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
+                (name=="pre_rg_direct" || name=="pre_tile" || name=="pre_direct" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
+                (name=="post_tile" || name=="post_direct" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }

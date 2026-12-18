@@ -241,6 +241,38 @@ struct alignas(16) RgHeadsTable {
     uint32_t pad[3];
 };
 
+struct alignas(16) RgHeadsMppTable {
+    int8_t weights[16][32];
+    int32_t biases[32];
+    float scaleLog2E;
+    uint32_t pad[3];
+};
+
+static_assert(sizeof(RgHeadsMppTable) == 656 && alignof(RgHeadsMppTable) == 16);
+
+// Repack the existing stock table in memory. The stock float dot products
+// are exact when every input, weight, bias and partial sum is an exact int.
+inline bool pack_mpp_heads(const RgHeadsTable &source, RgHeadsMppTable &out) {
+    if (!std::isfinite(source.scaleLog2E) || source.scaleLog2E <= 0.0f) return false;
+    RgHeadsMppTable packed{};
+    for (unsigned channel = 0; channel < 32; ++channel) {
+        const int64_t bias = source.biases[channel];
+        int64_t bound = bias < 0 ? -bias : bias;
+        for (unsigned input = 0; input < 16; ++input) {
+            const float value = source.weights[channel * 16u + input];
+            if (!(value >= -128.0f && value <= 127.0f) || value != std::trunc(value)) return false;
+            const int32_t weight = int32_t(value);
+            bound += 128 * (weight < 0 ? -weight : weight);
+            packed.weights[input][channel] = int8_t(weight);
+        }
+        if (bound > (1 << 24)) return false;
+        packed.biases[channel] = source.biases[channel];
+    }
+    packed.scaleLog2E = source.scaleLog2E;
+    out = packed;
+    return true;
+}
+
 struct alignas(8) RgFinalConstants {
     uint32_t outputWidth, outputHeight, renderWidth, renderHeight;
     float jitter[2];

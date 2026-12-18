@@ -13,6 +13,8 @@ same 256x1x1 threadgroup. Record post_pixels_per_group=16 in variant metadata
 and include this module in the build cache identity when enabling it.
 """
 
+import re
+
 POST_PIXELS_PER_GROUP = 16
 POST_CACHE_SIDE = 20
 MARKER = ("// fsr411-generated-post-color-cache: output-tile=16 cache-side=20 active-load=1 exact-float-ct2d=1"
@@ -85,6 +87,29 @@ def _float32_ct2d(source):
     return _replace(source, block, replacement)
 
 
+COLOR_FILL_STRIDED = """        [loop] for (uint index = lane; index < FSR411_POST_CACHE_SIDE * FSR411_POST_CACHE_SIDE; index += 256u)
+        {
+            int2 p = origin + int2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE);
+            int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
+            // The allocation keeps the native-scale footprint, but upscaling
+            // uses a smaller rectangle: e.g. 13x13 instead of 20x20 near 2x.
+            // The four-texel margin covers rounding and jitter at tile edges.
+            if (all(uint2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE) <
+                        uint2(ceil(inv_scale * 16.0f)) + 4u))
+                Fsr411PostColor[index] = ApplyMuLaw411(r_input_color[pc], exposure);
+        }"""
+
+COLOR_FILL_DENSE = """        const uint2 activeExtent = uint2(ceil(inv_scale * 16.0f)) + 4u;
+        const uint2 offset = uint2(lane & 15u, lane >> 4u);
+        if (all(offset < activeExtent))
+        {
+            const int2 p = origin + int2(offset);
+            const int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
+            Fsr411PostColor[offset.y * FSR411_POST_CACHE_SIDE + offset.x] =
+                ApplyMuLaw411(r_input_color[pc], exposure);
+        }"""
+
+
 CACHE_HELPERS = r"""
 // A 16x16 output tile shares overlapping 3x3 input footprints. Store the
 // original transform in float32; introducing half here changes the model.
@@ -104,17 +129,7 @@ void Fsr411CachePostColor(uint lane, uint2 outputOrigin, float exposure)
         Fsr411PostColorOrigin = origin;
     if (all(inv_scale <= 1.0f))
     {
-        [loop] for (uint index = lane; index < FSR411_POST_CACHE_SIDE * FSR411_POST_CACHE_SIDE; index += 256u)
-        {
-            int2 p = origin + int2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE);
-            int2 pc = clamp(p, int2(0, 0), int2((int)width_lr - 1, (int)height_lr - 1));
-            // The allocation keeps the native-scale footprint, but upscaling
-            // uses a smaller rectangle: e.g. 13x13 instead of 20x20 near 2x.
-            // The four-texel margin covers rounding and jitter at tile edges.
-            if (all(uint2(index % FSR411_POST_CACHE_SIDE, index / FSR411_POST_CACHE_SIDE) <
-                        uint2(ceil(inv_scale * 16.0f)) + 4u))
-                Fsr411PostColor[index] = ApplyMuLaw411(r_input_color[pc], exposure);
-        }
+""" + COLOR_FILL_STRIDED + """
     }
     if (lane - CT2D_FIRSTu < 32u)
     {
@@ -128,6 +143,21 @@ void Fsr411CachePostColor(uint lane, uint2 outputOrigin, float exposure)
     GroupMemoryBarrierWithGroupSync();
 }
 """
+
+
+def apply_post_dense_color_fill(source):
+    """Specialize optimized POST for color footprints no larger than 16x16."""
+    return _replace(source, COLOR_FILL_STRIDED, COLOR_FILL_DENSE)
+
+def apply_post_adaptive_color_fill(source):
+    """Use the dense fill on eligible tiles while preserving the general path."""
+    dense = "\n".join("    " + line for line in COLOR_FILL_DENSE.splitlines())
+    strided = "\n".join("    " + line for line in COLOR_FILL_STRIDED.splitlines())
+    return _replace(source, COLOR_FILL_STRIDED,
+                    "        if (all(uint2(ceil(inv_scale * 16.0f)) + 4u <= 16u))\n"
+                    "        {\n" + dense + "\n        }\n        else\n        {\n" +
+                    strided + "\n        }")
+
 
 
 EXPOSURE = """#if FFX_MLSR_COLORSPACE == FFX_MLSR_COLORSPACE_LINEAR
@@ -147,6 +177,20 @@ COORDINATES = """    uint gx = GID.x, gy = GID.y;
     if (ix >= w2 || iy >= h2)
         return;
 """
+
+
+def apply_post_direct_output(source: str) -> str:
+    """Offset only the destination write. History and filters stay on the upscaler grid."""
+    constants = "    float pad;\n};"
+    store = "        rw_mlsr_output_color[tid] = final_color;"
+    if source.count(constants) != 1 or source.count(store) != 1:
+        raise ValueError("unexpected Full POST rectangle shader layout")
+    return source.replace(constants, "    float pad;\n    uint2 output_origin;\n    uint2 output_extent;\n};").replace(
+        store,
+        "        if (all(uint2(tid) < output_extent))\n"
+        "            rw_mlsr_output_color[uint2(tid) + output_origin] = final_color;",
+    )
+
 
 
 def apply_post_optimization(source):
