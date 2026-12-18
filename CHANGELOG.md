@@ -1,5 +1,20 @@
 # Releases
 
+## v5.0 (2026-12-18)
+
+[FSR4Mac v5.0](docs/releases/v5.0.md) brings native Mac games, Steam,
+NotProton and CrossOver into one manager.
+
+- Switch Full, Lite, Reduced Grid and system MetalFX during play. Check
+  upscaling FPS, resolution and sampled GPU time separately from frame generation.
+- Install the prebuilt CrossOver runtime without developer tools. Integrate
+  other launchers through [MFXSwitch](docs/MFXSWITCH.md) or the iOS SDK.
+- Reduce temporary texture traffic in Lite and Fast Beta. Accelerate Full and
+  Reduced Grid on M5. All 320 local replay comparisons matched the original
+  output byte for byte. See [measurements and limitations](docs/benchmarks/m5-pr-integration.md).
+- Thanks to [pikandchute](https://github.com/pikandchute) for the manager
+  and M5 work in [#49](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/pull/49) and [#46](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/pull/46).
+
 ## v4.7 (2026-12-06)
 
 Adds live **Display Sync (Force VSync)**, **Auto VRR (ProMotion / FreeSync)**

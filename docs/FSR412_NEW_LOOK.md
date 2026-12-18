@@ -113,7 +113,7 @@ make test-fsr412-new-look
 2.10 и ceiling 2.11) в POST, не меняя веса, остальные правила или настройки игры.
 
 На Mac с Apple Silicon и Metal Toolchain, после
-[импорта модели и шейдеров](../README.md#quick-start-from-source-play-a-game-in-crossover)
+[импорта модели и шейдеров](../tools/crossover/INSTALL.md#install-from-source)
 и установки NumPy, из корня репозитория:
 
 ```sh
