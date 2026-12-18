@@ -152,8 +152,16 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         for(int n:{1,2,3,4,13})if(!s->native.count(n)) {error="incomplete FSR 4.1.2 native graph";return nullptr;}
     }
     NSDictionary *entries=manifest[@"kernels"];
+    // Older v5 bundles contain only the cached path. Both variants use the
+    // exact same tile footprints, so the existing geometry guards apply.
+    s->directColorTiles = supportsApple10_ && !lossy && s->preparedColor
+        && enabled_by_default("FSR4_LITE_DIRECT_COLOR")
+        && entries[@"pre_direct"] && entries[@"post_direct"]
+        && [entries[@"pre_direct"][@"tile_side"] isEqual:entries[@"pre_tile"][@"tile_side"]]
+        && [entries[@"post_direct"][@"tile_side"] isEqual:entries[@"post_tile"][@"tile_side"]];
     for(NSString *name in entries) {
         NSDictionary *entry=entries[name];Kernel k;const std::string stage=utf8(name);
+        if (!s->directColorTiles && (stage == "pre_direct" || stage == "pre_rg_direct" || stage == "post_direct")) continue;
         k.tensorSlot=entry[@"tensor_slot"]?[entry[@"tensor_slot"] intValue]:-1;
         if([entry[@"tile"] count]==2) {k.tileX=[entry[@"tile"][0] unsignedIntValue];k.tileY=[entry[@"tile"][1] unsignedIntValue];}
         if((stage.rfind("pad",0)==0 || stage.rfind("pass",0)==0) && (k.tensorSlot<0 || k.tensorSlot>=9 || !k.tileX || !k.tileY)) {

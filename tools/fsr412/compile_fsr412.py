@@ -13,10 +13,10 @@ from __future__ import annotations
 import argparse, fcntl, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fsr412.optimization import (REVISION, POST_TILE_SIDE, input_color_cache, color_cache_source, pixelization_fix,
+from fsr412.optimization import (REVISION, POST_TILE_SIDE, input_color_cache, color_cache_source, direct_color_tile, pixelization_fix,
                                  ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing)
 from fsr412.model_data import initializer_for, patch_post_tail, load_lossy_initializer, patch_post_biases_by_tap
-from fsr412.pre_opt import pre_exposure, register_pre_tile
+from fsr412.pre_opt import PRE_TILE_SIDE, pre_exposure, pre_tile, reduced_grid_pre, register_pre_tile
 from fsr412.new_look import REVISION as NEW_LOOK_REVISION
 from common.hlsl_parse import balanced_end, argument_list
 
@@ -159,6 +159,16 @@ def signed_square(text: str) -> str:
     return "".join(result)
 
 
+def compile_source(text: str, out: Path):
+    generated = out.with_suffix(".metal")
+    generated.write_text(text)
+    air = out.with_suffix(".air")
+    lib = out.with_suffix(".metallib")
+    run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", generated, "-o", air])
+    run(["xcrun", "metallib", air, "-o", lib])
+    return generated, lib
+
+
 def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier: int = 1080, prepared=False, stage="", pixel_fix=False,
                   lossy=False, low_res_mv=True, depth_inverted=False, initializer=None, base_initializer=None, receipt=None, new_look=False):
     text = src.read_text()
@@ -170,6 +180,9 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
     text = re.sub(r"kernel\s+void\s+(\w+)(\s*\()", r"kernel void fsr412_\1\2", text, count=1)
     text = text.replace(".xyzz, uint2", ".xyzx, uint2")
     text = signed_square(text)
+    variants = {}
+    if prepared and not lossy and stage == "pre" and low_res_mv and not pixel_fix:
+        variants["pre_rg_direct"] = reduced_grid_pre(text)
     if prepared and stage in ("pre", "pre_reuse", "post", "post_full", "post_reuse"):
         text, formula = input_color_cache(text, 9 if is_post else 4)
         if stage == "pre":
@@ -187,19 +200,22 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
         text = pixelization_fix(text)
     if prepared and stage in ("pre", "pre_reuse"):
         text = pre_exposure(text, skip_roundtrip=lossy)
-    if prepared and stage == "pre":
-        text = pre_quad_routing(text)
     if is_post and (prepared or lossy):
         text = post_exposure(text)
     if prepared and stage in ("post", "post_full"):
         text = ct2d_float_dot(text)
-    generated = out.with_suffix(".metal")
-    generated.write_text(text)
-    air = out.with_suffix(".air")
-    lib = out.with_suffix(".metallib")
-    run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", generated, "-o", air])
-    run(["xcrun", "metallib", air, "-o", lib])
-    return generated, lib
+
+    # Retain the cached path for ratios outside the tile and for older GPUs.
+    if prepared and not lossy and stage in ("pre", "post"):
+        if stage == "pre":
+            tiled = pre_tile(pre_quad_routing(text, direct=True))
+        else:
+            tiled = post_color_tile(text)
+        variants[stage + "_direct"] = direct_color_tile(tiled, formula)
+    if prepared and stage == "pre":
+        text = pre_quad_routing(text)
+    generated, lib = compile_source(text, out)
+    return generated, lib, variants
 
 
 def reflect_bindings(src: str, entry: str):
@@ -282,7 +298,7 @@ def main():
     for stage in order:
         row=selected[stage]
         src=source_for(row); base=out/stage
-        generated,lib=compile_metal(src,base,row["entry"],stage=="post" and bool(a.external_post_cnb),a.res,prepared,stage,bool(a.pixelization_fix),
+        generated,lib,variants=compile_metal(src,base,row["entry"],stage=="post" and bool(a.external_post_cnb),a.res,prepared,stage,bool(a.pixelization_fix),
             lossy=lossy_active,low_res_mv=a.low_res_mv,depth_inverted=a.depth_inverted,
             initializer=initializer if trained else None,base_initializer=base_initializer,receipt=receipt,new_look=bool(a.new_look))
         entry="fsr412_"+row["entry"]
@@ -294,18 +310,23 @@ def main():
         elif stage=="pre":info["tile"]=[16,16]
         elif stage=="post":info["tile"]=[16,16]; info["post_pixels_per_group"]=32
         kernels[stage]=info
+        for name, source in variants.items():
+            if a.lossy:
+                continue
+            _, library = compile_source(source, out / name)
+            buffers, textures, samplers = reflect_bindings(source, entry)
+            side = {"pre_direct": PRE_TILE_SIDE, "post_direct": POST_TILE_SIDE}.get(name, 0)
+            kernels[name] = dict(info, stage=name, library=library.name, tile_side=side,
+                                 buffers=buffers, textures=textures, samplers=samplers)
         if stage == "post" and prepared:
             # Same POST with its colour taps read from a threadgroup tile;
             # the host selects it when the tile covers every tap.
-            tile = out / "post_tile"
-            tile.with_suffix(".metal").write_text(post_color_tile(generated.read_text()))
-            run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", tile.with_suffix(".metal"), "-o", tile.with_suffix(".air")])
-            run(["xcrun", "metallib", tile.with_suffix(".air"), "-o", tile.with_suffix(".metallib")])
+            compile_source(post_color_tile(generated.read_text()), out / "post_tile")
             kernels["post_tile"] = dict(info, stage="post_tile", library="post_tile.metallib", tile_side=POST_TILE_SIDE)
     if lossy_active:
         row = selected["pre"]
         base = out / "pre_reuse"
-        generated, lib = compile_metal(
+        generated, lib, _ = compile_metal(
             source_for(row), base, row["entry"], False, a.res, prepared, "pre_reuse", False,
             lossy=True, low_res_mv=a.low_res_mv, depth_inverted=a.depth_inverted, new_look=bool(a.new_look),
         )
@@ -324,7 +345,7 @@ def main():
         post_row = selected["post"]
         for spec_stage in ("post_full", "post_reuse"):
             spec_base = out / spec_stage
-            spec_gen, spec_lib = compile_metal(
+            spec_gen, spec_lib, _ = compile_metal(
                 source_for(post_row), spec_base, post_row["entry"], bool(a.external_post_cnb), a.res, prepared, spec_stage, False,
                 lossy=True, low_res_mv=a.low_res_mv, depth_inverted=a.depth_inverted,
                 initializer=initializer if trained else None, base_initializer=base_initializer, receipt=receipt, new_look=bool(a.new_look),
@@ -346,15 +367,12 @@ def main():
             kernels[spec_stage] = spec_info
             if prepared:
                 tiled_stage = spec_stage + "_tile"
-                tiled_base = out / tiled_stage
-                tiled_base.with_suffix(".metal").write_text(post_color_tile(spec_gen.read_text()))
-                run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", tiled_base.with_suffix(".metal"), "-o", tiled_base.with_suffix(".air")])
-                run(["xcrun", "metallib", tiled_base.with_suffix(".air"), "-o", tiled_base.with_suffix(".metallib")])
+                compile_source(post_color_tile(spec_gen.read_text()), out / tiled_stage)
                 kernels[tiled_stage] = dict(spec_info, stage=tiled_stage, library=tiled_stage + ".metallib", tile_side=POST_TILE_SIDE)
     if prepared:
         for stage in ("pre", "pre_reuse"):
             if stage in kernels:
-                register_pre_tile(kernels, out, stage, run)
+                register_pre_tile(kernels, out, stage, compile_source)
         base=out/"prepare_color"
         run(["xcrun","metal","-std=macos-metal2.3","-O3","-c",base.with_suffix(".metal"),"-o",base.with_suffix(".air")])
         run(["xcrun","metallib",base.with_suffix(".air"),"-o",base.with_suffix(".metallib")])

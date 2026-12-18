@@ -300,7 +300,11 @@ void direct_gradient(GPU &gpu, bool lite) {
             [frame.color replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:colors.data() bytesPerRow:rw * 16];
             auto output = gpu.run(view, frame, opts, 0);
             require(view.rgActive && bool(view.rgPreparedColor) == prepared, "wrong final color route");
-            if (lite) require(view.preparedColor.pixelFormat == MTLPixelFormatRGBA32Float, "Lite PRE lost its FP32 input");
+            if (lite) {
+                const bool direct = prepared && [gpu.device supportsFamily:MTLGPUFamilyApple10];
+                if (direct) require(!view.preparedColor, "unexpected Lite PRE cache");
+                else require(view.preparedColor.pixelFormat == MTLPixelFormatRGBA32Float, "Lite PRE lost its FP32 input");
+            }
             const float gain = exposure / frame.input.preExposure;
             float expectedRed = red;
             if (prepared) {
@@ -320,6 +324,54 @@ void direct_gradient(GPU &gpu, bool lite) {
             else require(psnr(output, preparedOutput) > 56.0, "raw/prepared gradient mismatch");
         }
     }
+}
+
+void direct_pre_parity(GPU &gpu, const std::string &root) {
+    if (![gpu.device supportsFamily:MTLGPUFamilyApple10]) return;
+
+    GPU reference(root, gpu.m4.queue != nil);
+    auto opts = options(true);
+    opts.reducedGrid.frameSkip = 4;
+    opts.sharpness = .303f;
+    for (bool automatic : {false, true}) {
+        opts.reducedGrid.fastHistory = automatic;
+        opts.rcas = automatic;
+        View direct, cached;
+        for (unsigned index = 0; index < 10; ++index) {
+            // Cross the threshold for the separate final color cache and back.
+            const unsigned width = index == 5 ? 151 : 192;
+            const unsigned height = index == 5 ? 95 : 120;
+            auto frame = fixture(gpu.device, width, height, 320, 200);
+            frame.input.autoExposure = automatic;
+            frame.input.preExposure = index < 4 ? .8f : 1.5f;
+
+            setenv("FSR4_LITE_DIRECT_COLOR", "1", 1);
+            auto actual = gpu.run(direct, frame, opts, index);
+            setenv("FSR4_LITE_DIRECT_COLOR", "0", 1);
+            auto expected = reference.run(cached, frame, opts, index);
+            require(actual == expected, "direct RG PRE changed output");
+            require(direct.rgActive && cached.rgActive && cached.preparedColor && cached.rgPreReproj,
+                    "missing baseline RG textures");
+            require(bool(direct.preparedColor) == (index == 5) && bool(direct.rgPreReproj) == (index == 5),
+                    "direct RG PRE did not release and restore its temporary textures");
+            require(direct.skippedInference == cached.skippedInference && direct.rgParity == cached.rgParity,
+                    "direct RG PRE changed cadence");
+            auto actualHistory = direct.rgParity ? direct.reprojected : direct.history;
+            auto expectedHistory = cached.rgParity ? cached.reprojected : cached.history;
+            const unsigned historyBytes = opts.reducedGrid.fastHistory ? 4 : 8;
+            require(bench::readback(gpu.queue, actualHistory, historyBytes)
+                    == bench::readback(reference.queue, expectedHistory, historyBytes),
+                    "direct RG PRE changed history");
+            require(bench::readback(gpu.queue, direct.rgHeads, 8) == bench::readback(reference.queue, cached.rgHeads, 8),
+                    "direct RG PRE changed network output");
+            require(bench::readback(gpu.queue, direct.rgRecurrent[direct.rgParity], 4)
+                    == bench::readback(reference.queue, cached.rgRecurrent[cached.rgParity], 4),
+                    "direct RG PRE changed recurrent features");
+        }
+        require(direct.rgSkippedFrames > 0, "direct RG test did not cover skipped inference");
+    }
+    setenv("FSR4_LITE_DIRECT_COLOR", "1", 1);
+    std::puts("  direct RG PRE matches cached output, heads and recurrent features");
 }
 
 void sharpening_and_exposure(GPU &gpu, bool lite) {
@@ -655,6 +707,7 @@ int main(int argc, char **argv) {
     @autoreleasepool { try {
         require(argc == 2 || (argc == 3 && !std::strcmp(argv[2], "mtl4")), "usage: fsr41x_reduced_grid_gpu_test ROOT [mtl4]");
         GPU gpu(argv[1], argc == 3);
+        direct_pre_parity(gpu, argv[1]);
         for (bool lite : {true, false}) { @autoreleasepool {
             std::printf("%s / %s RG on %s\n", argc == 3 ? "Metal 4" : "classic", lite ? "Lite" : "Full", gpu.device.name.UTF8String);
             backend_parity(gpu, lite);

@@ -11,11 +11,44 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from fsr412 import compile_fsr412 as compiler
 from fsr412.lossy_shaders import apply_lossy_pre
-from fsr412.optimization import input_color_cache, pre_quad_routing
-from fsr412.pre_opt import PRE_TILE_SIDE, pre_exposure, pre_tile
+from fsr412.optimization import direct_color_tile, input_color_cache, post_color_tile, post_exposure, pre_quad_routing
+from fsr412.pre_opt import PRE_TILE_SIDE, pre_exposure, pre_tile, reduced_grid_pre
 
 
 class PreTile(unittest.TestCase):
+    def test_direct_color_inventory(self):
+        if not (ROOT / "build/fsr412_model/lite-shaders").is_dir():
+            self.skipTest("no imported Lite shader inventory")
+        for row in json.loads(compiler.CATALOG.read_text())["shaders"]:
+            if row["stage"] not in ("pre", "post") or row.get("colorspace") != 0:
+                continue
+            with self.subTest(stage=row["stage"], shader=row["sha256"]):
+                source = compiler.signed_square(compiler.source_for(row).read_text())
+                if row["stage"] == "pre":
+                    cached, formula = input_color_cache(source, 4)
+                    routed = pre_quad_routing(pre_exposure(cached, False), direct=True)
+                    self.assertEqual(routed.count("quad_broadcast("), 4)
+                    self.assertIn("constant type_ByteAddressBuffer& InitializerBuffer", routed)
+                    tiled = pre_tile(routed)
+                    if row["low_res_mv"]:
+                        reduced = reduced_grid_pre(source)
+                        self.assertEqual(reduced.count("r_input_color.read("), 4)
+                        self.assertNotIn("rw_reprojected_color", reduced)
+                        self.assertNotIn("r_prepared_color", reduced)
+                else:
+                    source = compiler.external_post_cnb(source, row["tier"])
+                    cached, formula = input_color_cache(source, 9)
+                    tiled = post_color_tile(post_exposure(cached))
+
+                direct = direct_color_tile(tiled, formula)
+                self.assertNotIn("r_prepared_color", direct)
+                self.assertEqual(direct.count("r_input_color.read("), 1)
+                self.assertIn("threadgroup_barrier(", direct)
+                with self.assertRaises(ValueError):
+                    direct_color_tile(direct, formula)
+                with self.assertRaises(ValueError):
+                    direct_color_tile(tiled, "unexpected")
+
     def test_fp32_coverage(self):
         # Include the first/last groups, half-way ties and the host guard's
         # inclusive limit. All operations before floor/rint stay in float32.

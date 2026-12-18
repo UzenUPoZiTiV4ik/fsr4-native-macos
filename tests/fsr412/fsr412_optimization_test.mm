@@ -136,6 +136,58 @@ void check_post_tiles(fsr412::Runtime &runtime, id<MTLDevice> device, id<MTLComm
     if (hadOverride) setenv("FSR4_LITE_POST_TILE",original.c_str(),1);
     else unsetenv("FSR4_LITE_POST_TILE");
 }
+
+void check_direct_color(const std::string &root, id<MTLDevice> device, id<MTLCommandQueue> queue,
+                        fsr412::Backend backend, bool metal4) {
+    if (![device supportsFamily:MTLGPUFamilyApple10]) return;
+
+    setenv("FSR4_LITE_PRE_TILE", "1", 1);
+    setenv("FSR4_LITE_POST_TILE", "1", 1);
+    fsr412::Runtime cachedRuntime(device, root, root + "/build");
+    fsr412::Runtime directRuntime(device, root, root + "/build");
+
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        fsr412::View cached, direct;
+        fsr412::Options options;
+        options.backend = backend;
+        options.ultraPerformance = mode == 2;
+        options.pixelFix = mode == 3;
+        options.sharpness = .498f;
+
+        for (unsigned index = 0; index < 6; ++index) {
+            auto input = frame(device, index, mode == 1);
+            // Leave and re-enter the tile footprint without resetting history.
+            if (index == 1) input.input.jitterX = 1.25f;
+            if (index == 2) {
+                const float zero = 0;
+                [input.exposure replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0
+                                     withBytes:&zero bytesPerRow:sizeof(zero)];
+            }
+            auto candidate = input;
+            candidate.output = texture(device, input.output.pixelFormat, input.output.width, input.output.height);
+            std::vector<_Float16> sentinel(input.output.width * input.output.height * 4, (_Float16)-9);
+            for (auto target : {input.output, candidate.output}) {
+                [target replaceRegion:MTLRegionMake2D(0,0,target.width,target.height) mipmapLevel:0
+                            withBytes:sentinel.data() bytesPerRow:target.width * 8];
+            }
+
+            options.rcas = index % 2;
+            setenv("FSR4_LITE_DIRECT_COLOR", "0", 1);
+            encode(cachedRuntime, device, queue, cached, input, options, metal4);
+            setenv("FSR4_LITE_DIRECT_COLOR", "1", 1);
+            encode(directRuntime, device, queue, direct, candidate, options, metal4);
+
+            require(cached.preparedColor.pixelFormat == MTLPixelFormatRGBA32Float, "missing reference cache");
+            require((direct.preparedColor != nil) == (index == 1), "wrong direct color fallback");
+            compare(input.output, candidate.output, 8, "direct output", true);
+            compare(cached.reprojected, direct.reprojected, 8, "direct PRE", true);
+            compare(cached.history, direct.history, 8, "direct history", true);
+            compare(cached.recurrent, direct.recurrent, 4, "direct recurrent", true);
+            compare(cached.autoExposure, direct.autoExposure, 4, "direct exposure", true);
+        }
+    }
+    std::printf("Lite direct color matches cached tiles on 24 frames, including fallback\n");
+}
 }
 int main(int argc,char **argv) {
     @autoreleasepool {try {
@@ -149,6 +201,7 @@ int main(int argc,char **argv) {
         }
         auto dev=MTLCreateSystemDefaultDevice();auto queue=[dev newCommandQueue];require(dev && queue,"Metal unavailable");
         if(metal4) {if(@available(macOS 26.0,*)) {} else throw std::runtime_error("Metal 4 requires macOS 26+");}
+        setenv("FSR4_LITE_DIRECT_COLOR", "0", 1);
         fsr412::Runtime runtime(dev,argv[1],std::string(argv[1])+"/build");
         for(unsigned mode=0;mode<3;++mode) {
             fsr412::View dll,reference,optimized;
@@ -187,6 +240,7 @@ int main(int argc,char **argv) {
             std::printf("FSR 4.1.2 %s: mode %u, 6 frames match DLL shaders and the color cache\n",metal4?"Metal 4":"classic",mode);
         }
         check_post_tiles(runtime,dev,queue,backend,metal4);
+        check_direct_color(argv[1],dev,queue,backend,metal4);
         std::printf("FSR 4.1.2 %s: tiled POST matches untiled Lite, Lossy and new-look byte for byte\n",metal4?"Metal 4":"classic");
         return 0;
     } catch(const std::exception &e) {std::fprintf(stderr,"FSR 4.1.2 optimization: %s\n",e.what());return 1;}}

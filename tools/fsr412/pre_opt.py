@@ -2,7 +2,7 @@
 """Specializations of the imported, prepared-color Lite PRE and PRE_REUSE."""
 import re
 
-from fsr412.optimization import closing
+from fsr412.optimization import closing, pre_quad_routing
 
 
 PRE_TILE_SIDE = 16
@@ -50,6 +50,20 @@ def pre_exposure(text, skip_roundtrip):
             f"            const bool fsr412Unchanged = fsr412PreviousExposure == {current[1]} && "
             "fsr412PreviousExposure > 0.0 && isfinite(fsr412PreviousExposure);\n" + text[line:start] +
             f"(fsr412Unchanged ? {history[1]} : {slow})" + text[end:])
+
+
+def reduced_grid_pre(text):
+    """Keep the original four FP32 taps when RG final has its own color cache."""
+    text = pre_exposure(text, skip_roundtrip=False)
+    text = pre_quad_routing(text, direct=True)
+    # RG final reprojects full-resolution history itself. The neural network
+    # consumes the PRE result in registers, never this virtual-resolution copy.
+    text, writes = re.subn(r"^ +rw_reprojected_color\.write\([^\n]+;\n", "", text, flags=re.M)
+    text, bindings = re.subn(
+        r"texture2d<half, access::write> rw_reprojected_color \[\[texture\(\d+\)\]\], ", "", text)
+    if writes != 1 or bindings != 1 or "rw_reprojected_color" in text:
+        raise ValueError("Unexpected Lite PRE reprojection layout")
+    return text
 
 
 def pre_tile(text):
@@ -129,16 +143,11 @@ def pre_tile(text):
     return text[:header.start()] + helper + text[header.start():header.end()] + fill + text[header.end():]
 
 
-def register_pre_tile(kernels, out, stage, run):
+def register_pre_tile(kernels, out, stage, compile_source):
     info = kernels[stage]
     if info["wgsize"] != [256, 1, 1]:
         raise ValueError("Lite PRE requires 256 threads")
     name = stage + "_tile"
-    base = out / name
-    source = base.with_suffix(".metal")
-    source.write_text(pre_tile((out / stage).with_suffix(".metal").read_text()))
-    air = base.with_suffix(".air")
-    lib = base.with_suffix(".metallib")
-    run(["xcrun", "metal", "-std=macos-metal2.3", "-O3", "-c", source, "-o", air])
-    run(["xcrun", "metallib", air, "-o", lib])
+    source = pre_tile((out / stage).with_suffix(".metal").read_text())
+    _, lib = compile_source(source, out / name)
     kernels[name] = dict(info, stage=name, library=lib.name, tile_side=PRE_TILE_SIDE)

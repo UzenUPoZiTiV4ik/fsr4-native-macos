@@ -228,6 +228,34 @@ def input_color_cache(text: str, expected: int) -> tuple[str, str]:
     return text, formula
 
 
+def direct_color_tile(text: str, formula: str) -> str:
+    """Run the same FP32 transform on each tile load instead of a separate texture."""
+    binding = "texture2d<float> r_prepared_color [[texture(8)]], "
+    if text.count(binding) != 1 or text.count("r_prepared_color.read(") != 1:
+        raise ValueError("Direct Lite color requires one tiled cache read")
+    if formula.count("r_input_color.read(pixel, 0u)") != 1 or formula.count("exposure") != 1:
+        raise ValueError("Unknown Lite color transform")
+
+    # Manual POST writes previous exposure and only has the input texture.
+    # post_exposure applies the same zero-to-one rule as fsr411_exposure.
+    if "texture2d<float> r_auto_exposure_texture " in text:
+        current = "r_auto_exposure_texture.read(uint2(0u), 0u).x"
+    elif "const float fsr412Exposure =" in text:
+        current = "fsr412Exposure"
+    else:
+        raise ValueError("Missing Lite tile exposure")
+
+    text = text.replace(binding, "")
+    start = text.index("r_prepared_color.read(")
+    end = closing(text, text.index("(", start))
+    args = text[start + len("r_prepared_color.read("):end]
+    if not args.endswith(", 0u") or not text.startswith(").xyz;", end):
+        raise ValueError("Unexpected Lite tile coordinates or channel layout")
+    value = formula.replace("pixel", args[:-4])
+    value = value.replace("exposure", f"({current} / MLSR_Optimized_Constants.preExposure)")
+    return text[:start] + value + text[end + len(").xyz"):]
+
+
 def color_cache_source(text: str, formula: str) -> str:
     constants = re.search(r"struct type_MLSR_Optimized_Constants\n\{.*?\n\};", text, re.S)
     if not constants:
@@ -335,7 +363,7 @@ static inline uint fsr412_quad_group(device const uint *init, uint group, uint4 
 """
 
 
-def pre_quad_routing(text: str) -> str:
+def pre_quad_routing(text: str, *, direct=False) -> str:
     """Route the 2x2 quad's half inputs, then compute 4 output channels per lane.
 
     The imported SPIR-V PRE tail has every lane in a 2x2 quad evaluate all 16
@@ -346,7 +374,7 @@ def pre_quad_routing(text: str) -> str:
 
     Keeping the four routed inputs in registers (no private array) and
     preserving the (t0+t1)+(t2+t3) reduction order yields bit-exact ScratchBuffer
-    output on both even and odd resolutions.
+    output. Direct color uses broadcasts on the runtime's even-sized grids.
     """
     if "fsr412_quad_group" in text:
         raise ValueError("Lite PRE quad routing already applied")
@@ -377,9 +405,31 @@ def pre_quad_routing(text: str) -> str:
         if f"InitializerBuffer._m0[{bias_word}u]" not in store_body:
             raise ValueError(f"Lite PRE bias word {bias_word} changed")
 
-    code = f"""{indent}const uint fsr412Lane = gl_LocalInvocationID.x & 3u;
+    inputs = f"""{indent}const uint fsr412Lane = gl_LocalInvocationID.x & 3u;
 {indent}const uint4 fsr412Local = uint4(as_type<uint>({in0}.xy), as_type<uint>({in0}.zw), as_type<uint>({in1}.xy), as_type<uint>({in1}.zw));
-{indent}const uint4 fsr412AcrossX = quad_shuffle_xor(fsr412Local, 1u);
+"""
+    destination = f"""{indent}const uint2 fsr412Cell = (gl_WorkGroupID.xy * uint2(8u)) + ({local_coord} >> 1u) + uint2(1u);
+{indent}const uint fsr412WordBase = ((16u * fsr412Cell.x) + ({row_stride}u * fsr412Cell.y)) >> 2u;
+"""
+    if direct:
+        # Full-grid Lite rounds up to eight. RG uses twice its cell count.
+        # Both dimensions are even, so every active quad has all four inputs.
+        binding = "device type_ByteAddressBuffer& InitializerBuffer"
+        if text.count(binding) != 1:
+            raise ValueError("Unexpected Lite initializer binding")
+        code = inputs + destination + f"""{indent}const uint4 fsr412In0 = quad_broadcast(fsr412Local, 0u);
+{indent}const uint4 fsr412In1 = quad_broadcast(fsr412Local, 1u);
+{indent}const uint4 fsr412In2 = quad_broadcast(fsr412Local, 2u);
+{indent}const uint4 fsr412In3 = quad_broadcast(fsr412Local, 3u);
+{indent}ScratchBuffer._m0[fsr412WordBase + fsr412Lane] = fsr412_quad_group(
+{indent}    InitializerBuffer._m0, fsr412Lane, fsr412In0, fsr412In1, fsr412In2, fsr412In3);"""
+        text = text[:match.start()] + code + text[match.end():]
+        text = text.replace(binding, "constant type_ByteAddressBuffer& InitializerBuffer")
+        helper = _PRE_QUAD_HELPER.replace("device const uint", "constant uint")
+        kernel = text.index("kernel void ")
+        return text[:kernel] + helper + "\n" + text[kernel:]
+
+    code = inputs + f"""{indent}const uint4 fsr412AcrossX = quad_shuffle_xor(fsr412Local, 1u);
 {indent}const uint4 fsr412AcrossY = quad_shuffle_xor(fsr412Local, 2u);
 {indent}const uint4 fsr412AcrossD = quad_shuffle_xor(fsr412Local, 3u);
 {indent}const uint4 fsr412In0 = fsr412Lane == 0u ? fsr412Local : fsr412Lane == 1u ? fsr412AcrossX : fsr412Lane == 2u ? fsr412AcrossY : fsr412AcrossD;
@@ -389,9 +439,7 @@ def pre_quad_routing(text: str) -> str:
 {indent}const uint2 fsr412QuadBase = (gl_WorkGroupID.xy * uint2(16u)) + ({local_coord} & ~uint2(1u));
 {indent}const bool fsr412QuadRight = fsr412QuadBase.x + 1u < MLSR_Optimized_Constants.width;
 {indent}const bool fsr412QuadBottom = fsr412QuadBase.y + 1u < MLSR_Optimized_Constants.height;
-{indent}const uint2 fsr412Cell = (gl_WorkGroupID.xy * uint2(8u)) + ({local_coord} >> 1u) + uint2(1u);
-{indent}const uint fsr412WordBase = ((16u * fsr412Cell.x) + ({row_stride}u * fsr412Cell.y)) >> 2u;
-{indent}if (fsr412QuadRight && fsr412QuadBottom)
+{destination}{indent}if (fsr412QuadRight && fsr412QuadBottom)
 {indent}{{
 {indent}    ScratchBuffer._m0[fsr412WordBase + fsr412Lane] = fsr412_quad_group(
 {indent}        InitializerBuffer._m0, fsr412Lane, fsr412In0, fsr412In1, fsr412In2, fsr412In3);

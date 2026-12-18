@@ -300,6 +300,7 @@ struct Session {
     bool modelLite = false;
     size_t scratchBytes = 0;
     bool preparedColor = false;
+    bool directColorTiles = false;
     bool temporalQuality = false, retrainedWeights = false;
     unsigned neuralTileSize = 0, liteCacheBytesPerPixel = 0;
     bool ultraPerformance = false, externalPostCnb = false;
@@ -499,8 +500,14 @@ public:
             if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
+        // Full-grid PRE and POST must both fit. RG can drop the FP32 cache
+        // only if its final pass reads the separate RGBA16F color texture.
+        const bool directColor = session->directColorTiles && (rgGeom.active
+            ? rgGeom.usePreTonemapped && session->kernels.count("pre_rg_direct")
+            : lite_pre_tile_fits(*session, p) && lite_post_tile_fits(*session, p));
         bool rgZeroTargets = false;
-        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error)) return fail(error);
+        if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets,
+                            metal4Buffer, directColor, error)) return fail(error);
         if (options.snapshot && !prepare_snapshot(*options.snapshot, frame, p, error)) return fail(error);
         FrameSlot *slot = acquire_slot(view, error);
         if (!slot) return fail(error);
@@ -653,7 +660,7 @@ public:
             }
             // prepare_color depends only on color and exposure. With direct
             // color and a stable neutral exposure it can overlap depth/MV copies.
-            const bool needNetPrepare = !rgSkip && session->preparedColor;
+            const bool needNetPrepare = !rgSkip && session->preparedColor && !directColor;
             const bool earlyPrepare = needNetPrepare && copied && b.color == frame.color &&
                 neutral && !updateExposure && !slot->snapshot && !slot->stageProfiler;
             if (earlyPrepare)
@@ -750,7 +757,11 @@ public:
                     // kernels (with optional tiled colour taps) while partial
                     // tiled mode stays on the unified POST.
                     std::string stage = name;
-                    if (name == "pre") {
+                    if (directColor && name == "pre") {
+                        stage = rgGeom.active ? "pre_rg_direct" : "pre_direct";
+                    } else if (directColor && name == "post") {
+                        stage = "post_direct";
+                    } else if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (lite_pre_tile_fits(*session, pNet) && session->kernels.count(stage + "_tile")) stage += "_tile";
                     } else if (name == "post") {
@@ -1068,7 +1079,8 @@ private:
         return target != nil;
     }
     bool ensure_targets(View &v, const Session &s, const Fsr4InputPrepared &p, const Frame &f, const Options &o,
-                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4, std::string &error) {
+                        const fsr41x_rg::Geometry &rg, bool &rgZeroTargets, bool metal4,
+                        bool directColor, std::string &error) {
         // Only transient targets use explicit Metal 4 ordering. Classic
         // can span encoders (profiling) and depends on automatic tracking.
         // Recreate temporaries on a switch back, preserving temporal state.
@@ -1106,7 +1118,8 @@ private:
         if (rg.active) {
             rgZeroTargets = v.rgIW != rg.iw || v.rgIH != rg.ih || !v.rgRecurrent[0] || !v.rgRecurrent[1] || !v.rgHeads;
             ok &= fit(v.rgHeads, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, false);
-            ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
+            if (directColor) v.rgPreReproj = nil;
+            else ok &= fit(v.rgPreReproj, MTLPixelFormatRGBA16Float, rg.iw, rg.ih, metal4);
             if (rg.usePreTonemapped) ok &= fit(v.rgPreparedColor, MTLPixelFormatRGBA16Float, p.rw, p.rh, metal4);
             else v.rgPreparedColor = nil;
             if (!p.lowResMV) ok &= fit(v.rgMotionRender, MTLPixelFormatRG16Float, p.rw, p.rh, metal4);
@@ -1120,7 +1133,9 @@ private:
                 v.zeroTargets = true;
             ok &= fit(v.recurrent, MTLPixelFormatRGBA8Unorm, p.alignedUW, p.alignedUH, false);
         }
-        if (s.preparedColor) {
+        if (directColor) {
+            v.preparedColor = nil;
+        } else if (s.preparedColor) {
             // Lite Lossy's prepared colour is consumed only by its own PRE/
             // POST pair. Half-float storage halves the bandwidth of all three
             // passes; exact Int8Lite keeps float32 for bit-exact parity.
@@ -1758,8 +1773,8 @@ private:
         if (rgHeadsTable) {
             if (v.rgPreparedColor) slot.resources.push_back(v.rgPreparedColor);
             if (v.rgMotionRender) slot.resources.push_back(v.rgMotionRender);
-            slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgPreReproj,
-                                                        v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
+            if (v.rgPreReproj) slot.resources.push_back(v.rgPreReproj);
+            slot.resources.insert(slot.resources.end(), {v.rgHeads, v.rgRecurrent[0], v.rgRecurrent[1], rgHeadsTable});
         }
         for(const auto &k:s.kernels) if(k.second.literalTables) slot.resources.push_back(k.second.literalTables);
         for (const auto &c:v.captures) slot.resources.push_back(c.second);
@@ -1895,6 +1910,7 @@ private:
         else if(name=="InitializerBuffer" || name=="t18_initializer") kind=KernelBufferBinding::Initializer;
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
+                stage=="pre_direct" || stage=="pre_rg_direct" || stage=="post_direct" ||
                 stage=="pre" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
                 stage=="post" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
@@ -1976,8 +1992,9 @@ private:
     void dispatch(id __strong &enc,bool m4,FrameSlot &slot,const Session &s,const std::string &name,MTLSize groups,const Bindings &b,bool publish=true) {
         if(slot.stageProfiler) {
             const std::string profiled =
-                (name=="pre_tile" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
+                (name=="pre_direct" || name=="pre_rg_direct" || name=="pre_tile" ||
+                 name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
+                (name=="post_direct" || name=="post_tile" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }
