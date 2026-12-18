@@ -613,6 +613,10 @@ class CrossoverReferenceTest(unittest.TestCase):
         spec.loader.exec_module(package)
         self.assertFalse(package.included("third_party/fsr4/internal/shaders/fsr4_model_v07_i8_quality/initializers.bin"))
         self.assertFalse(package.included("tests/crossover/test_crossover_reference.py"))
+        self.assertFalse(package.included("docs/reports/local.json"))
+        self.assertFalse(package.included("skills/example/SKILL.md"))
+        self.assertTrue(package.included("docs/benchmarks/m5-pr-integration.md"))
+        self.assertTrue(package.included("docs/benchmarks/lite-direct-color-m5.md"))
         for path in ("third_party/fsr4/internal/shaders/rcas.hlsl", "third_party/fsr411/initializers.bin",
                      "tools/crossover/crossover_fsr4.py", "src/live/fsr4_live.mm", "tools/bin/dxc", "Makefile"):
             self.assertTrue(package.included(path), path)
