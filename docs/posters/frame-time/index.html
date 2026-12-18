@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Время кадра. FSR 4 и ANR FG на Apple M5</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #f6f6ef; }
+  svg { display: block; width: 100%; height: auto; }
+  text { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; fill: #191e22; }
+  .mono { font-family: Menlo, "DejaVu Sans Mono", monospace; }
+  .muted { fill: #555c5e; }
+  .blue { fill: #2731d9; }
+  .ivory { fill: #faf9ec; }
+  .pale { fill: #dbe2ff; }
+  .lime { fill: #e4ff9c; }
+  .numeric { font-variant-numeric: tabular-nums; }
+  @page { size: 240mm 305.6mm; margin: 0; }
+  @media print { html, body { print-color-adjust: exact; } }
+</style>
+<svg id="poster" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1528" role="img" aria-labelledby="name description">
+  <title id="name">Время кадра. История оптимизации FSR 4 и ANR FG на Apple M5.</title>
+  <desc id="description">Сентябрь - ноябрь 2026 года. Шесть сравнений апскейлинга и три этапа генерации кадров. Считается время GPU, а не игровой FPS. Данные и ссылки на протоколы: sources.md.</desc>
+  <defs>
+    <pattern id="paper-grain" x="0" y="0" width="144" height="144" patternUnits="userSpaceOnUse">
+      <image id="grain" width="144" height="144"/>
+    </pattern>
+    <pattern id="raster" x="0" y="0" width="18" height="18" patternUnits="userSpaceOnUse">
+      <rect x="4" y="5" width="1.5" height="1.5" fill="#e8eaff" opacity=".34"/>
+    </pattern>
+    <pattern id="bar-ink" x="0" y="0" width="9" height="10" patternUnits="userSpaceOnUse">
+      <rect width="9" height="10" fill="#2935db"/>
+      <path d="M2 2v2m3 2v2" stroke="#fff" stroke-width=".8" opacity=".25"/>
+    </pattern>
+    <g id="register" fill="none" stroke="currentColor" stroke-width="1">
+      <path d="M-6 0h12M0-6v12"/>
+    </g>
+    <g id="mark" fill="currentColor">
+      <path d="M0 17 10 0h6L6 17zM10 17 20 0h6L16 17zM20 17 30 0h6L26 17z"/>
+    </g>
+  </defs>
+
+  <rect width="1200" height="1528" fill="#f6f6ef"/>
+  <rect width="1200" height="430" fill="#2631db"/>
+  <rect y="1448" width="1200" height="80" fill="#1c2224"/>
+  <rect width="1200" height="1528" fill="url(#paper-grain)"/>
+
+  <g id="cover">
+    <use href="#mark" transform="translate(53 26)" color="#f6f8e9"/>
+    <text x="102" y="43" font-size="28" font-weight="500" class="ivory">fsr4mac</text>
+    <text x="599" y="39" font-size="14" text-anchor="middle" class="mono pale">АРХИВ ПРОИЗВОДИТЕЛЬНОСТИ</text>
+    <text x="1146" y="39" font-size="16" text-anchor="end" class="mono ivory">23.09 - 25.11.2026</text>
+    <path d="M53 62H1147" stroke="#a7b5ff" stroke-opacity=".66"/>
+
+    <text x="54" y="112" font-size="15" class="mono pale">ИСТОРИЯ ОПТИМИЗАЦИИ</text>
+    <text x="47" y="222" font-size="123" font-weight="300" class="ivory">Время</text>
+    <text x="47" y="321" font-size="123" font-weight="300" class="ivory">кадра.</text>
+    <text x="54" y="381" font-size="29" class="ivory">FSR 4 и ANR FG на Apple M5</text>
+
+    <rect x="502" y="91" width="641" height="275" fill="url(#raster)"/>
+    <g color="#c1caff" opacity=".76">
+      <use href="#register" transform="translate(502 91)"/>
+      <use href="#register" transform="translate(1144 91)"/>
+      <use href="#register" transform="translate(502 365)"/>
+      <use href="#register" transform="translate(1144 365)"/>
+    </g>
+    <g stroke="#a7b5ff" opacity=".42" fill="none" stroke-width="1">
+      <path d="M523 216h47m-34 9h38m-60 10h40M711 118h38m-28 8h23M1037 340h54m-38-8h20"/>
+      <path d="M535 333h570" stroke-dasharray="1 8"/>
+    </g>
+    <image id="chronograph" x="476" y="76" width="680" height="317"/>
+    <g class="mono" font-size="13.5">
+      <path d="M595 374v8m195-8v8m195-8v8" stroke="#e1e8ff"/>
+      <text x="595" y="401" text-anchor="middle" class="mono pale">t = 0 / исходный</text>
+      <text x="790" y="401" text-anchor="middle" class="mono lime">t = ½ / новый</text>
+      <text x="985" y="401" text-anchor="middle" class="mono ivory">t = 1 / исходный</text>
+    </g>
+  </g>
+
+  <g id="upscaling">
+    <rect x="54" y="460" width="9" height="9" fill="#2935dc"/>
+    <text x="76" y="470" font-size="16" class="mono blue">01 / АПСКЕЙЛИНГ</text>
+    <text x="50" y="545" font-size="74" font-weight="400">FSR 4</text>
+    <text x="423" y="470" font-size="14" class="mono muted">СЕНТЯБРЬ</text>
+    <text x="1146" y="470" font-size="14" text-anchor="end" class="mono blue">ПОСЛЕДНИЙ РЕЛИЗ</text>
+    <text x="420" y="535" font-size="59" font-weight="300" class="numeric">12,70<tspan font-size="29"> мс</tspan></text>
+    <text x="423" y="563" font-size="16" class="mono muted">4.0.2 / FP16</text>
+    <text x="1147" y="535" font-size="73" font-weight="300" class="blue numeric" text-anchor="end">2,09<tspan font-size="33"> мс</tspan></text>
+    <text x="1146" y="563" font-size="16" text-anchor="end" class="mono muted">v4.2 / Lite Lossy, p50</text>
+    <path d="M54 586H1146" stroke="#232827" stroke-width="1.4"/>
+
+    <g class="mono" font-size="15">
+      <text x="54" y="615" class="mono muted">ДАТА</text>
+      <text x="165" y="615" class="mono muted">МОДЕЛЬ / СРАВНЕНИЕ</text>
+      <text x="495" y="615" class="mono muted">ЭКОНОМИЯ ВРЕМЕНИ GPU</text>
+      <text x="1015" y="615" class="mono muted" text-anchor="end">ДО, МС</text>
+      <text x="1146" y="615" class="mono muted" text-anchor="end">ПОСЛЕ, МС</text>
+    </g>
+    <g id="fsr-grid"></g>
+    <g id="fsr-rows"></g>
+    <text x="54" y="997" font-size="17.5" class="muted">Полосы показывают экономию внутри каждого теста. Складывать проценты разных строк нельзя.</text>
+    <path d="M54 1022H1146" stroke="#222827" stroke-width="1.4"/>
+  </g>
+
+  <g id="frame-generation">
+    <path d="M54 1058l5-5 5 5-5 5z" fill="#2935dc"/>
+    <text x="76" y="1064" font-size="16" class="mono blue">02 / ГЕНЕРАЦИЯ КАДРОВ</text>
+    <text x="50" y="1139" font-size="74" font-weight="400">ANR FG</text>
+    <text x="423" y="1064" font-size="14" class="mono muted">ДЕБЮТ ANR</text>
+    <text x="1146" y="1064" font-size="14" text-anchor="end" class="mono blue">ПОСЛЕДНИЙ РЕЛИЗ</text>
+    <text x="420" y="1129" font-size="59" font-weight="300" class="numeric">4,07<tspan font-size="29"> мс</tspan></text>
+    <text x="423" y="1157" font-size="16" class="mono muted">v3.1 / V.B14, 2× native, p50</text>
+    <text x="1147" y="1129" font-size="73" font-weight="300" class="blue numeric" text-anchor="end">3,18<tspan font-size="33"> мс</tspan></text>
+    <text x="1146" y="1157" font-size="16" text-anchor="end" class="mono muted">v4.2 / V.B20, 2×, p10</text>
+    <path d="M54 1176H1146" stroke="#232827" stroke-width="1.4"/>
+
+    <text x="54" y="1206" font-size="15" class="mono muted">ОТ V.B14 К V.B20</text>
+    <path d="M575 1197v224" stroke="#c3c6bf"/>
+    <path d="M60 1244v112" stroke="#a2a9a2"/>
+    <circle cx="60" cy="1244" r="4.3" fill="#2731d9"/>
+    <circle cx="60" cy="1351" r="4.3" fill="#2731d9"/>
+
+    <text x="81" y="1249" font-size="16" class="mono blue">13.11 / v3.1</text>
+    <text x="81" y="1280" font-size="24.5" font-weight="500">Появился ANR 2×</text>
+    <text x="81" y="1306" font-size="18.5" class="muted">V.B14: 4,07 мс native, 3,83 мс packed (p50).</text>
+
+    <text x="81" y="1356" font-size="16" class="mono blue">25.11 / v4.1</text>
+    <text x="81" y="1387" font-size="24.5" font-weight="500">V.B20 добавил режим 3×</text>
+    <text x="81" y="1413" font-size="18.5" class="muted">В 2× время на 11,7% ниже, чем у V.B14 packed.</text>
+
+    <text x="606" y="1206" font-size="15" class="mono muted">V.B20 / 1080p PQ10 / ВРЕМЯ GPU, МС · p10</text>
+    <g id="anr-chart"></g>
+  </g>
+
+  <g id="colophon">
+    <text x="54" y="1479" font-size="16.5" class="ivory">Это время работы GPU, не игровой FPS. Выход: 1080p, кроме 11.10 и 25.10 у FSR (1712 × 1112).</text>
+    <text x="54" y="1506" font-size="16.5" class="pale">Старт и финал сняты разными методами. p50 (медиана) и p10 (10-й процентиль) несопоставимы напрямую.</text>
+    <use href="#mark" transform="translate(1105 1479)" color="#e4ff9c"/>
+  </g>
+</svg>
+<script src="motion.js"></script>
+<script src="plate.js"></script>
+</html>

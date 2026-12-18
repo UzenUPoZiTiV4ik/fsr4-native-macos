@@ -1,0 +1,383 @@
+{
+  "device": "Apple M5",
+  "system": "macOS 27.0.1 (26A434)",
+  "low_power_mode": false,
+  "baseline_commit": "9700006824f58ff16581559d8b918d5ccedb9ed2",
+  "order": [
+    "before",
+    "after",
+    "after",
+    "before",
+    "before",
+    "after",
+    "after",
+    "before"
+  ],
+  "statistic": "Median of the four per-run medians per revision; negative change is lower time. No game FPS measurements.",
+  "runs": [
+    {
+      "name": "ANR 2x live x86_64",
+      "scope": "CPU",
+      "frames_per_run": 96,
+      "before_ms": 0.373553,
+      "after_ms": 0.047355,
+      "change_pct": -87.323,
+      "run_medians_ms": [
+        0.359917,
+        0.046604,
+        0.047209,
+        0.374105,
+        0.373,
+        0.0475,
+        0.047583,
+        0.375709
+      ]
+    },
+    {
+      "name": "ANR 2x live arm64",
+      "scope": "CPU",
+      "frames_per_run": 96,
+      "before_ms": 0.261375,
+      "after_ms": 0.044782,
+      "change_pct": -82.867,
+      "run_medians_ms": [
+        0.297895,
+        0.044979,
+        0.044854,
+        0.259958,
+        0.261042,
+        0.044521,
+        0.044709,
+        0.261708
+      ]
+    },
+    {
+      "name": "ANR 2x",
+      "scope": "GPU",
+      "frames_per_run": 96,
+      "before_ms": 2.960479,
+      "after_ms": 2.926604,
+      "change_pct": -1.144,
+      "run_medians_ms": [
+        2.953292,
+        2.916542,
+        2.926125,
+        2.960708,
+        2.96025,
+        2.933958,
+        2.927083,
+        2.962708
+      ]
+    },
+    {
+      "name": "ANR 3x",
+      "scope": "GPU",
+      "frames_per_run": 96,
+      "before_ms": 4.379104,
+      "after_ms": 4.32125,
+      "change_pct": -1.321,
+      "run_medians_ms": [
+        4.358167,
+        4.313625,
+        4.317083,
+        4.38175,
+        4.377,
+        4.325417,
+        4.329458,
+        4.381208
+      ]
+    },
+    {
+      "name": "ANR no-mpp",
+      "scope": "GPU",
+      "frames_per_run": 96,
+      "before_ms": 3.28425,
+      "after_ms": 3.249771,
+      "change_pct": -1.05,
+      "run_medians_ms": [
+        3.28225,
+        3.242333,
+        3.263292,
+        3.286042,
+        3.283208,
+        3.248375,
+        3.251167,
+        3.285292
+      ]
+    },
+    {
+      "name": "1080p lite full",
+      "scope": "GPU",
+      "frames_per_run": 256,
+      "before_ms": 2.201042,
+      "after_ms": 2.209125,
+      "change_pct": 0.367,
+      "run_medians_ms": [
+        2.297104,
+        2.243229,
+        2.213375,
+        2.196417,
+        2.205667,
+        2.204875,
+        2.176187,
+        2.167833
+      ]
+    },
+    {
+      "name": "1080p lite-lossy full",
+      "scope": "GPU",
+      "frames_per_run": 128,
+      "before_ms": 2.285313,
+      "after_ms": 2.217667,
+      "change_pct": -2.96,
+      "run_medians_ms": [
+        2.372062,
+        2.245438,
+        2.209542,
+        2.291938,
+        2.278688,
+        2.225792,
+        2.199188,
+        2.271938
+      ]
+    },
+    {
+      "name": "1080p lite-lossy reused",
+      "scope": "GPU",
+      "frames_per_run": 128,
+      "before_ms": 1.100187,
+      "after_ms": 1.039,
+      "change_pct": -5.562,
+      "run_medians_ms": [
+        1.150542,
+        1.039396,
+        1.042958,
+        1.102917,
+        1.097458,
+        1.038604,
+        1.033542,
+        1.09
+      ]
+    },
+    {
+      "name": "1080p lite-lossy-tiled full",
+      "scope": "GPU",
+      "frames_per_run": 64,
+      "before_ms": 2.293948,
+      "after_ms": 2.221365,
+      "change_pct": -3.164,
+      "run_medians_ms": [
+        2.293063,
+        2.323521,
+        2.190729,
+        2.29275,
+        2.294833,
+        2.224604,
+        2.218125,
+        2.318458
+      ]
+    },
+    {
+      "name": "1080p lite-lossy-tiled partial",
+      "scope": "GPU",
+      "frames_per_run": 192,
+      "before_ms": 2.281437,
+      "after_ms": 2.22126,
+      "change_pct": -2.638,
+      "run_medians_ms": [
+        2.290708,
+        2.295229,
+        2.191563,
+        2.286292,
+        2.275667,
+        2.227563,
+        2.214958,
+        2.276583
+      ]
+    },
+    {
+      "name": "2160p lite full",
+      "scope": "GPU",
+      "frames_per_run": 96,
+      "before_ms": 8.24324,
+      "after_ms": 8.237198,
+      "change_pct": -0.073,
+      "run_medians_ms": [
+        8.157646,
+        8.183667,
+        8.185062,
+        8.214229,
+        8.27225,
+        8.289333,
+        8.308896,
+        8.431375
+      ]
+    },
+    {
+      "name": "2160p lite-lossy full",
+      "scope": "GPU",
+      "frames_per_run": 48,
+      "before_ms": 9.082615,
+      "after_ms": 8.708188,
+      "change_pct": -4.122,
+      "run_medians_ms": [
+        8.786021,
+        8.686917,
+        8.729458,
+        9.081896,
+        9.083333,
+        8.612854,
+        8.8365,
+        9.251563
+      ]
+    },
+    {
+      "name": "2160p lite-lossy reused",
+      "scope": "GPU",
+      "frames_per_run": 48,
+      "before_ms": 4.225958,
+      "after_ms": 4.037646,
+      "change_pct": -4.456,
+      "run_medians_ms": [
+        4.212271,
+        4.039292,
+        4.058667,
+        4.227854,
+        4.224063,
+        4.025083,
+        4.036,
+        4.24125
+      ]
+    },
+    {
+      "name": "2160p lite-lossy-tiled full",
+      "scope": "GPU",
+      "frames_per_run": 24,
+      "before_ms": 9.135052,
+      "after_ms": 8.762073,
+      "change_pct": -4.083,
+      "run_medians_ms": [
+        9.174125,
+        8.509062,
+        8.811,
+        9.095979,
+        9.467375,
+        8.713146,
+        9.124833,
+        8.652083
+      ]
+    },
+    {
+      "name": "2160p lite-lossy-tiled partial",
+      "scope": "GPU",
+      "frames_per_run": 72,
+      "before_ms": 8.968563,
+      "after_ms": 8.688427,
+      "change_pct": -3.124,
+      "run_medians_ms": [
+        8.953917,
+        8.609917,
+        8.766937,
+        8.983208,
+        9.128083,
+        8.590438,
+        8.972667,
+        8.935083
+      ]
+    }
+  ],
+  "quality": {
+    "fsr": {
+      "lite_mpp": [
+        {
+          "frame": 0,
+          "rgba16f_byte_equal": true,
+          "rgb_max_abs": 0,
+          "rgb_psnr_unit_peak_db": null
+        },
+        {
+          "frame": 1,
+          "rgba16f_byte_equal": true,
+          "rgb_max_abs": 0,
+          "rgb_psnr_unit_peak_db": null
+        }
+      ],
+      "lite_simd": [
+        {
+          "frame": 0,
+          "rgba16f_byte_equal": true,
+          "rgb_max_abs": 0,
+          "rgb_psnr_unit_peak_db": null
+        },
+        {
+          "frame": 1,
+          "rgba16f_byte_equal": true,
+          "rgb_max_abs": 0,
+          "rgb_psnr_unit_peak_db": null
+        }
+      ],
+      "lossy_mpp": [
+        {
+          "frame": 0,
+          "rgba16f_byte_equal": false,
+          "rgb_max_abs": 0.0947265625,
+          "rgb_psnr_unit_peak_db": 49.0078
+        },
+        {
+          "frame": 1,
+          "rgba16f_byte_equal": false,
+          "rgb_max_abs": 0.11181640625,
+          "rgb_psnr_unit_peak_db": 49.3142
+        }
+      ]
+    },
+    "anr": {
+      "2x": {
+        "out.bin": {
+          "max_rgb10_error": 1,
+          "max_changed_channels": 2,
+          "worst_psnr_db": 125.1257
+        }
+      },
+      "3x": {
+        "out.bin": {
+          "max_rgb10_error": 0,
+          "max_changed_channels": 0,
+          "worst_psnr_db": null
+        },
+        "out2.bin": {
+          "max_rgb10_error": 0,
+          "max_changed_channels": 0,
+          "worst_psnr_db": null
+        }
+      },
+      "no-mpp": {
+        "out.bin": {
+          "max_rgb10_error": 1,
+          "max_changed_channels": 2,
+          "worst_psnr_db": 125.1257
+        }
+      }
+    }
+  },
+  "anr_fixture_sha256": {
+    "color0.bin": "73b1eac6a281ad238c105b00ce990d82355b2a13b972bb00cf996d6f9b1d9391",
+    "color1.bin": "981ad326721789f2ea6ee97564dfd52298f7e8f3442ee468dc0c59211e9473c1",
+    "depth0.bin": "a4e0fe199736eff54c07d50648dc5fa15616e30a28d4a000d9adb01c6c4360b2",
+    "depth1.bin": "a4e0fe199736eff54c07d50648dc5fa15616e30a28d4a000d9adb01c6c4360b2",
+    "frame.bin": "6cedeb3dab3196f8c5e992add8179365486ebd68b7bd95ce29694658f9ee75a0",
+    "frame0.bin": "ab50b4e5a2f324f7fcdb77c294217ad9fb17b11dc0f41f47962d8d5ef23ad84e",
+    "motion0.bin": "2534b048c01cdf618e21d51c360d879ef1de7997000a1e53cb230fcf0b3c3993",
+    "motion10.bin": "2534b048c01cdf618e21d51c360d879ef1de7997000a1e53cb230fcf0b3c3993"
+  },
+  "anr_library_sha256": {
+    "before": {
+      "kernels.metallib": "92ad4158fb1b59857ae10baa49af0cb2080d9a0c8828b463c9f3571cac5d396d",
+      "kernels_mpp.metallib": "774d96d3f6e3893bf468f07d48971dd598959279be9a605b36e19da7b8c60ffd"
+    },
+    "after": {
+      "kernels.metallib": "5e05ebbbcf2780bcd827e59e2a19343223ac5040f981d65c311e1c374aedba71",
+      "kernels_mpp.metallib": "69ceb1f5a673e68f85b5131511fcba9d5176d3fa5a32db08ff2595ce16ae412d"
+    }
+  }
+}
