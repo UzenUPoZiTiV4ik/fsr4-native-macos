@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// ANR owns the FG method only while selected (ANR 2x or ANR 3x). MetalFX restores
-// its original IMP: no per-frame mode polling, ANR mutex, copies or kernels on native FG.
+// The launcher observes native FG as well as ANR. Standalone builds restore
+// the original MetalFX IMP when ANR is off.
 // When ANR 3x is selected, a lightweight presentation hook inserts the t=2/3 interpolated
 // frame immediately after OutputInterpolated (t=1/3) on the caller's exact Metal 3 or Metal 4 queue.
 #import <Foundation/Foundation.h>
@@ -19,6 +19,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern id<MTLLibrary> fsr4_anr_helpers(id<MTLDevice>, NSString *, NSError **);
+#ifdef FSR4_NATIVE_OVERRIDE
+extern "C" void fsr4_configure_provider(void);
+extern "C" id fsr4_fg_monitor(void);
+extern "C" id fsr4_fg_begin(id, id);
+extern "C" void fsr4_fg_end(id, id, id, unsigned);
+extern "C" int fsr4_anr_is_3x_active(void);
+#endif
 
 static IMP originalNew = NULL, originalNew4 = NULL;
 static const void *lifetimeKey = &lifetimeKey;
@@ -52,6 +61,9 @@ static AnrEncodeHook slots[8];
 @public
     std::atomic<bool> resetPending, originalDirty;
     IMP original;
+#ifdef FSR4_NATIVE_OVERRIDE
+    id monitor;
+#endif
 }
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, assign) void *owner;
@@ -108,6 +120,9 @@ static void setEncode(Class cls, IMP original, IMP replacement) {
         logHook("foreign FG encode retained; no competing swizzle", cls);
         return;
     }
+#ifdef FSR4_NATIVE_OVERRIDE
+    if (replacement == original) replacement = (IMP)resetNativeOnce;
+#endif
     if (current == replacement) return;
     class_addMethod(cls, sel, original, method_getTypeEncoding(m));
     method_setImplementation(class_getInstanceMethod(cls, sel), replacement);
@@ -166,11 +181,11 @@ static id<MTLRenderPipelineState> getPresentPSO(id<MTLDevice> device, MTLPixelFo
     auto it = res.renderPSOs.find(fmt);
     if (it != res.renderPSOs.end()) return it->second;
     if (!res.helperLib) {
-        const char *root = getenv("FSR4_ROOT");
+        const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
         if (!root || !*root) return nil;
         NSString *path = [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
         NSError *err = nil;
-        res.helperLib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
+        res.helperLib = fsr4_anr_helpers(device, path, &err);
         if (!res.helperLib) return nil;
     }
     id<MTLFunction> vs = [res.helperLib newFunctionWithName:@"anr_present_vs"];
@@ -782,14 +797,14 @@ static NSUInteger optionalExtent(id object, const char *name) {
     return ((NSUInteger(*)(id, SEL))objc_msgSend)(object, sel);
 }
 
-static int replace(id object, id command) {
+static int replace(id object, id command, id originalCommand) {
     id<MTLFXFrameInterpolatorBase> fg = object;
     if ([objc_getAssociatedObject(object, distortionKey) boolValue]) {
         fsr4_anr_set_inactive("ANR: distortion texture unsupported");
         return 0;
     }
     if (selectedMode.load(std::memory_order_acquire) == 2 && fg.colorTexture.device) {
-        ensurePresentHooks(fg.colorTexture.device, command);
+        ensurePresentHooks(fg.colorTexture.device, originalCommand);
         retireCompletedM4SlotsForDevice(fg.colorTexture.device);
     }
     Fsr4AnrFrame f = {};
@@ -877,6 +892,18 @@ static int replace(id object, id command) {
     return fsr4_anr_encode_frame(&f);
 }
 
+static void nativeFrame(AnrOwnerLifetime *life, IMP original, id self, SEL selector, id command) {
+#ifdef FSR4_NATIVE_OVERRIDE
+    id monitor = life ? life->monitor : nil;
+    id sampled = fsr4_fg_begin(monitor, command);
+    ((void(*)(id, SEL, id))original)(self, selector, sampled);
+    fsr4_fg_end(monitor, command, sampled, 1);
+#else
+    (void)life;
+    ((void(*)(id, SEL, id))original)(self, selector, command);
+#endif
+}
+
 static void resetNativeOnce(id self, SEL selector, id command) {
     @autoreleasepool {
         AnrOwnerLifetime *life = objc_getAssociatedObject(self, lifetimeKey);
@@ -884,7 +911,7 @@ static void resetNativeOnce(id self, SEL selector, id command) {
         if (!original) return;
         if (life && !life->resetPending.load(std::memory_order_acquire)
             && !life->originalDirty.load(std::memory_order_acquire)) {
-            ((void(*)(id, SEL, id))original)(self, selector, command);
+            nativeFrame(life, original, self, selector, command);
             return;
         }
         id<MTLFXFrameInterpolatorBase> fg = self;
@@ -895,7 +922,7 @@ static void resetNativeOnce(id self, SEL selector, id command) {
             reset |= life->originalDirty.exchange(false, std::memory_order_acq_rel);
         }
         if (reset) fg.shouldResetHistory = YES;
-        ((void(*)(id, SEL, id))original)(self, selector, command);
+        nativeFrame(life, original, self, selector, command);
         fg.shouldResetHistory = previous;
         if (selectedMode.load(std::memory_order_acquire) == 0) {
             std::lock_guard<std::mutex> lock(methodMutex);
@@ -916,9 +943,17 @@ static void encode(id self, SEL selector, id command) {
             resetNativeOnce(self, selector, command);
             return;
         }
-        int result = replace(self, command);
         AnrOwnerLifetime *life = objc_getAssociatedObject(self, lifetimeKey);
+        id sampled = command;
+#ifdef FSR4_NATIVE_OVERRIDE
+        id monitor = life ? life->monitor : nil;
+        sampled = fsr4_fg_begin(monitor, command);
+#endif
+        int result = replace(self, sampled, command);
         if (result == 1) {
+#ifdef FSR4_NATIVE_OVERRIDE
+            fsr4_fg_end(monitor, command, sampled, fsr4_anr_is_3x_active() ? 3 : 2);
+#endif
             if (life) life->originalDirty.store(true, std::memory_order_release);
             return;
         }
@@ -931,7 +966,11 @@ static void encode(id self, SEL selector, id command) {
             reset |= life->originalDirty.exchange(false, std::memory_order_acq_rel);
         }
         if (reset) fg.shouldResetHistory = YES;
-        ((void(*)(id, SEL, id))original)(self, selector, command);
+        ((void(*)(id, SEL, id))original)(self, selector, sampled);
+#ifdef FSR4_NATIVE_OVERRIDE
+        // Priming presents the original frame. It is not an ANR-generated frame.
+        fsr4_fg_end(monitor, command, sampled, result == 2 ? 0 : 4);
+#endif
         fg.shouldResetHistory = previous;
     }
 }
@@ -940,6 +979,9 @@ static void remember(id object, id descriptor, id<MTLDevice> device) {
     if (!object) return;
     AnrOwnerLifetime *life = [AnrOwnerLifetime new];
     life.device = device;
+#ifdef FSR4_NATIVE_OVERRIDE
+    life->monitor = fsr4_fg_monitor();
+#endif
     life.owner = (__bridge void *)object;
     objc_setAssociatedObject(object, lifetimeKey, life, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     BOOL distortion = NO;
@@ -979,7 +1021,10 @@ static void remember(id object, id descriptor, id<MTLDevice> device) {
             slot.original.store(current);
             slot.cls.store(cls, std::memory_order_release);
             if (selectedMode.load() != 0) setEncode(cls, current, (IMP)encode);
-            logHook(selectedMode.load() != 0 ? "hooked encode" : "native FG encode retained", cls);
+#ifdef FSR4_NATIVE_OVERRIDE
+            else if (life->monitor) setEncode(cls, current, (IMP)resetNativeOnce);
+#endif
+            logHook(selectedMode.load() != 0 ? "hooked encode" : "native FG encode", cls);
             return;
         }
     }
@@ -1002,6 +1047,26 @@ static id newFG4(id self, SEL selector, id device, id compiler) {
 
 __attribute__((constructor)) static void initializeFG() {
     @autoreleasepool {
+        // The two constructors can run in either order. Resolve the provider
+        // independently even when temporal upscaling is set to passthrough.
+#ifdef FSR4_NATIVE_OVERRIDE
+        if (!getenv("FSR4_ROOT")) fsr4_configure_provider();
+        if (!getenv("FSR4_GLOBAL_MODE")) return;
+        if (!getenv("FSR4_BOTTLE_ASSETS")) setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
+#endif
+        if (getenv("FSR4_GLOBAL_MODE")) {
+            NSString *support = [NSHomeDirectory() stringByAppendingPathComponent:
+                @"Library/Application Support/fsr4-native-macos"];
+            if (getenv("FSR4_BOTTLE_ASSETS")) support = @(getenv("FSR4_ROOT"));
+            NSString *runtime = [support stringByAppendingPathComponent:@"ANR/current"];
+            if (!getenv("FSR4_ANR_RUNTIME")) {
+                if (![NSFileManager.defaultManager isReadableFileAtPath:
+                      [runtime stringByAppendingPathComponent:@"manifest.json"]]) return;
+                setenv("FSR4_ANR_RUNTIME", runtime.stringByResolvingSymlinksInPath.fileSystemRepresentation, 0);
+            }
+            NSString *settings = [support stringByAppendingPathComponent:@"dist/crossover/fg-settings.conf"];
+            setenv("FSR4_FG_SETTINGS", settings.fileSystemRepresentation, 0);
+        }
         Class cls = objc_getClass("MTLFXFrameInterpolatorDescriptor");
         if (!cls) {
             logHook("FG descriptor unavailable", Nil);
@@ -1024,6 +1089,6 @@ __attribute__((constructor)) static void initializeFG() {
                                   500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(settingsTimer, ^{ fsr4_anr_refresh_settings(); });
         dispatch_resume(settingsTimer);
-        logHook("descriptor hooks ready; native MetalFX has no frame hook", cls);
+        logHook("descriptor hooks ready", cls);
     }
 }

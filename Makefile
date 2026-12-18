@@ -439,14 +439,19 @@ clean:
 	rm -f $(BINDIR)/fsr4mac $(BINDIR)/gen_testcase $(BINDIR)/compare $(BINDIR)/bilin $(BINDIR)/bin2png
 	rm -f build/obj/fsr411_cli.o build/obj/fsr412_cli.o
 
-# Installer app (tools/installer): SwiftUI front end for crossover_fsr4.py.
-INSTALLER_CORE := $(filter-out %/App.swift %/ContentView.swift,$(wildcard tools/installer/Sources/*.swift))
+# Installer app (tools/installer): SwiftUI launcher with the shared Swift bottle installer.
+INSTALLER_CORE := $(filter-out %/App.swift %/ContentView.swift %/NotProtonView.swift %/FrameGeneration.swift,$(wildcard tools/installer/Sources/*.swift))
 INSTALLER_VERSION ?= dev
+
+.PHONY: release
+release:
+	python3 tools/installer/release.py "$(INSTALLER_VERSION)"
 
 installer:
 	python3 tools/installer/build_app.py $(INSTALLER_VERSION) --dmg
 
 test-installer:
+	python3 tests/installer/test_provider_id.py
 	mkdir -p build/tests
 	xcrun swiftc -swift-version 6 -target arm64-apple-macos$(FSR4_MIN_MACOS) $(INSTALLER_CORE) tests/installer/main.swift -o build/tests/installer_test
 	build/tests/installer_test

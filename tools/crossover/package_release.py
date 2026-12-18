@@ -16,6 +16,7 @@ import io
 import json
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -28,8 +29,7 @@ EXCLUDE_PREFIXES = (
     "build/anr",  # proprietary models, kernel packs and recordings stay local
     "tests/netal",  # initialization harness is a source-only developer tool
     "tests/", "tools/bench/", "tools/installer/", "tools/fsr411/test_", "docs/benchmarks/",
-    "docs/FSR402_", "docs/GUIDE_FSR402", "docs/HARDWARE_FSR402", "patches/",
-    "build_shaders.sh", "TESTDATA.md", "VERIFICATION.md", ".gitignore",
+    "patches/", "build_shaders.sh", ".gitignore",
 )
 
 
@@ -87,11 +87,32 @@ def model_payload(root=ROOT):
     return files
 
 
+def build_bottle_cli(output):
+    """Only the standalone ZIP needs a command-line entry point."""
+    installer = ROOT / "tools/installer"
+    shared = [installer / "Sources" / (name + ".swift")
+              for name in ("Shell", "SystemCheck", "Bottles", "Payload", "BottleInstaller")]
+    subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "6", "-parse-as-library",
+                    "-target", "arm64-apple-macos26.0", *shared,
+                    installer / "BottleTool/Install.swift", "-o", output], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", output], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", output], check=True)
+
+
+def prebuilt_files(resources):
+    for folder in ("CrossOver", "NativeRuntime/build", "NativeRuntime/src", "NativeRuntime/third_party"):
+        for path in sorted((resources / folder).rglob("*")):
+            if path.is_file():
+                yield path.relative_to(resources)
+    yield Path("NativeRuntime/libfsr4hook.dylib")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("version")
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--out", default=str(ROOT / "dist" / "release"))
+    p.add_argument("--prebuilt", type=Path, help="FSR4Mac.app/Contents/Resources")
     args = p.parse_args()
 
     name = f"fsr4-mac-{args.version}-crossover"
@@ -102,6 +123,15 @@ def main():
     model_files=model_payload()
     with tarfile.open(fileobj=io.BytesIO(tar)) as src, \
             zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as dst:
+        if args.prebuilt:
+            with tempfile.TemporaryDirectory() as tmp:
+                cli = Path(tmp) / "fsr4-bottle"
+                build_bottle_cli(cli)
+                dst.write(cli, f"{name}/CrossOver/fsr4-bottle")
+                count += 1
+            for relative in prebuilt_files(args.prebuilt):
+                dst.write(args.prebuilt / relative, f"{name}/{relative}")
+                count += 1
         for member in src.getmembers():
             if not member.isfile() or not included(member.name):
                 continue
@@ -110,7 +140,8 @@ def main():
             info.compress_type = zipfile.ZIP_DEFLATED
             dst.writestr(info, src.extractfile(member).read())
             count += 1
-        guide = (ROOT / "tools" / "crossover" / "INSTALL.md").read_bytes()
+        # The top-level copy is two directories above the source guide.
+        guide = src.extractfile("tools/crossover/INSTALL.md").read().replace(b"](../../", b"](")
         info = zipfile.ZipInfo(f"{name}/INSTALL.md", date_time=(2026, 1, 1, 0, 0, 0))
         info.external_attr = 0o100644 << 16
         info.compress_type = zipfile.ZIP_DEFLATED

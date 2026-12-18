@@ -189,6 +189,23 @@ int main() { @autoreleasepool { try {
     for (NSView *view in panel.panel.contentView.subviews)
         require(NSContainsRect(panel.panel.contentView.bounds,view.frame), "panel control clipped");
     [panel.panel close];
+    g_managed = true;
+    panel = [PanelApp new]; [panel build]; [panel.timer invalidate]; [panel.panel orderOut:nil];
+    require(panel.globalPicker.numberOfItems == 8 && !panel.modeSlider, "managed mode menu missing");
+    require(!panel.frameGeneration.enabled, "ANR unavailable before import");
+    for (int profile : {2, 5, 7, 4, -1}) {
+        [panel.globalPicker selectItemWithTag:profile];
+        [panel changed:panel.globalPicker];
+        require(global_profile() == profile, "panel did not change global profile");
+        check_layout(panel.panel.contentView);
+    }
+    require(set_global_profile(5), "launcher change failed");
+    [panel refresh];
+    require(panel.globalPicker.selectedTag == 5, "external mode not picked up");
+    [panel.pixelFix performClick:nil];
+    require(panel.fixStrength.enabled == (panel.pixelFix.state == NSControlStateValueOn), "pixel fix state mismatch");
+    require(global_profile() == 5, "pixel fix replaced global mode");
+    [panel.panel close];
     require([NSFileManager.defaultManager removeItemAtPath:[NSString stringWithUTF8String:g_root.c_str()] error:&error], "fixture cleanup failed");
     puts("panel AppKit interactions/layout passed"); return 0;
 } catch(const std::exception &e) { fprintf(stderr,"panel AppKit: %s\n",e.what()); return 1; } } }

@@ -691,6 +691,36 @@ inline float tg_atomic_add_f32(threadgroup float *ptr, float delta) {
     return head + helper + body
 
 
+def metal_tools():
+    # Xcode may cache a stub in XcodeDefault even while the real component
+    # is mounted. Resolve both binaries once, before starting worker threads.
+    def directories():
+        for flags in ([], ["--no-cache"]):
+            for tool in ("metallib", "metal"):
+                result = subprocess.run(["/usr/bin/xcrun", *flags, "--find", tool],
+                                        capture_output=True, text=True, timeout=30)
+                if result.returncode == 0 and result.stdout.startswith("/"):
+                    yield Path(result.stdout.strip()).parent
+        result = subprocess.run(["/usr/bin/xcodebuild", "-showComponent", "MetalToolchain"],
+                                capture_output=True, text=True, timeout=30)
+        for line in result.stdout.splitlines():
+            if line.startswith("Toolchain Search Path: /"):
+                yield Path(line.split(": ", 1)[1]) / "Metal.xctoolchain/usr/bin"
+
+    seen = set()
+    for directory in directories():
+        if directory in seen:
+            continue
+        seen.add(directory)
+        compiler, linker = directory / "metal", directory / "metallib"
+        if not compiler.is_file() or not linker.is_file():
+            continue
+        probe = subprocess.run([str(compiler), "--version"], capture_output=True, text=True, timeout=30)
+        if probe.returncode == 0 and "metal version" in probe.stdout + probe.stderr:
+            return str(compiler), str(linker)
+    raise ValueError("Missing Metal Toolchain")
+
+
 # Kernels whose depth-tie comparisons or scatter-weight accumulation depend on
 # IEEE rounding; the remaining neural/blend kernels stay in default fast-math.
 STRICT_MATH_KERNELS = frozenset({
@@ -701,7 +731,7 @@ STRICT_MATH_KERNELS = frozenset({
 
 
 def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kernel_key=None, backend="packed",
-                         *, unoptimized=False):
+                         *, unoptimized=False, compiler=None):
     spv_path = work_dir / (entry_name + ".spv")
     msl_path = work_dir / (entry_name + ".metal")
     air_path = work_dir / (entry_name + ".air")
@@ -751,7 +781,7 @@ def translate_spv_kernel(spv_bytes, slang_reflection, entry_name, work_dir, kern
         msl_code = opt_msl.optimize(msl_code, slang_reflection)
     msl_path.write_text(msl_code)
 
-    metal_flags = ["xcrun", "metal", "-std=metal3.1", "-O2" if unoptimized else "-O3"]
+    metal_flags = [compiler or metal_tools()[0], "-std=metal3.1", "-O2" if unoptimized else "-O3"]
     if unoptimized or kernel_key in STRICT_MATH_KERNELS:
         metal_flags.append("-fno-fast-math")
     metal_flags.extend(["-Wno-sometimes-uninitialized", "-c", str(msl_path), "-o", str(air_path)])
@@ -945,6 +975,7 @@ def prepare_v20(addon, output, backend="packed", *, unoptimized=False):
         compile_dir = temp / "kernels"
         compile_dir.mkdir()
 
+        compiler, linker = metal_tools()
         sorted_kernels = sorted(all_kernels)
 
         def build_one_kernel(item):
@@ -954,7 +985,7 @@ def prepare_v20(addon, output, backend="packed", *, unoptimized=False):
             slang_refl = json.loads(kernels_main[prefix + ".json"])
             spv_bytes = kernels_main[prefix + ".spv"]
             air_path, meta, ufields = translate_spv_kernel(spv_bytes, slang_refl, "k" + str(index), compile_dir,
-                                                         kernel_key, backend, unoptimized=unoptimized)
+                                                         kernel_key, backend, unoptimized=unoptimized, compiler=compiler)
             return kernel_key, str(air_path), meta, ufields
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -969,7 +1000,7 @@ def prepare_v20(addon, output, backend="packed", *, unoptimized=False):
             kernel_uniform_fields[kernel_key] = ufields
 
         metallib_path = build / "kernels.metallib"
-        subprocess.run(["xcrun", "metallib", *air_paths, "-o", str(metallib_path)], check=True, timeout=60)
+        subprocess.run([linker, *air_paths, "-o", str(metallib_path)], check=True, timeout=60)
 
         # Optional Metal 4 MPP NAX kernel library for Apple10 / M5+ GPUs (falls back cleanly to
         # kernels.metallib on M1-M4 Macs or if the Metal 4 toolchain is unavailable).
@@ -990,7 +1021,7 @@ def prepare_v20(addon, output, backend="packed", *, unoptimized=False):
             mpp_air = compile_dir / (mpp_entry + ".air")
             mpp_src.write_text(shader.replace("__ENTRY_NAME__", mpp_entry))
             compiled = subprocess.run(
-                ["xcrun", "metal", "-std=metal4.0", "-O3", "-c", str(mpp_src), "-o", str(mpp_air)],
+                [compiler, "-std=metal4.0", "-O3", "-c", str(mpp_src), "-o", str(mpp_air)],
                 capture_output=True, text=True, timeout=60,
             )
             if compiled.returncode:
@@ -1000,7 +1031,7 @@ def prepare_v20(addon, output, backend="packed", *, unoptimized=False):
             mpp_kernels[key] = mpp_entry
         if mpp_objects:
             metallib_mpp_name = "kernels_mpp.metallib"
-            subprocess.run(["xcrun", "metallib", *mpp_objects, "-o", str(build / metallib_mpp_name)],
+            subprocess.run([linker, *mpp_objects, "-o", str(build / metallib_mpp_name)],
                            check=True, timeout=60)
 
         encodings_meta = {}

@@ -192,6 +192,9 @@ inline bool compile_variant(const std::string &root, const std::string &builddir
                             int depthInv, int lowRes, int jittered,
                             int colorspace, int autoExposure, int debugView,
                             int rcas, const char *model, long postExtOff) {
+#if TARGET_OS_IOS
+    return false; // No offline shader compiler on iOS.
+#else
     char cmd[4096], extopt[64] = "";
     if (postExtOff >= 0)
         snprintf(extopt, sizeof extopt, " --post-ext-ct2d %ld", postExtOff);
@@ -204,6 +207,7 @@ inline bool compile_variant(const std::string &root, const std::string &builddir
         jittered, colorspace, autoExposure, debugView, rcas, model,
         builddir.c_str(), extopt);
     return system(cmd) == 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------

@@ -89,7 +89,7 @@ kernel void k(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
                                     (prepare.opt_gather, "optimize_gather_msl"), (prepare.opt_msl, "optimize")):
                     passes.append(stack.enter_context(patch.object(owner, name, wraps=getattr(owner, name))))
                 reflection = {"parameters": [], "entryPoints": [{"threadGroupSize": [1, 1, 1]}]}
-                prepare.translate_spv_kernel(b"fixture", reflection, "k", root, kernel_key=kernel_key, unoptimized=oracle)
+                prepare.translate_spv_kernel(b"fixture", reflection, "k", root, kernel_key=kernel_key, unoptimized=oracle, compiler="metal")
                 cross, metal = [call.args[0] for call in runner.call_args_list]
                 self.assertEqual("--msl-no-readwrite-texture-fences" in cross, not oracle)
                 self.assertEqual("-fno-fast-math" in metal, expect_strict)
@@ -133,6 +133,7 @@ kernel void k(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
                 stack.enter_context(patch.object(prepare.shutil, "which", return_value="spirv-cross"))
                 stack.enter_context(patch.object(prepare, "resolve_v20_dlssg_root", return_value=root))
                 stack.enter_context(patch.object(prepare, "read_pack", side_effect=read_pack))
+                stack.enter_context(patch.object(prepare, "metal_tools", return_value=("metal", "metallib")))
                 translation = stack.enter_context(patch.object(prepare, "translate_spv_kernel",
                                                                return_value=(root / "k0.air", {"entry": "k0"}, {})))
                 run = stack.enter_context(patch.object(prepare.subprocess, "run", side_effect=compile_shader))
@@ -142,11 +143,11 @@ kernel void k(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
                 self.assertEqual(result["oracle"], oracle)
                 self.assertEqual(translation.call_args.kwargs["unoptimized"], oracle)
                 self.assertEqual("metallib_mpp" in result, not oracle)
-                commands = [call.args[0] for call in run.call_args_list if call.args[0][1] == "metal"]
+                commands = [call.args[0] for call in run.call_args_list if call.args[0][0] == "metal"]
                 if oracle:
                     self.assertFalse(commands)
                 else:
-                    self.assertEqual(commands[0][:4], ["xcrun", "metal", "-std=metal4.0", "-O3"])
+                    self.assertEqual(commands[0][:3], ["metal", "-std=metal4.0", "-O3"])
                     self.assertNotIn("-fno-fast-math", commands[0])
 
     def test_oracle_metrics_ignore_alpha_and_gate_both_tails_and_psnr(self):
@@ -195,6 +196,26 @@ kernel void k(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
             self.assertTrue(all(test["passed"] for test in result["tests"]))
             self.assertEqual(len(result["tests"]), 2 * len(verify_oracle.DEFAULT_PHASES))
             self.assertEqual(sum(mpp for _, _, mpp in calls), len(verify_oracle.DEFAULT_PHASES))
+
+    def test_metal_tools_skip_stale_xcode_stub(self):
+        from subprocess import CompletedProcess
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("stub", "actual"):
+                (root / name).mkdir()
+                for tool in ("metal", "metallib"):
+                    (root / name / tool).touch()
+
+            def run(command, **kwargs):
+                if command[0] == "/usr/bin/xcrun":
+                    folder = "actual" if "--no-cache" in command else "stub"
+                    return CompletedProcess(command, 0, str(root / folder / command[-1]), "")
+                if command[0] == str(root / "stub/metal"):
+                    return CompletedProcess(command, 1, "", "missing Metal Toolchain")
+                return CompletedProcess(command, 0, "Apple metal version 32023", "")
+
+            with patch.object(prepare.subprocess, "run", side_effect=run):
+                self.assertEqual(prepare.metal_tools(), (str(root / "actual/metal"), str(root / "actual/metallib")))
 
     def test_fuse_mpp_rejects_unsupported_dispatches(self):
         values = {16: 32, 20: 16, 24: 1, 28: 1, 40: 4, 44: 1, 96: 16}

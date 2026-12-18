@@ -1,19 +1,40 @@
-# FSR 4.1.2 in CrossOver: install guide
+# FSR4Mac in CrossOver
 
-Replaces DLSS in Windows games running under CrossOver with AMD FSR 4.1.2
-(INT8 Lite model on Metal). The game keeps its DLSS option; the hook swaps
-the MetalFX upscaler that D3DMetal uses for DLSS. Русская инструкция:
-[docs/GUIDE.md](../../docs/GUIDE.md).
+Use D3DMetal and select **DLSS Super Resolution** in the game. D3DMetal
+routes upscaling through MetalFX, where FSR4Mac applies the selected mode.
+[Русская инструкция](../../docs/GUIDE.md)
 
-**Easier:** the FSR4 Installer app (`FSR4-Installer-<version>.dmg` on the
-[releases page](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/latest))
-does everything below with buttons: checks Xcode, the Metal Toolchain,
-Rosetta and CrossOver, lists the bottles, installs and removes. It is not
-notarized: on first launch open **System Settings → Privacy & Security →
-Open Anyway**, or run
-`xattr -dr com.apple.quarantine "/Applications/FSR4 Installer.app"`.
-The app keeps its copy in `~/Library/Application Support/fsr4-native-macos`.
-This zip is the same thing for Terminal users.
+## Prebuilt installer
+
+In FSR4Mac choose your bottle, enable the optional panel and click **Install**.
+Alternatively, unpack a release ZIP containing `CrossOver/fsr4-bottle`. Quit all
+bottles sharing the CrossOver app before installing, updating or removing.
+Run these commands from the unpacked directory, replacing Steam with the bottle name.
+
+~~~sh
+bottle="$HOME/Library/Application Support/CrossOver/Bottles/Steam/cxbottle.conf"
+./CrossOver/fsr4-bottle install --bottle "$bottle" --crossover "/Applications/CrossOver.app" --panel
+~~~
+
+Launch the game in CrossOver and select DLSS. Omit `--panel` to skip automatic
+panel launch. Repeat the install command after updating CrossOver or FSR4Mac.
+To remove the integration, run the following command.
+
+~~~sh
+./CrossOver/fsr4-bottle restore --bottle "$bottle"
+~~~
+
+The installer copies its runtime to `~/Library/Application Support/fsr4-native-macos`.
+In the panel, use **Upscaler** to select Full, Lite, either Reduced Grid
+mode or the system default. Experimental MetalFX variants depend on the device.
+Changes also apply to other games using FSR4Mac. The frame generation controls
+become available after you [prepare and import ANR](../../tools/anr/README.md).
+Restart the game after importing ANR and enable frame generation in the game.
+Sharpness, display and diagnostics controls remain in the panel.
+
+ CrossOver 26 requires
+an in-place framework change and may request App Management permission. The last
+bottle to uninstall restores the backup. CrossOver 24/25 use a separate copy.
 
 ## Requirements
 
@@ -25,15 +46,24 @@ This zip is the same thing for Terminal users.
   with a bottle where the game runs with D3DMetal and DLSS enabled.
   CrossOver 26 is supported: see [CrossOver 26](#crossover-26-in-place-d3dmetal)
   below.
-- Rosetta 2 (`softwareupdate --install-rosetta`).
-- Xcode 26+ with the Metal Toolchain, and Python 3 (ships with Xcode).
+
+The app installs bottles directly. Both installers verify the signed framework
+binary and hook. They also run an Intel load test when Rosetta is available.
+CrossOver may still need Rosetta to run the game.
+
+The prebuilt installer needs no Xcode, Metal Toolchain download or Python.
+
+## Optional source build
+
+The following legacy Python workflow builds its own hook and panel with
+Xcode 26+, the Metal Toolchain and Python 3. It keeps a separate model selection. Use this path only if you intend to build from source.
 
 ```sh
 xcode-select --install                       # if Xcode is not set up yet
 xcodebuild -downloadComponent MetalToolchain
 ```
 
-## Install
+### Install from source
 
 1. Unpack the zip to a permanent place, e.g. `~/fsr4-mac`. The bottle points
    at this folder, so don't move or delete it afterwards.
@@ -89,7 +119,7 @@ The framework is shared by every bottle. The hook does nothing unless
 
 On macOS 26, writing inside `CrossOver.app` can require the App Management
 permission. If install stops with `cannot write …/Versions/A`, allow
-**Terminal** (or **FSR 4 Installer**) in **System Settings → Privacy &
+**Terminal** (or **FSR4Mac**) in **System Settings → Privacy &
 Security → App Management**, quit CrossOver, and run install again.
 
 Bottles on an external disk are discovered from CrossOver's `BottlePath`
@@ -105,7 +135,7 @@ The first run takes a few minutes. The first game launch also compiles
 shaders for the game's resolution (tens of seconds); later launches use the
 cache in `build/`.
 
-## Use
+### Use the source build
 
 For optional ANR frame generation (2x or experimental 3x with **FG-V.B20**), use
 the separate `frame-generation anr|anr3x --anr-runtime /path/to/prepared/runtime --bottle ...`
@@ -163,7 +193,7 @@ Without the panel: drop `--panel`. The default is `--fsr-version 4.1.2
 --profile int8-lite`. For FSR 4.1.2 Exact use `--fsr-version 4.1.1 --profile exact-fast`,
 or `--fsr-version 4.1.1 --profile lossy2` for FSR 4.1.2 Lossy after `make lossy2-weights`.
 
-## Update or remove
+### Update or remove the source build
 
 Update: quit the game, unpack the new version into the same folder and run
 the install command again. On CrossOver 26 the install refreshes
@@ -196,12 +226,15 @@ case you set it yourself):
 
 - `D3DMetal.framework not found`: pass the CrossOver you play with, e.g.
   `--crossover "$HOME/Applications/CrossOver_patched.app"`. In the app: **Choose…**.
-- `cannot write …/D3DMetal.framework/Versions/A`: allow **Terminal** or
-  **FSR 4 Installer** in **System Settings → Privacy & Security → App
-  Management**, quit CrossOver, and retry.
+- If macOS blocks writes to `D3DMetal.framework/Versions/A`, quit CrossOver.
+  In FSR4Mac, click **Open App Management** or open **System Settings →
+  Privacy & Security → App Management**. Allow **FSR4Mac** for the manager
+  or **Terminal** for the command-line installer. Reopen the app you allowed
+  and retry. If it already has permission, check that your account can write
+  to the selected CrossOver app.
 - Restore says another bottle still uses the D3DMetal: restore that bottle
   first; the framework stays patched until the last bottle is restored.
-- `xcrun: error` or `metal: not found`: install the Metal Toolchain (above).
+- For `xcrun: error` or `metal: not found` in a source build, install the Metal Toolchain.
 - Panel shows "no data": the game hasn't used DLSS yet, or the bottle wasn't
   restarted after install.
 - Problems with ghosting or smearing: press **Record diagnostics** in the

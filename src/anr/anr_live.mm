@@ -24,6 +24,16 @@
 #include <unistd.h>
 #include <vector>
 
+// The launcher ships our helper source so importing a prepared runtime
+// does not require the offline Metal compiler. Bottles use their metallib.
+id<MTLLibrary> fsr4_anr_helpers(id<MTLDevice> device, NSString *path, NSError **error) {
+    if ([NSFileManager.defaultManager fileExistsAtPath:path])
+        return [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:error];
+    NSString *sourcePath = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"anr_helpers.metal"];
+    NSString *source = [NSString stringWithContentsOfFile:sourcePath encoding:NSUTF8StringEncoding error:error];
+    return source ? [device newLibraryWithSource:source options:nil error:error] : nil;
+}
+
 namespace {
 
 constexpr uint32_t kNativeEncodingBit = 8u;
@@ -476,14 +486,14 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
     const char *coalesced = getenv("FSR4_ANR_COALESCED");
     v->runtime->set_coalesced(!coalesced || *coalesced != '0');
 
-    const char *root = getenv("FSR4_ROOT");
+    const char *root = getenv("FSR4_BOTTLE_ASSETS") ?: getenv("FSR4_ROOT");
     if (!root || !*root) {
         error = "FSR4_ROOT required for ANR helper shaders";
         return {};
     }
     NSString *libraryPath = [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"build/anr_helpers_ui_v2.metallib"];
     NSError *metalError = nil;
-    id<MTLLibrary> library = [v->device newLibraryWithURL:[NSURL fileURLWithPath:libraryPath] error:&metalError];
+    id<MTLLibrary> library = fsr4_anr_helpers(v->device, libraryPath, &metalError);
     auto pipeline = [&](NSString *name, NSUInteger threads = 256) -> id<MTLComputePipelineState> {
         MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new];
         pd.computeFunction = [library newFunctionWithName:name];
