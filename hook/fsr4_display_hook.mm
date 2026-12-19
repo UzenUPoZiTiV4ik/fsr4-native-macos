@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 extern "C" int fsr4_anr_in_extra_present(void) __attribute__((weak_import));
-extern "C" int fsr4_anr_is_3x_active(void) __attribute__((weak_import));
+extern "C" int fsr4_anr_is_3x_layer(void *layer) __attribute__((weak_import));
 
 namespace {
 
@@ -240,7 +240,7 @@ void pace_before_next_drawable(CAMetalLayer *layer, Fsr4LayerPacer *st) {
     const int fpsLimit = g_fpsLimit.load(std::memory_order_relaxed);
     const double hz = g_refreshHz.load(std::memory_order_relaxed);
     const int cap = fsr4_display::effective_fps_cap(fpsLimit, hz);
-    const bool anr3x = fsr4_anr_is_3x_active && fsr4_anr_is_3x_active() != 0;
+    const bool anr3x = fsr4_anr_is_3x_layer && fsr4_anr_is_3x_layer((__bridge void *)layer) != 0;
 
     if (cap > 0) {
         // In ANR 3x, D3DMetal calls nextDrawable twice per 3 presented frames

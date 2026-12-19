@@ -7,6 +7,7 @@
 #include "fsr4_fg_settings.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #include <algorithm>
 #include <array>
@@ -41,6 +42,7 @@ constexpr uint32_t kRenderDmBit = 16u;
 constexpr unsigned kFrameSlots = 8u;
 constexpr unsigned kPacingWindow = 9u;
 constexpr double kPacingHeadroom = 0.90;
+constexpr auto kPresentTimeout = std::chrono::milliseconds(250);
 
 using Convert = Fsr4AnrConvert;
 static_assert(sizeof(Convert) == 100, "ANR helper constants ABI");
@@ -75,6 +77,18 @@ struct FrameSlot {
     }
 };
 
+struct PendingExtra {
+    uint64_t ticket;
+    id<MTLTexture> texture;
+    uint64_t outputId;
+    double stepSeconds;
+    std::chrono::steady_clock::time_point created;
+    // After handoff only the presenter can release the ticket.
+    bool waitingReal = false;
+    __weak id candidateLayer = nil;
+    __weak id previousCandidate = nil;
+};
+
 struct View {
     id<MTLDevice> device = nil;
     std::unique_ptr<anr::Runtime> runtime;
@@ -99,6 +113,10 @@ struct View {
     unsigned frameDeltaCount = 0, frameDeltaCursor = 0;
     double pacedDeltaSec = 1.0 / 60.0;
     double stallScale = 1.0;
+    std::deque<PendingExtra> pendingExtras;
+    __weak id presentLayer = nil;
+    bool presentMetal4 = false;
+    std::chrono::steady_clock::time_point lastPresent;
     uint64_t uiSequence = 0, uiStatsRead = 0;
     std::string directory;
 
@@ -137,19 +155,6 @@ struct View {
     }
 };
 
-enum class PresentPhase { WaitingInterp = 0, WaitingReal = 1 };
-
-struct PendingExtra {
-    uintptr_t device = 0;
-    uint64_t ticket = 0;
-    id<MTLTexture> texture = nil;
-    std::weak_ptr<View> view;
-    unsigned slotIndex = 0;
-    double stepSeconds = 1.0 / 180.0;
-    PresentPhase phase = PresentPhase::WaitingInterp;
-    std::chrono::steady_clock::time_point created;
-};
-
 using Key = std::pair<uintptr_t, uintptr_t>;
 struct Failure {
     std::string directory, reason;
@@ -169,7 +174,6 @@ struct LiveState {
     std::map<Key, std::shared_ptr<View>> views;
     std::vector<std::shared_ptr<View>> retired;
     std::map<Key, Failure> failures;
-    std::deque<PendingExtra> pendingExtras;
     std::map<uint64_t, std::pair<std::weak_ptr<View>, unsigned>> inFlightExtraTickets;
     uint64_t nextExtraTicket = 1;
     int selectedMode = 0;
@@ -228,21 +232,34 @@ void release_slot_ticket_locked(LiveState &state, uint64_t ticket) {
     }
 }
 
-void prune_stale_extras_locked(LiveState &state, std::chrono::steady_clock::time_point now) {
-    while (!state.pendingExtras.empty()) {
-        const auto &front = state.pendingExtras.front();
-        if (now - front.created <= std::chrono::milliseconds(250)) break;
-        const uint64_t ticket = front.ticket;
-        state.pendingExtras.pop_front();
-        release_slot_ticket_locked(state, ticket);
-    }
+void drop_extra_locked(LiveState &state, View &view) {
+    const auto &entry = view.pendingExtras.front();
+    if (!entry.waitingReal) release_slot_ticket_locked(state, entry.ticket);
+    view.pendingExtras.pop_front();
 }
 
-void clear_pending_extras_locked(LiveState &state) {
-    for (const auto &entry : state.pendingExtras) {
-        release_slot_ticket_locked(state, entry.ticket);
+// nextDrawable can run concurrently with encode. Avoid taking the live
+// runtime lock on the display thread just to read the pacing multiplier.
+static char kPacedLayer;
+
+void bind_layer_locked(View &view, id layer, std::chrono::steady_clock::time_point now) {
+    view.presentLayer = layer;
+    view.lastPresent = now;
+    objc_setAssociatedObject(layer, &kPacedLayer, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void reset_presentation_locked(LiveState &state, View &view) {
+    while (!view.pendingExtras.empty()) drop_extra_locked(state, view);
+    id layer = view.presentLayer;
+    if (layer) objc_setAssociatedObject(layer, &kPacedLayer, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    view.presentLayer = nil;
+    view.lastPresent = {};
+}
+
+void prune_stale_extras_locked(LiveState &state, View &view, std::chrono::steady_clock::time_point now) {
+    while (!view.pendingExtras.empty() && now - view.pendingExtras.front().created > kPresentTimeout) {
+        drop_extra_locked(state, view);
     }
-    state.pendingExtras.clear();
 }
 
 void write_status_file(const std::string &path, const std::string &payload) {
@@ -886,6 +903,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         if (view && (view->directory != directory || view->width != f.uw || view->height != f.uh
                      || view->encoding != f.colorEncoding
                      || view->outputFormat != output.pixelFormat || view->failed)) {
+            reset_presentation_locked(state, *view);
             if (!view->finished()) retired.push_back(view);
             else harvest_cuts(*view);
             view.reset();
@@ -912,10 +930,24 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         v.rh = f.rh;
         read_ui_stats(v);
         const auto now = std::chrono::steady_clock::now();
-        prune_stale_extras_locked(state, now);
-
         const bool isV2 = v.runtime->is_v2();
         const bool want3x = (selMode == 2) && isV2;
+        const bool temporalGap = v.lastFrame.time_since_epoch().count()
+            && now - v.lastFrame > std::chrono::milliseconds(500);
+        // hardFrame has one projection-mode bit for *both* depth planes. A
+        // finite/infinite transition cannot reinterpret the previous samples.
+        const bool projectionChanged = v.history && (std::isinf(v.prevFar) != std::isinf(f.farPlane)
+            || v.prevReversed != bool(f.depthReversed));
+        const bool priming = !v.history || f.reset || temporalGap || projectionChanged;
+        if (want3x) {
+            const bool lostLayer = v.lastPresent.time_since_epoch().count()
+                && (!v.presentLayer || now - v.lastPresent > kPresentTimeout);
+            if (priming || v.presentMetal4 != metal4 || lostLayer) {
+                reset_presentation_locked(state, v);
+            }
+            v.presentMetal4 = metal4;
+            prune_stale_extras_locked(state, v, now);
+        }
         if (!v.acquire(want3x)) {
             v.history = false;
             return reject("ANR: all frame slots busy; keeping MetalFX");
@@ -929,13 +961,6 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         snprintf(status.release, sizeof status.release, "%s", v.runtime->release_name().c_str());
         snprintf(status.encodingName, sizeof status.encodingName, "%s", encoding_string(v.runtime->encoding()));
 
-        const bool temporalGap = v.lastFrame.time_since_epoch().count()
-            && now - v.lastFrame > std::chrono::milliseconds(500);
-        // hardFrame has one projection-mode bit for *both* depth planes. A
-        // finite/infinite transition cannot reinterpret the previous samples.
-        const bool projectionChanged = v.history && (std::isinf(v.prevFar) != std::isinf(f.farPlane)
-            || v.prevReversed != bool(f.depthReversed));
-        const bool priming = !v.history || f.reset || temporalGap || projectionChanged;
         // Update trimmed-median real-frame interval for 3x presentation pacing.
         if (priming) {
             v.frameDeltaCount = 0;
@@ -1160,15 +1185,10 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             state.inFlightExtraTickets[ticket] = {view, v.activeSlot};
             const double stepSec = std::clamp((v.pacedDeltaSec / 3.0) * kPacingHeadroom * v.stallScale,
                                               1.0 / 360.0, 1.0 / 30.0);
-            while (state.pendingExtras.size() >= kFrameSlots - 1u) {
-                const uint64_t dropped = state.pendingExtras.front().ticket;
-                state.pendingExtras.pop_front();
-                release_slot_ticket_locked(state, dropped);
+            while (v.pendingExtras.size() >= kFrameSlots - 1u) {
+                drop_extra_locked(state, v);
             }
-            state.pendingExtras.push_back({
-                (uintptr_t)f.device, ticket, slot.extraOutput, view, v.activeSlot,
-                stepSec, PresentPhase::WaitingInterp, now
-            });
+            v.pendingExtras.push_back({ticket, slot.extraOutput, output.gpuResourceID._impl, stepSec, now});
         }
 
         if (priming) {
@@ -1195,41 +1215,105 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
     }
 }
 
-int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket) {
-    if (outExtraTexture) *outExtraTexture = nullptr;
-    if (outStepSeconds) *outStepSeconds = 0.0;
-    if (outTicket) *outTicket = 0;
+// A layer can present through a different command buffer from the one
+// used for interpolation. Keep both halves of a cycle with the same view.
+static int consume_present_locked(View &view, void **extra, double *step, uint64_t *ticket) {
+    auto &entry = view.pendingExtras.front();
+    if (entry.waitingReal) {
+        if (step) *step = entry.stepSeconds;
+        view.pendingExtras.pop_front();
+        return 2;
+    }
+    if (!extra || !ticket) return 0;
+    *extra = (__bridge_retained void *)entry.texture;
+    *ticket = entry.ticket;
+    if (step) *step = entry.stepSeconds;
+    entry.texture = nil;
+    entry.waitingReal = true;
+    return 1;
+}
+
+int fsr4_anr_on_present_event(void *device, void **extra, double *step, uint64_t *ticket) {
+    if (extra) *extra = nullptr;
+    if (step) *step = 0.0;
+    if (ticket) *ticket = 0;
     if (fsr4_anr_selected_mode() != 2) return 0;
+
+    // Offscreen tests and replay tools have no layer. Preserve device FIFO.
+    auto &state = live_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto now = std::chrono::steady_clock::now();
+    View *oldest = nullptr;
+    for (auto &[key, view] : state.views) {
+        if (!view || (device && key.first != (uintptr_t)device)) continue;
+        prune_stale_extras_locked(state, *view, now);
+        if (view->pendingExtras.empty()) continue;
+        if (!oldest || view->pendingExtras.front().ticket < oldest->pendingExtras.front().ticket) {
+            oldest = view.get();
+        }
+    }
+    return oldest ? consume_present_locked(*oldest, extra, step, ticket) : 0;
+}
+
+int fsr4_anr_on_drawable_present(void *layerPtr, void *texturePtr, int metal4,
+                                 void **extra, double *step, uint64_t *ticket) {
+    if (extra) *extra = nullptr;
+    if (step) *step = 0.0;
+    if (ticket) *ticket = 0;
+    if (!layerPtr || !texturePtr || !extra || !ticket || fsr4_anr_selected_mode() != 2) return 0;
+
+    id layer = (__bridge id)layerPtr;
+    id<MTLTexture> texture = (__bridge id<MTLTexture>)texturePtr;
+    const auto device = (uintptr_t)(__bridge void *)texture.device;
+    const auto width = texture.width;
+    const auto height = texture.height;
+    const uint64_t textureId = texture.gpuResourceID._impl;
 
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto now = std::chrono::steady_clock::now();
-    prune_stale_extras_locked(state, now);
-
-    const uintptr_t devKey = (uintptr_t)device;
-    for (auto it = state.pendingExtras.begin(); it != state.pendingExtras.end(); ++it) {
-        if (devKey && it->device != devKey) continue;
-        if (it->phase == PresentPhase::WaitingInterp) {
-            // First present after encode_frame: OutputInterpolated (t = 1/3).
-            // Hand over t = 2/3 texture to insert immediately after, then wait for OutputReal.
-            if (outExtraTexture) *outExtraTexture = (__bridge_retained void *)it->texture;
-            if (outStepSeconds) *outStepSeconds = it->stepSeconds;
-            if (outTicket) {
-                *outTicket = it->ticket;
-                // The presenter now owns this ticket. Dropping the remaining
-                // pacing event must not free a texture still being sampled.
-                it->ticket = 0;
-            }
-            it->texture = nil;
-            it->phase = PresentPhase::WaitingReal;
-            return 1;
+    const bool layerInUse = objc_getAssociatedObject(layer, &kPacedLayer) != nil;
+    View *candidate = nullptr;
+    bool ambiguous = false;
+    for (auto &[key, view] : state.views) {
+        if (!view || key.first != device || view->presentMetal4 != bool(metal4)) continue;
+        id bound = view->presentLayer;
+        if ((layerInUse || bound) && bound != layer) continue;
+        if (view->width != width || view->height != height) continue;
+        prune_stale_extras_locked(state, *view, now);
+        if (bound) {
+            if (view->pendingExtras.empty()) return 0;
+            view->lastPresent = now;
+            return consume_present_locked(*view, extra, step, ticket);
         }
-        // Second present: OutputReal (R_n). Pace it with stepSeconds and retire the pending record.
-        if (outStepSeconds) *outStepSeconds = it->stepSeconds;
-        state.pendingExtras.erase(it);
-        return 2;
+        if (view->pendingExtras.empty() || view->pendingExtras.front().waitingReal) continue;
+        auto &entry = view->pendingExtras.front();
+        if (textureId && textureId == entry.outputId) {
+            bind_layer_locked(*view, layer, now);
+            return consume_present_locked(*view, extra, step, ticket);
+        }
+        if (candidate) ambiguous = true;
+        candidate = view.get();
+    }
+
+    // D3DMetal may copy the FG output into a separate drawable. Observe one
+    // normal pair before injecting anything into an unverified window.
+    if (!candidate || ambiguous) return 0;
+    auto &entry = candidate->pendingExtras.front();
+    if (entry.candidateLayer == layer || entry.previousCandidate == layer) {
+        bind_layer_locked(*candidate, layer, now);
+        drop_extra_locked(state, *candidate);
+    } else {
+        // Allow one unrelated, same-size present between the two game presents.
+        entry.previousCandidate = entry.candidateLayer;
+        entry.candidateLayer = layer;
     }
     return 0;
+}
+
+int fsr4_anr_is_3x_layer(void *layer) {
+    if (!layer || fsr4_anr_selected_mode() != 2) return 0;
+    return objc_getAssociatedObject((__bridge id)layer, &kPacedLayer) != nil;
 }
 
 void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented) {
@@ -1243,16 +1327,15 @@ void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented) {
     }
 }
 
-void fsr4_anr_report_present_stall(void *device, double stallSeconds) {
-    if (!device || !(stallSeconds > 0.0015)) return;
+void fsr4_anr_report_present_stall(uint64_t ticket, double stallSeconds) {
+    if (!ticket || !(stallSeconds > 0.0015)) return;
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
-    const uintptr_t devKey = (uintptr_t)device;
-    const double drop = std::clamp((stallSeconds - 0.0015) * 25.0, 0.04, 0.35);
-    for (auto &entry : state.views) {
-        if (entry.first.first == devKey && entry.second) {
-            entry.second->stallScale = std::max(0.55, entry.second->stallScale - drop);
-        }
+    auto it = state.inFlightExtraTickets.find(ticket);
+    if (it == state.inFlightExtraTickets.end()) return;
+    if (auto view = it->second.first.lock()) {
+        const double drop = std::clamp((stallSeconds - 0.0015) * 25.0, 0.04, 0.35);
+        view->stallScale = std::max(0.55, view->stallScale - drop);
     }
 }
 
@@ -1260,8 +1343,10 @@ void fsr4_anr_invalidate_owner(void *device, void *owner) {
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     auto it = state.views.find(key(device, owner));
-    if (it != state.views.end() && it->second) it->second->history = false;
-    clear_pending_extras_locked(state);
+    if (it != state.views.end() && it->second) {
+        it->second->history = false;
+        reset_presentation_locked(state, *it->second);
+    }
 }
 
 void fsr4_anr_release_owner(void *device, void *owner) {
@@ -1269,12 +1354,12 @@ void fsr4_anr_release_owner(void *device, void *owner) {
     std::lock_guard<std::mutex> lock(state.mutex);
     auto it = state.views.find(key(device, owner));
     if (it != state.views.end()) {
+        if (it->second) reset_presentation_locked(state, *it->second);
         if (it->second && !it->second->finished()) state.retired.push_back(it->second);
         else if (it->second) harvest_cuts(*it->second);
         state.views.erase(it);
     }
     state.failures.erase(key(device, owner));
-    clear_pending_extras_locked(state);
     collect();
 }
 
@@ -1287,7 +1372,9 @@ extern "C" void fsr4_anr_mode_changed(int mode) {
     state.selectedMode = mode;
     status.selectedAnr = wantAnr ? 1 : 0;
     status.multiplier = mode == 2 ? 3u : (mode == 1 ? 2u : 1u);
-    clear_pending_extras_locked(state);
+    for (auto &entry : state.views) {
+        if (entry.second) reset_presentation_locked(state, *entry.second);
+    }
 
     if (mode != 2) g_anr3xActive.store(0, std::memory_order_release);
     // Switching live between ANR 2x and ANR 3x keeps V.B20 views/pipelines warm (zero hitch).

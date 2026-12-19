@@ -134,6 +134,7 @@ constexpr unsigned kPresentSlots = 8u;
 
 struct Metal4PresentSlot {
     id<MTL4CommandAllocator> allocator = nil;
+    id<MTLSharedEvent> completion = nil;
     id<MTL4CommandBuffer> command = nil;
     id<MTL4ArgumentTable> argTable = nil;
     id<MTLResidencySet> residency = nil;
@@ -149,24 +150,32 @@ struct Metal4PresentSlot {
 struct PresentResources {
     id<MTLLibrary> helperLib = nil;
     std::map<MTLPixelFormat, id<MTLRenderPipelineState>> renderPSOs;
-    id<MTLSharedEvent> event = nil;
-    uint64_t nextSignal = 1;
+    bool queueHookReady = false;
     Metal4PresentSlot m4Slots[kPresentSlots];
-    unsigned nextM4Slot = 0;
 };
 
 static std::map<uintptr_t, PresentResources> g_presentRes;
-// Metal 4: drawable ptr -> queue4, and device ptr -> last active queue4
-static std::map<uintptr_t, __weak id<MTL4CommandQueue>> g_drawableQueue4;
-static std::map<uintptr_t, __weak id<MTL4CommandQueue>> g_deviceQueue4;
-// Metal 3: commandBuffer ptr -> pending extra frame to commit right after originalCommit
-struct Metal3PendingCommit {
-    id drawable1 = nil;
-    id<MTLTexture> extraTex = nil;
-    double stepSec = 0.0;
-    uint64_t ticket = 0;
-};
-static std::map<uintptr_t, Metal3PendingCommit> g_m3PendingCommit;
+// A signal belongs to exactly one drawable. Weak keys also discard abandoned drawables.
+static NSMapTable<id, id<MTL4CommandQueue>> *g_drawableQueue4;
+
+// A Metal 3 command buffer may present multiple windows. Keep their order
+// and let the buffer own the tickets until commit, even if it is abandoned.
+static char pendingPresentKey;
+@interface AnrPendingPresent : NSObject {
+@public
+    id drawable;
+    id<MTLTexture> extraTexture;
+    double stepSeconds;
+    uint64_t ticket;
+    AnrPendingPresent *next;
+}
+@end
+
+@implementation AnrPendingPresent
+- (void)dealloc {
+    if (ticket) fsr4_anr_release_extra_ticket(ticket, 0);
+}
+@end
 
 static std::atomic<bool> g_drawableHooked{false};
 static IMP g_origDrawablePresent = NULL;
@@ -201,35 +210,29 @@ static id<MTLRenderPipelineState> getPresentPSO(id<MTLDevice> device, MTLPixelFo
     return pso;
 }
 
-static bool initMetal4PresentResources(id<MTLDevice> device, PresentResources &res) {
-    if (!res.event) {
-        res.event = [device newSharedEvent];
-        if (!res.event) return false;
-    }
-    for (auto &s : res.m4Slots) {
-        if (s.allocator) continue;
-        NSError *err = nil;
-        s.allocator = [device newCommandAllocator];
-        s.command = [device newCommandBuffer];
-        MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
-        td.maxTextureBindCount = 1;
-        s.argTable = [device newArgumentTableWithDescriptor:td error:&err];
-        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = 4;
-        s.residency = [device newResidencySetWithDescriptor:rd error:&err];
-        s.renderPassDesc = [MTL4RenderPassDescriptor new];
-        s.renderPassDesc.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        s.renderPassDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
-        if (!s.allocator || !s.command || !s.argTable || !s.residency || !s.renderPassDesc) return false;
-    }
-    return true;
+static bool initMetal4PresentSlot(id<MTLDevice> device, Metal4PresentSlot &s) {
+    if (s.completion) return true;
+    NSError *err = nil;
+    s.allocator = [device newCommandAllocator];
+    s.command = [device newCommandBuffer];
+    MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
+    td.maxTextureBindCount = 1;
+    s.argTable = [device newArgumentTableWithDescriptor:td error:&err];
+    MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+    rd.initialCapacity = 4;
+    s.residency = [device newResidencySetWithDescriptor:rd error:&err];
+    s.renderPassDesc = [MTL4RenderPassDescriptor new];
+    s.renderPassDesc.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    s.renderPassDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (!s.allocator || !s.command || !s.argTable || !s.residency || !s.renderPassDesc) return false;
+    // Different queues on one GPU can finish out of order.
+    s.completion = [device newSharedEvent];
+    return s.completion != nil;
 }
 
 static void retireCompletedM4SlotsLocked(PresentResources &res, uint64_t *retiredTickets, unsigned &retiredCount) {
-    if (!res.event) return;
-    const uint64_t signaled = res.event.signaledValue;
     for (auto &s : res.m4Slots) {
-        if (s.inFlight && signaled >= s.signalValue) {
+        if (s.inFlight && s.completion.signaledValue >= s.signalValue) {
             if (retiredCount < kPresentSlots) retiredTickets[retiredCount++] = s.ticket;
             s.inFlight = false;
             s.ticket = 0;
@@ -251,7 +254,7 @@ static void retireCompletedM4SlotsForDevice(id<MTLDevice> device) {
     for (unsigned i = 0; i < retiredCount; ++i) fsr4_anr_release_extra_ticket(retired[i], 1);
 }
 
-static id acquireExtraDrawable(id drawable1, id<MTLDevice> device, double *outWaitSec) {
+static id acquireExtraDrawable(id drawable1, id<MTLDevice> device, uint64_t ticket, double *outWaitSec) {
     if (outWaitSec) *outWaitSec = 0.0;
     SEL layerSel = @selector(layer);
     if (!drawable1 || ![drawable1 respondsToSelector:layerSel]) return nil;
@@ -274,7 +277,7 @@ static id acquireExtraDrawable(id drawable1, id<MTLDevice> device, double *outWa
     const double waitSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (outWaitSec) *outWaitSec = waitSec;
     if (waitSec > 0.0015) {
-        fsr4_anr_report_present_stall((__bridge void *)device, waitSec);
+        fsr4_anr_report_present_stall(ticket, waitSec);
     }
     if (!d2) return nil;
     SEL texSel = @selector(texture);
@@ -302,7 +305,7 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
     }
     ScopedExtraPresentGuard guard;
     double waitSec = 0.0;
-    id d2 = acquireExtraDrawable(drawable1, device, &waitSec);
+    id d2 = acquireExtraDrawable(drawable1, device, ticket, &waitSec);
     if (!d2) {
         fsr4_anr_release_extra_ticket(ticket, 0);
         return;
@@ -320,19 +323,12 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
     {
         std::lock_guard<std::mutex> lock(presentMutex);
         auto &res = g_presentRes[(uintptr_t)(__bridge void *)device];
-        if (initMetal4PresentResources(device, res)) {
-            retireCompletedM4SlotsLocked(res, retired, retiredCount);
+        retireCompletedM4SlotsLocked(res, retired, retiredCount);
 
-            Metal4PresentSlot *slot = nullptr;
-            for (unsigned i = 0; i < kPresentSlots; ++i) {
-                auto &cand = res.m4Slots[(res.nextM4Slot + i) % kPresentSlots];
-                if (!cand.inFlight) {
-                    slot = &cand;
-                    res.nextM4Slot = (res.nextM4Slot + i + 1) % kPresentSlots;
-                    break;
-                }
-            }
-            if (slot) {
+        for (auto &candidate : res.m4Slots) {
+            if (candidate.inFlight) continue;
+            if (initMetal4PresentSlot(device, candidate)) {
+                auto *slot = &candidate;
                 const bool fbOnly = layerFramebufferOnly(d2);
                 const bool exactCopy = !fbOnly && extraTex.pixelFormat == dst.pixelFormat
                     && extraTex.width == dst.width && extraTex.height == dst.height;
@@ -379,18 +375,18 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
                     }
                     [slot->command endCommandBuffer];
                     if (encoded) {
-                        sigVal = res.nextSignal++;
+                        sigVal = ++slot->signalValue;
                         slot->retainedSrc = extraTex;
                         slot->retainedDst = dst;
-                        slot->signalValue = sigVal;
                         slot->ticket = ticket;
                         slot->inFlight = true;
                         cmd = slot->command;
-                        ev = res.event;
+                        ev = slot->completion;
                         ready = true;
                     }
                 }
             }
+            break;
         }
     }
     // Release completed tickets and submit to Metal 4 queue AFTER unlocking presentMutex
@@ -422,7 +418,7 @@ static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
     ScopedExtraPresentGuard guard;
     id<MTLDevice> device = queue3.device;
     double waitSec = 0.0;
-    id d2 = acquireExtraDrawable(drawable1, device, &waitSec);
+    id d2 = acquireExtraDrawable(drawable1, device, ticket, &waitSec);
     if (!d2) {
         fsr4_anr_release_extra_ticket(ticket, 0);
         return;
@@ -499,14 +495,22 @@ static void hookedQueue4SignalDrawable(id self, SEL sel, id drawable) {
             if (it != g_origQueue4SignalDrawable.end()) orig = it->second;
         }
         if (!g_inExtraPresent && selectedMode.load(std::memory_order_relaxed) == 2 && drawable) {
-            id<MTL4CommandQueue> q4 = self;
-            g_drawableQueue4[(uintptr_t)(__bridge void *)drawable] = q4;
-            if (q4.device) {
-                g_deviceQueue4[(uintptr_t)(__bridge void *)q4.device] = q4;
-            }
+            [g_drawableQueue4 setObject:self forKey:drawable];
         }
     }
     if (orig) ((void(*)(id, SEL, id))orig)(self, sel, drawable);
+}
+
+static int routePresent(id drawable, id<MTLDevice> device, bool metal4,
+                        void **extra, double *step, uint64_t *ticket) {
+    if (![drawable respondsToSelector:@selector(layer)] || ![drawable respondsToSelector:@selector(texture)]) {
+        return 0;
+    }
+    id layer = ((id(*)(id, SEL))objc_msgSend)(drawable, @selector(layer));
+    id<MTLTexture> texture = ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
+    if (!layer || !texture || texture.device != device) return 0;
+    return fsr4_anr_on_drawable_present((__bridge void *)layer, (__bridge void *)texture,
+                                        metal4, extra, step, ticket);
 }
 
 static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval duration) {
@@ -523,25 +527,11 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
         return;
     }
 
-    id<MTLTexture> tex = [self respondsToSelector:@selector(texture)]
-        ? ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(self, @selector(texture)) : nil;
-    id<MTLDevice> dev = tex ? tex.device : nil;
-    if (!dev || tex.width < 64 || tex.height < 64) {
-        callOriginal(hasDuration, duration);
-        return;
-    }
-
     id<MTL4CommandQueue> q4 = nil;
     {
         std::lock_guard<std::mutex> lock(presentMutex);
-        auto it = g_drawableQueue4.find((uintptr_t)(__bridge void *)self);
-        if (it != g_drawableQueue4.end()) {
-            q4 = it->second;
-            g_drawableQueue4.erase(it);
-        } else {
-            auto dit = g_deviceQueue4.find((uintptr_t)(__bridge void *)dev);
-            if (dit != g_deviceQueue4.end()) q4 = dit->second;
-        }
+        q4 = [g_drawableQueue4 objectForKey:self];
+        if (q4) [g_drawableQueue4 removeObjectForKey:self];
     }
     // If no Metal 4 queue signaled this drawable, Metal 3 handles it via MTLCommandBuffer hooks.
     if (!q4) {
@@ -552,13 +542,13 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
     void *extraRaw = nullptr;
     double stepSec = 0.0;
     uint64_t ticket = 0;
-    const int event = fsr4_anr_on_present_event((__bridge void *)dev, &extraRaw, &stepSec, &ticket);
+    const int event = routePresent(self, q4.device, true, &extraRaw, &stepSec, &ticket);
     if (event == 1 && extraRaw) {
         id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
         // Present I_{1/3} with 1/3 pacing, then immediately submit & present I_{2/3}.
         const double pace = stepSec > 0.0 ? stepSec : duration;
         callOriginal(pace > 0.0, pace);
-        submitExtraMetal4(dev, q4, self, extraTex, stepSec, ticket);
+        submitExtraMetal4(q4.device, q4, self, extraTex, stepSec, ticket);
         return;
     }
     if (event == 2 && stepSec > 0.0) {
@@ -611,13 +601,22 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
     void *extraRaw = nullptr;
     double stepSec = 0.0;
     uint64_t ticket = 0;
-    const int event = fsr4_anr_on_present_event((__bridge void *)dev, &extraRaw, &stepSec, &ticket);
+    const int event = routePresent(drawable, dev, false, &extraRaw, &stepSec, &ticket);
     if (event == 1 && extraRaw) {
-        id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
+        AnrPendingPresent *pending = [AnrPendingPresent new];
+        pending->drawable = drawable;
+        pending->extraTexture = (__bridge_transfer id<MTLTexture>)extraRaw;
+        pending->stepSeconds = stepSec;
+        pending->ticket = ticket;
         const double pace = stepSec > 0.0 ? stepSec : duration;
         callOriginal(pace > 0.0, pace);
-        std::lock_guard<std::mutex> lock(presentMutex);
-        g_m3PendingCommit[(uintptr_t)(__bridge void *)self] = {drawable, extraTex, stepSec, ticket};
+        AnrPendingPresent *tail = objc_getAssociatedObject(self, &pendingPresentKey);
+        if (tail) {
+            while (tail->next) tail = tail->next;
+            tail->next = pending;
+        } else {
+            objc_setAssociatedObject(self, &pendingPresentKey, pending, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         return;
     }
     if (event == 2 && stepSec > 0.0) {
@@ -637,22 +636,19 @@ static void hookedCB3PresentAfter(id self, SEL sel, id drawable, CFTimeInterval 
 
 static void hookedCB3Commit(id self, SEL sel) {
     IMP orig = NULL;
-    Metal3PendingCommit pending = {};
-    bool hasPending = false;
     {
         std::lock_guard<std::mutex> lock(presentMutex);
         orig = findCB3Orig(g_origCB3Commit, self);
-        auto it = g_m3PendingCommit.find((uintptr_t)(__bridge void *)self);
-        if (it != g_m3PendingCommit.end()) {
-            pending = it->second;
-            hasPending = true;
-            g_m3PendingCommit.erase(it);
-        }
     }
+    AnrPendingPresent *pending = objc_getAssociatedObject(self, &pendingPresentKey);
+    if (pending) objc_setAssociatedObject(self, &pendingPresentKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (orig) ((void(*)(id, SEL))orig)(self, sel);
-    if (hasPending) {
-        id<MTLCommandBuffer> cb = self;
-        submitExtraMetal3(cb.commandQueue, pending.drawable1, pending.extraTex, pending.stepSec, pending.ticket);
+    id<MTLCommandBuffer> cb = self;
+    while (pending) {
+        submitExtraMetal3(cb.commandQueue, pending->drawable, pending->extraTexture,
+                          pending->stepSeconds, pending->ticket);
+        pending->ticket = 0; // submitExtraMetal3 owns completion or cancellation now.
+        pending = pending->next;
     }
 }
 
@@ -681,6 +677,13 @@ static void ensurePresentHooks(id<MTLDevice> device, id commandBuffer) {
     const bool isM4 = commandBuffer && [commandBuffer respondsToSelector:@selector(useResidencySet:)]
         && ![commandBuffer respondsToSelector:@selector(addCompletedHandler:)];
     if (isM4) {
+        auto &res = g_presentRes[(uintptr_t)(__bridge void *)device];
+        if (res.queueHookReady) return;
+        if (!g_drawableQueue4) {
+            g_drawableQueue4 = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory |
+                                                                  NSPointerFunctionsObjectPointerPersonality
+                                                     valueOptions:NSPointerFunctionsWeakMemory];
+        }
         if ([device respondsToSelector:@selector(newMTL4CommandQueue)]) {
             id<MTL4CommandQueue> probeQ4 = [device newMTL4CommandQueue];
             if (probeQ4) {
@@ -696,6 +699,7 @@ static void ensurePresentHooks(id<MTLDevice> device, id commandBuffer) {
                         logHook("3x Metal 4 queue hook ready on", q4Cls);
                     }
                 }
+                res.queueHookReady = g_origQueue4SignalDrawable.count(q4Cls) != 0;
             }
         }
     } else if (commandBuffer) {
@@ -760,6 +764,10 @@ extern "C" void fsr4_anr_refresh_settings(void) {
                     if (cls) setEncode(cls, slot.original.load(), (IMP)resetNativeOnce);
                 }
                 selectedMode.store(0, std::memory_order_release);
+            }
+            if (before == 2 || want == 2) {
+                std::lock_guard<std::mutex> lock(presentMutex);
+                [g_drawableQueue4 removeAllObjects];
             }
             fsr4_anr_mode_changed(want);
             if (want != 0) {

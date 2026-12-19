@@ -48,10 +48,13 @@ int main(int argc,char **argv){@autoreleasepool{try{
     if (testSrgbView) unsetenv("FSR4_ANR_COLOR"); // Exercise format inference, not the override.
     d.colorTextureFormat=d.outputTextureFormat=d.uiTextureFormat=colorFormat;d.depthTextureFormat=MTLPixelFormatR32Float;d.motionTextureFormat=MTLPixelFormatRG16Float;
     setenv("FSR4_FG","metalfx",1);fsr4_anr_refresh_settings();
-    NSError *error=nil;id fg=nil;
-    if(metal4){id<MTL4Compiler> compiler=[device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
-        fg=[d newFrameInterpolatorWithDevice:device compiler:compiler];}
-    else fg=[d newFrameInterpolatorWithDevice:device];
+    NSError *error=nil;
+    auto makeInterpolator = [&]() -> id {
+        if (!metal4) return [d newFrameInterpolatorWithDevice:device];
+        auto compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+        return [d newFrameInterpolatorWithDevice:device compiler:compiler];
+    };
+    id fg = makeInterpolator();
     need(fg!=nil,"no MetalFX frame interpolator");
     const IMP nativeIMP=method_getImplementation(class_getInstanceMethod(object_getClass(fg),@selector(encodeToCommandBuffer:)));
     setenv("FSR4_FG","anr",1);fsr4_anr_refresh_settings();
@@ -74,18 +77,52 @@ int main(int argc,char **argv){@autoreleasepool{try{
     [prev replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:inputBytes bytesPerRow:w*bpp];
     [z replaceRegion:MTLRegionMake2D(0,0,rw,rh) mipmapLevel:0 withBytes:depth.data() bytesPerRow:rw*4];
     [mv replaceRegion:MTLRegionMake2D(0,0,rw,rh) mipmapLevel:0 withBytes:motion.data() bytesPerRow:rw*4];
-    base.colorTexture=c;base.prevColorTexture=prev;base.depthTexture=z;base.motionTexture=mv;base.outputTexture=out;
-    base.motionVectorScaleX=base.motionVectorScaleY=1;base.nearPlane=.1f;base.farPlane=1000;base.fieldOfView=60;base.aspectRatio=float(w)/h;
-    base.deltaTime=1.f/60;base.depthReversed=NO;base.shouldResetHistory=YES;
+    auto configure = [&](id<MTLFXFrameInterpolatorBase> target, id<MTLTexture> output) {
+        target.colorTexture = c;
+        target.prevColorTexture = prev;
+        target.depthTexture = z;
+        target.motionTexture = mv;
+        target.outputTexture = output;
+        target.motionVectorScaleX = target.motionVectorScaleY = 1;
+        target.nearPlane = .1f;
+        target.farPlane = 1000;
+        target.fieldOfView = 60;
+        target.aspectRatio = float(w) / h;
+        target.deltaTime = 1.f / 60;
+        target.depthReversed = NO;
+        target.shouldResetHistory = YES;
+    };
+    configure(base, out);
     id<MTL4CommandQueue> q4=[device newMTL4CommandQueue];id<MTL4CommandAllocator> allocator=[device newCommandAllocator];
     id<MTLCommandQueue> q=[device newCommandQueue];id<MTLSharedEvent> event=[device newSharedEvent];uint64_t token=0;
-    auto encode=[&]{
-        if(metal4){id<MTL4CommandBuffer> cb=[device newCommandBuffer];[allocator reset];[cb beginCommandBufferWithAllocator:allocator];
-            [(id<MTL4FXFrameInterpolator>)fg encodeToCommandBuffer:cb];[cb endCommandBuffer];id<MTL4CommandBuffer> buffers[]={cb};[q4 commit:buffers count:1];
-            [q4 signalEvent:event value:++token];need([event waitUntilSignaledValue:token timeoutMS:20000],"GPU timeout");}
-        else{auto cb=[q commandBuffer];[(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:cb];[cb commit];[cb waitUntilCompleted];
-            need(cb.status==MTLCommandBufferStatusCompleted,"Metal3 GPU failure");}
+    using Clock = std::chrono::steady_clock;
+    auto encodeInterpolator = [&](id interpolator, double *gpuMs = nullptr) {
+        Clock::time_point start, end;
+        if (metal4) {
+            auto command = [device newCommandBuffer];
+            [allocator reset];
+            [command beginCommandBufferWithAllocator:allocator];
+            start = Clock::now();
+            [(id<MTL4FXFrameInterpolator>)interpolator encodeToCommandBuffer:command];
+            end = Clock::now();
+            [command endCommandBuffer];
+            id<MTL4CommandBuffer> buffers[] = {command};
+            [q4 commit:buffers count:1];
+            [q4 signalEvent:event value:++token];
+            need([event waitUntilSignaledValue:token timeoutMS:20000], "GPU timeout");
+        } else {
+            auto command = [q commandBuffer];
+            start = Clock::now();
+            [(id<MTLFXFrameInterpolator>)interpolator encodeToCommandBuffer:command];
+            end = Clock::now();
+            [command commit];
+            [command waitUntilCompleted];
+            need(command.status == MTLCommandBufferStatusCompleted, "Metal3 GPU failure");
+            if (gpuMs) *gpuMs = (command.GPUEndTime - command.GPUStartTime) * 1000.0;
+        }
+        return std::chrono::duration<double, std::milli>(end - start).count();
     };
+    auto encode = [&](double *gpuMs = nullptr) { return encodeInterpolator(fg, gpuMs); };
     const auto allocatedBefore = device.currentAllocatedSize;
     encode();Fsr4AnrStatus s={};fsr4_anr_get_status(&s);need(s.primed==1,"ANR did not prime actual FG hook");
     base.shouldResetHistory=NO;encode();fsr4_anr_get_status(&s);need(s.generated==1&&s.active,"ANR did not replace actual FG hook");
@@ -103,7 +140,6 @@ int main(int argc,char **argv){@autoreleasepool{try{
         need(eventKind == 2, "missing real-frame pacing event");
     };
     if (bench3x || (argc == 5 && !strcmp(argv[4], "--bench-cpu"))) {
-        need(!metal4, "CPU benchmark uses the classic MetalFX command encoder");
         if (bench3x) {
             need(isV2, "3x benchmark requires V.B20");
             setenv("FSR4_FG", "anr3x", 1);
@@ -111,17 +147,12 @@ int main(int argc,char **argv){@autoreleasepool{try{
             need(fsr4_anr_selected_mode() == 2, "cannot select ANR 3x");
         }
         std::set<uint64_t> extraTextures;
-        constexpr unsigned warmups = 8;
+        const unsigned warmups = metal4 ? 16 : 8;
         constexpr unsigned samples = 96;
         std::vector<double> cpuMs, gpuMs;
         for (unsigned i = 0; i < warmups + samples; ++i) { @autoreleasepool {
-            auto command = [q commandBuffer];
-            const auto start = std::chrono::steady_clock::now();
-            [(id<MTLFXFrameInterpolator>)fg encodeToCommandBuffer:command];
-            const auto end = std::chrono::steady_clock::now();
-            [command commit];
-            [command waitUntilCompleted];
-            need(command.status == MTLCommandBufferStatusCompleted, "benchmark GPU failure");
+            double gpuTime = 0;
+            const double cpuTime = encode(&gpuTime);
             if (bench3x) {
                 uint64_t ticket = 0;
                 auto extra = takeExtra(ticket);
@@ -130,21 +161,24 @@ int main(int argc,char **argv){@autoreleasepool{try{
                 fsr4_anr_release_extra_ticket(ticket, 0);
             }
             if (i >= warmups) {
-                cpuMs.push_back(std::chrono::duration<double, std::milli>(end - start).count());
-                gpuMs.push_back((command.GPUEndTime - command.GPUStartTime) * 1000.0);
+                cpuMs.push_back(cpuTime);
+                if (!metal4) gpuMs.push_back(gpuTime);
             }
         }}
         fsr4_anr_get_status(&s);
         need(s.active && s.generated == 1 + warmups + samples, "benchmark hit a fallback or re-primed");
         std::sort(cpuMs.begin(), cpuMs.end());
         const double median = (cpuMs[samples / 2 - 1] + cpuMs[samples / 2]) * 0.5;
-        std::sort(gpuMs.begin(), gpuMs.end());
-        const double gpuMedian = (gpuMs[samples / 2 - 1] + gpuMs[samples / 2]) * 0.5;
         const double allocatedMiB = (double(device.currentAllocatedSize) - allocatedBefore) / (1024 * 1024);
-        std::printf("ANR live CPU encode: %.6f ms median (%u frames, %ux%u, %s)\n",
-                    median, samples, w, h, device.name.UTF8String);
-        std::printf("ANR %ux sequential: GPU %.6f ms, device allocation delta %.2f MiB, %zu extra textures\n",
-                    s.multiplier, gpuMedian, allocatedMiB, extraTextures.size());
+        std::printf("ANR live CPU encode: %.6f ms median, %.6f ms p95 (%u frames, %ux%u, %s, Metal %d)\n",
+                    median, cpuMs[(95 * samples - 1) / 100], samples, w, h, device.name.UTF8String, metal4 ? 4 : 3);
+        std::printf("ANR %ux sequential: ", s.multiplier);
+        if (!metal4) {
+            std::sort(gpuMs.begin(), gpuMs.end());
+            const double gpuMedian = (gpuMs[samples / 2 - 1] + gpuMs[samples / 2]) * 0.5;
+            std::printf("GPU %.6f ms, ", gpuMedian);
+        }
+        std::printf("device allocation delta %.2f MiB, %zu extra textures\n", allocatedMiB, extraTextures.size());
         return 0;
     }
     const uint64_t beforeNative=s.encodes;
@@ -300,48 +334,153 @@ int main(int argc,char **argv){@autoreleasepool{try{
             fsr4_anr_release_extra_ticket(ticket, 0);
         }
         fsr4_anr_release_extra_ticket(heldTicket, 0);
-        CAMetalLayer *layer=[CAMetalLayer layer];
-        layer.device=device;layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
-        layer.drawableSize=CGSizeMake(w,h);layer.maximumDrawableCount=3;
-        layer.framebufferOnly=YES;
-        for(unsigned step=0;step<2;++step){
+        auto makeLayer = [&](unsigned width, unsigned height) {
+            CAMetalLayer *layer = [CAMetalLayer layer];
+            layer.device = device;
+            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            layer.drawableSize = CGSizeMake(width, height);
+            layer.maximumDrawableCount = 3;
+            layer.framebufferOnly = YES;
+            return layer;
+        };
+        auto game = makeLayer(w, h);
+        auto sibling = makeLayer(w, h);
+        auto small = makeLayer(480, 270);
+        auto present = [&](CAMetalLayer *layer, bool timed = false) {
+            @autoreleasepool {
+                id<CAMetalDrawable> drawable = [layer nextDrawable];
+                need(drawable != nil, "3x test layer nextDrawable returned nil");
+                if (metal4) {
+                    [q4 signalDrawable:drawable];
+                    if (timed) [drawable presentAfterMinimumDuration:0.001];
+                    else [drawable present];
+                    [q4 signalEvent:event value:++token];
+                    need([event waitUntilSignaledValue:token timeoutMS:20000], "3x Metal4 present timeout");
+                } else {
+                    auto command = [q commandBuffer];
+                    if (timed) [command presentDrawable:drawable afterMinimumDuration:0.001];
+                    else [command presentDrawable:drawable];
+                    [command commit];
+                    [command waitUntilCompleted];
+                    need(command.status == MTLCommandBufferStatusCompleted, "3x Metal3 present failed");
+                }
+            }
+        };
+        auto uses3x = [](CAMetalLayer *layer) {
+            return fsr4_anr_is_3x_layer((__bridge void *)layer);
+        };
+
+        // MetalFX writes a private output, so observe a complete game pair first.
+        encode();
+        present(small);
+        present(small);
+        present(game);
+        present(sibling);
+        need(!uses3x(sibling) && !uses3x(game), "a single present claimed an unverified layer");
+        present(game, true);
+        need(uses3x(game) && !uses3x(sibling) && !uses3x(small), "wrong 3x pacing layer");
+
+        // A second layer on the same GPU must not consume either phase.
+        encode();
+        present(small);
+        present(sibling, true);
+        if (metal4) {
+            // A plain present has no signalDrawable and must not borrow a previous queue.
+            id<CAMetalDrawable> unsignaled = [game nextDrawable];
+            need(unsignaled != nil, "missing unsignaled drawable");
+            [unsignaled present];
+        }
+        uint64_t ticket = 0;
+        auto extra = takeExtra(ticket);
+        need(extra != nil, "another layer consumed the interpolated frame");
+        present(sibling);
+        finishReal();
+        fsr4_anr_release_extra_ticket(ticket, 0);
+
+        // Drive two genuine insertion cycles, including duration variants.
+        for (unsigned step = 0; step < 2; ++step) {
             encode();
             fsr4_anr_get_status(&s);
-            need(s.active&&s.multiplier==3,"ANR 3x did not activate on V.B20");
-            id<CAMetalDrawable> d1=[layer nextDrawable];
-            need(d1!=nil,"3x test layer nextDrawable returned nil");
-            if(metal4){
-                [q4 signalDrawable:d1];
-                [d1 present];
-                // Present OutputReal to complete the 3-frame cycle, then wait for GPU queue drain.
-                id<CAMetalDrawable> dReal=[layer nextDrawable];
-                if(dReal){[q4 signalDrawable:dReal];[dReal present];}
-                [q4 signalEvent:event value:++token];
-                need([event waitUntilSignaledValue:token timeoutMS:20000],"3x Metal4 present drain timeout");
-            }else{
-                auto cbP=[q commandBuffer];[cbP presentDrawable:d1];[cbP commit];[cbP waitUntilCompleted];
-                auto cbR=[q commandBuffer];
-                id<CAMetalDrawable> dReal=[layer nextDrawable];
-                if(dReal)[cbR presentDrawable:dReal];
-                [cbR commit];[cbR waitUntilCompleted];
+            need(s.active && s.multiplier == 3, "ANR 3x did not activate on V.B20");
+            present(game, step == 1);
+            present(sibling);
+            present(game, step == 0);
+        }
+        encode(); // Retire completed Metal 4 slots.
+        fsr4_anr_get_status(&s);
+        extra3xCount = s.generatedExtra3x;
+        need(extra3xCount == 2, "wrong number of inserted t=2/3 frames");
+
+        if (!testHdr && !testSdr && w <= 1920 && h <= 1080) {
+            id<MTLFXFrameInterpolatorBase> other = makeInterpolator();
+            auto otherOutput = texture(device, w, h, colorFormat, true);
+            need(other && otherOutput, "second interpolator unavailable");
+            configure(other, otherOutput);
+            encodeInterpolator(other);
+            other.shouldResetHistory = NO;
+            fsr4_anr_mode_changed(2);
+            encode();
+            encodeInterpolator(other);
+            present(game);
+            present(game);
+            need(!uses3x(game), "ambiguous owners claimed a copied output");
+
+            // Simulate direct presentation in reverse order of encoding.
+            auto bindOutput = [&](CAMetalLayer *layer, id<MTLTexture> output) {
+                void *raw = nullptr;
+                uint64_t directTicket = 0;
+                int phase = fsr4_anr_on_drawable_present((__bridge void *)layer, (__bridge void *)output,
+                                                          metal4, &raw, nullptr, &directTicket);
+                id<MTLTexture> direct = (__bridge_transfer id<MTLTexture>)raw;
+                need(phase == 1 && direct && directTicket, "direct output handoff failed");
+                fsr4_anr_release_extra_ticket(directTicket, 0);
+                present(layer);
+            };
+            bindOutput(sibling, otherOutput);
+            bindOutput(game, out);
+            need(uses3x(game) && uses3x(sibling), "failed to bind both interpolators");
+
+            encode();
+            encodeInterpolator(other);
+            if (metal4) {
+                present(sibling);
+                present(game);
+            } else {
+                auto command = [q commandBuffer];
+                [command presentDrawable:[sibling nextDrawable]];
+                [command presentDrawable:[game nextDrawable]];
+                [command commit];
+                auto fence = [q commandBuffer];
+                [fence commit];
+                [fence waitUntilCompleted];
+                need(fence.status == MTLCommandBufferStatusCompleted, "multi-layer commit failed");
             }
+            present(game);
+            present(sibling);
+            encode();
+            fsr4_anr_get_status(&s);
+            need(s.generatedExtra3x == extra3xCount + 2, "lost an insertion on a shared queue");
+            extra3xCount = s.generatedExtra3x;
+            encodeInterpolator(other);
+            fsr4_anr_invalidate_owner((__bridge void *)device, (__bridge void *)other);
+            fsr4_anr_release_owner((__bridge void *)device, (__bridge void *)other);
+            need(uses3x(game) && !uses3x(sibling), "owner reset affected a different layer");
+            takeExtra(ticket);
+            finishReal();
+            fsr4_anr_release_extra_ticket(ticket, 0);
         }
-        // One more encode triggers retirement check of the previous Metal 4 present slots.
+
+        // A mode change discards pending events and allows a replacement window.
+        fsr4_anr_mode_changed(2);
+        need(!uses3x(game), "mode reset retained the old game layer");
         encode();
-        fsr4_anr_get_status(&s);
-        // Trigger retirement on Metal 4 via another signal or direct check.
-        if(metal4){
-            id<CAMetalDrawable> d1=[layer nextDrawable];
-            if(d1){[q4 signalDrawable:d1];[d1 present];}
-            [q4 signalEvent:event value:++token];
-            need([event waitUntilSignaledValue:token timeoutMS:20000],"3x Metal4 final drain timeout");
-        }
-        fsr4_anr_get_status(&s);
-        extra3xCount=s.generatedExtra3x;
-        need(extra3xCount>=1,"ANR 3x presentation hook did not present extra t=2/3 frame");
+        present(sibling);
+        present(sibling);
+        need(uses3x(sibling) && !uses3x(game), "could not bind a replacement layer");
         need(fsr4_fg::write_settings(preference,fsr4_fg::Mode::ANR),"restore ANR 2x failed");
         std::this_thread::sleep_for(std::chrono::milliseconds(650));
         need(fsr4_anr_selected_mode()==1&&fsr4_anr_multiplier()==2,"switch back from 3x to 2x failed");
+        need(!uses3x(sibling), "2x retained 3x layer pacing");
     }
     // Invalid UI inputs must fail before any GPU encode. Call the bridge
     // directly so the original interpolator never sees these invalid inputs.

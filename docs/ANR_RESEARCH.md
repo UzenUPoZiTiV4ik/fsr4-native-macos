@@ -19,7 +19,7 @@ Game DLSS FG -> D3DMetal -> MetalFX FG encode -> our ANR runtime -> game output
   generated from a single shared pair-encoder pass. `t=1/3` writes to MetalFX's
   output texture; `t=2/3` writes to a per-slot texture and is inserted right after
   `t=1/3` via a lazy `CAMetalDrawable` / `MTL4CommandQueue` (Metal 4) or
-  `MTLCommandBuffer` (Metal 3) presentation hook with EMA-smoothed 1/3 pacing.
+  `MTLCommandBuffer` (Metal 3) presentation hook with adaptive 1/3 pacing.
 - **Dynamic resolution & native encodings (V.B20 `fsr4_anr_runtime_v2`)**: serves
   any resolution from `640x360` to `7680x4320` (e.g., `1710x1073`, `1920x1080`,
   `2560x1440`, `3840x2160`) directly in native `srgb8`, `pq10`, or `scrgb16`
@@ -249,6 +249,39 @@ readbacks from the synthetic motion test against v5.0, including the second
 reduced resolution depth and motion. It does not establish identical results
 for arbitrary gameplay, HDR or display pacing.
 
+### ANR 3x presentation on multiple layers
+
+Each frame interpolator owns a queue of pairs. Both the inserted frame and
+the delay for the following real frame belong to the same Metal layer.
+Releasing or invalidating another interpolator leaves those pairs alone.
+The FPS limiter applies the 3x correction only to the identified layer.
+
+The hook checks the device, Metal API and output dimensions. A drawable that
+is itself the interpolation output identifies its layer immediately. When
+the game copies through a private texture, the hook observes a normal pair
+on the same layer first. It skips insertion for that pair. This is a
+heuristic. Two same-size presents by a different window during discovery
+can still misidentify the window. Ambiguous owners or a scaled drawable
+with different dimensions get no extra frame. A reset, a mode change, a
+replacement view or a 250 ms presentation gap allows fresh discovery.
+
+On Metal 3 a single command buffer can present several layers. It keeps
+all pending insertions in presentation order until commit. Discarding an
+uncommitted buffer releases its tickets.
+
+On Metal 4 the hook uses the queue that signaled that particular drawable.
+It probes the queue class once per device after successful installation.
+Each in-flight copy has its own completion event, so faster work on a
+different queue cannot retire an unfinished copy. Presentation resources
+grow on demand up to eight slots.
+
+On an Apple M5, the Metal 4 ANR 3x benchmark at 1920x1080 PQ10 measured
+0.210 ms of median CPU time per encode at `ee564f5` and 0.034 ms with
+these changes. The corresponding p95 values were 0.452 and 0.077 ms.
+These are medians across six runs per build with alternating run order,
+using the same benchmark harness on battery power. The test excludes
+display work and GPU waits. It does not measure game FPS.
+
 ## Test the real MetalFX seam
 
 ```sh
@@ -256,6 +289,7 @@ runtime="$PWD/build/anr_runtime_v20"
 make test-anr-live test-anr-motion test-anr-ui ANR_RUNTIME="$runtime"
 build/anr_tools/anr_live_test "$PWD" "$runtime" classic --bench-cpu
 build/anr_tools/anr_live_test "$PWD" "$runtime" classic --bench-3x
+build/anr_tools/anr_live_test "$PWD" "$runtime" metal4 --bench-3x
 ANR_TEST_HDR=1 build/anr_tools/anr_live_test "$PWD" "$runtime" classic --bench-3x
 make test-anr-input
 python3 -m unittest discover -s tests/anr -p 'test_*.py'
@@ -264,10 +298,18 @@ python3 -m unittest discover -s tests/anr -p 'test_*.py'
 The benchmarks use 8 warmups and 96 measured frames on classic Metal. They
 wait for each frame, measure encode CPU time separately from command-buffer
 GPU time and report the change in device allocations since before priming.
+Metal 4 uses 16 warmups and 96 samples. It reports CPU encode time only.
+Both paths exclude the queue wait from the CPU timer.
 The 3x benchmark releases each extra output without waiting for a display.
 It measures the minimum pool size. Games with multiple frames in flight or
 HUD conversion can use more memory. The normal live test also holds one
 presentation ticket through a queue reset and ten subsequent frames.
+It interleaves a 480x270 layer and a second full-size layer with the game,
+checks the real-frame event, exercises both presentation methods, then
+checks the insertion count and binds a replacement layer. It also checks
+that a Metal 4 drawable without a queue signal cannot take a frame.
+The PQ10 test up to 1080p runs two interpolators on one GPU, including
+two Metal 3 presents in a single command buffer and independent teardown.
 
 The live test creates real MetalFX interpolators and verifies first-frame
 priming, replacement, disable/resume, queued frames and a stationary image.

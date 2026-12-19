@@ -46,7 +46,7 @@ $(eval $(call compile_cpp,build/tests/fsr4_display_settings_test,tests/core/fsr4
 
 build/tests/fsr4_display_hook_test: tests/core/fsr4_display_hook_test.mm hook/fsr4_display_hook.mm src/common/fsr4_display_settings.h Makefile
 	mkdir -p build/tests
-	$(CXX) $(CXXFLAGS) -Wextra -Werror -fobjc-arc tests/core/fsr4_display_hook_test.mm hook/fsr4_display_hook.mm $(FRAMEWORKS) -framework QuartzCore -framework CoreGraphics -Wl,-U,_fsr4_anr_in_extra_present -Wl,-U,_fsr4_anr_is_3x_active -o $@
+	$(CXX) $(CXXFLAGS) -Wextra -Werror -fobjc-arc tests/core/fsr4_display_hook_test.mm hook/fsr4_display_hook.mm $(FRAMEWORKS) -framework QuartzCore -framework CoreGraphics -Wl,-U,_fsr4_anr_in_extra_present -Wl,-U,_fsr4_anr_is_3x_layer -o $@
 
 test-fsr4-display-settings: build/tests/fsr4_display_settings_test
 	$<

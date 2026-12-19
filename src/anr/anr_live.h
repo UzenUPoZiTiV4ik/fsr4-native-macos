@@ -78,8 +78,13 @@ void fsr4_anr_publish_passthrough(void);
 //       with *outStepSeconds and calls fsr4_anr_release_extra_ticket(*outTicket, presented).
 //   2 = real frame following an inserted t=2/3 frame; caller paces it with *outStepSeconds.
 int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket);
+// Live hooks must supply the actual drawable. The device-only entry above
+// is for offscreen consumers that explicitly drain the next generated pair.
+int fsr4_anr_on_drawable_present(void *layer, void *texture, int metal4,
+                                 void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket);
+int fsr4_anr_is_3x_layer(void *layer);
 void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented);
-void fsr4_anr_report_present_stall(void *device, double stallSeconds);
+void fsr4_anr_report_present_stall(uint64_t ticket, double stallSeconds);
 
 static inline const char *fsr4_anr_frame_reason(const Fsr4AnrFrame *f) {
     if(!f || f->abiVersion!=FSR4_ANR_FG_ABI || f->structSize<sizeof(*f))return "ANR: incompatible FG ABI";
