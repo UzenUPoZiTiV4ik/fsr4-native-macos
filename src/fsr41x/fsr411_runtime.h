@@ -288,6 +288,7 @@ struct NativePass {
     unsigned inputSlot = 0, outputSlot = 0, skipSlot = 0;
     unsigned tileX = 1, tileY = 1, threads = 128, offset = 0;
     bool inputDispatch = false, hasSkip = false;
+    bool fusedDs16 = false;
     bool winograd = false;
     uint32_t fp32Epilogues = 0;
 };
@@ -1649,6 +1650,31 @@ private:
             if (np.inputSlot>=17 || np.outputSlot>=17 || np.skipSlot>=17 || !np.tileX || !np.tileY || !np.threads) { error="invalid native dispatch metadata"; return false; }
             s.native.emplace([key intValue],np);
         }
+        // Keep both original pipelines available until the optional fused
+        // pipeline has passed the same SIMD checks as the regular kernels.
+        if (useMpp && supportsApple10_ && s.modelLite && s.profile == Profile::Int8Lite
+            && !s.ultraPerformance && !s.neuralTileSize && (s.mppFeatures & kMppCnbDs16)
+            && enabled_by_default("FSR4_LITE_FUSE_DS16") && s.native.count(1) && s.native.count(4)) {
+            auto &cnb = s.native.at(1);
+            const auto &ds = s.native.at(4);
+            if ([passes[@"1"][@"kernel"] isEqual:@"fsr411_cnb_coop_chain_32x1"]
+                && [passes[@"4"][@"kernel"] isEqual:@"fsr411_ds16"]
+                && cnb.tileX == 32 && cnb.tileY == 2 && cnb.threads == 32
+                && ds.tileX == 64 && ds.tileY == 1 && ds.threads == 128
+                && !cnb.inputDispatch && !ds.inputDispatch && !cnb.hasSkip && !ds.hasSkip
+                && cnb.inputSlot == 0 && cnb.outputSlot == 2 && ds.inputSlot == 2 && ds.outputSlot == 3
+                && compatible_cnb_ds16(cnb.parameters, ds.parameters)) {
+                std::string detail;
+                auto fused = native_pipeline(lib, "fsr411_cnb_ds16", cnb, true, false, true, true, detail);
+                if (fused) {
+                    cnb.pso = fused;
+                    cnb.fusedDs16 = true;
+                    fsr4_logf("FSR Lite MPP: fused CNB + DS16");
+                } else {
+                    fsr4_logf("FSR Lite MPP: separate CNB and DS16 (%s)", detail.c_str());
+                }
+            }
+        }
         // Legacy caches may omit a native pass and fall back to an imported
         // border-reading shader. Only elide pads on a fully native graph.
         s.nativeBordersUnused = s.externalPostCnb;
@@ -2171,6 +2197,7 @@ private:
             id<MTL4ArgumentTable> t=slot.nativeTables[pass];
             [t setAddress:v.scratch.gpuAddress atIndex:0]; [t setAddress:s.nativeWeights.gpuAddress atIndex:1];
             [t setAddress:slot.constants.gpuAddress+kNative+n.offset atIndex:2];
+            if (n.fusedDs16) [t setAddress:slot.constants.gpuAddress+kNative+s.native.at(4).offset atIndex:3];
             if (s.halfWeights) [t setAddress:s.halfWeights.gpuAddress atIndex:3];
             if (n.winograd) [t setAddress:s.winogradWeights.gpuAddress atIndex:4];
             if (s.neuralTileSize) [t setAddress:slot.constants.gpuAddress+kNeuralTile+n.offset atIndex:5];
@@ -2179,6 +2206,7 @@ private:
             auto ce=(id<MTLComputeCommandEncoder>)enc;
             [ce setBuffer:v.scratch offset:0 atIndex:0]; [ce setBuffer:s.nativeWeights offset:0 atIndex:1];
             [ce setBuffer:slot.constants offset:kNative+n.offset atIndex:2];
+            if (n.fusedDs16) [ce setBuffer:slot.constants offset:kNative+s.native.at(4).offset atIndex:3];
             if (s.halfWeights) [ce setBuffer:s.halfWeights offset:0 atIndex:3];
             if (n.winograd) [ce setBuffer:s.winogradWeights offset:0 atIndex:4];
             if (s.neuralTileSize) [ce setBuffer:slot.constants offset:kNeuralTile+n.offset atIndex:5];

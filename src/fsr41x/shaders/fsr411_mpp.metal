@@ -1009,7 +1009,7 @@ __attribute__((always_inline)) inline void gather_residuals(thread Result &resul
 
 template <uint I, uint COUNT, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
 __attribute__((always_inline)) inline void scatter_outputs(thread Result &result, device uchar *scratch,
-    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, thread const uint *residuals) {
+    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, thread const uint *residuals, thread uint *saved = nullptr) {
     const auto c0 = result.get_multidimensional_index(I);
     const uint rawChannel = uint(c0[0]);
     const uint ix = group.x * TW + uint(c0[1]) % TW;
@@ -1024,13 +1024,14 @@ __attribute__((always_inline)) inline void scatter_outputs(thread Result &result
         accumulator, bias, residuals[I / 4u], UPSAMPLE ? p.q[4] : p.q[2],
         UPSAMPLE ? p.q[5] : p.q[3], channel < (UPSAMPLE ? NF / 4u : NF / 2u));
     *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
+    if (saved) saved[I / 4u] = value;
     if constexpr (I + 4u < COUNT)
-        scatter_outputs<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group, residuals);
+        scatter_outputs<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group, residuals, saved);
 }
 
 template <uint I, uint COUNT, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
 __attribute__((always_inline)) inline void store_edge(thread Result &result, device uchar *scratch,
-    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    device const uchar *weights, FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, thread uint *saved = nullptr) {
     const auto c0 = result.get_multidimensional_index(I);
     const uint rawChannel = uint(c0[0]);
     const uint ix = group.x * TW + uint(c0[1]) % TW;
@@ -1050,9 +1051,10 @@ __attribute__((always_inline)) inline void store_edge(thread Result &result, dev
             accumulator, bias, packed, UPSAMPLE ? p.q[4] : p.q[2],
             UPSAMPLE ? p.q[5] : p.q[3], channel < (UPSAMPLE ? NF / 4u : NF / 2u));
         *(device uint *)(scratch + fsr411::tensor_address(p.output, x, y, channel)) = value;
+        if (saved) saved[I / 4u] = value;
     }
     if constexpr (I + 4u < COUNT)
-        store_edge<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group);
+        store_edge<I + 4u, COUNT, UPSAMPLE, TW, TH, NF>(result, scratch, weights, p, group, saved);
 }
 
 template <uint COUNT, bool UPSAMPLE, uint TW, uint TH, uint NF, class Result>
@@ -1091,9 +1093,14 @@ __attribute__((always_inline)) inline void quantize_expansion(thread Source &res
     fsr411_coop::quantize_into<0, COUNT, true>(result, projection_input, weights, p.biases[1], q);
 }
 
-template <uint TW, uint TH>
+template <class Result>
+inline void fuse_downsample(thread Result &result, device uchar *scratch, device const uchar *weights,
+    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, uint lane, constant fsr411::PassParams &ds);
+
+template <uint TW, uint TH, bool FUSE = false>
 __attribute__((always_inline)) inline void cnb(device uchar *scratch, device const uchar *weights,
-    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) {
+    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, uint lane = 0,
+    constant fsr411::PassParams *ds = nullptr) {
     constexpr uint T = TW * TH;
     constexpr auto expansion_descriptor = matmul2d_descriptor(T, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply);
     constexpr auto projection_descriptor = matmul2d_descriptor(T, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply);
@@ -1142,7 +1149,11 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device con
         (device int8_t *)(weights + p.weights[2]), extents<int, 16, 32>());
     auto result = projection.template get_destination_cooperative_tensor<decltype(projection_input), decltype(weight), int>();
     projection.run(projection_input, weight, result);
-    store_fast<T / 2u, false, TW, TH, 16u>(result, scratch, weights, p, group);
+    if constexpr (FUSE) {
+        fuse_downsample(result, scratch, weights, p, group, lane, *ds);
+    } else {
+        store_fast<T / 2u, false, TW, TH, 16u>(result, scratch, weights, p, group);
+    }
 }
 
 template <bool UPSAMPLE, uint TW, uint TH, uint NF>
@@ -1361,6 +1372,98 @@ __attribute__((always_inline)) inline bool probe_ds(device uchar *dummy) {
     auto result = op.template get_destination_cooperative_tensor<decltype(input), decltype(weight), int>();
     return valid_quartet<T * K / 32u, K, T>(input) && valid_quartet<T * COUT / 32u, COUT, T>(result);
 }
+template <uint J, class Left>
+__attribute__((always_inline)) inline void route_pixels(thread Left &left, thread const uint *packed, uint lane) {
+    // Verified at startup by probe_fusion. Transpose two packed words
+    // between adjacent pixels, then permute the lanes for DS16.
+    const bool odd = (lane & 2u) != 0;
+    const uint a = packed[J*2];
+    const uint b = packed[J*2+1];
+    const uint exchanged = simd_shuffle_xor(odd ? a : b, ushort(2));
+    const ushort from = ushort((lane & 9u) | ((lane & 2u)<<1u) | ((lane & 4u)<<2u) | ((lane & 16u)>>3u));
+    const char4 first = as_type<char4>(simd_shuffle(odd ? exchanged : a, from));
+    const char4 second = as_type<char4>(simd_shuffle(odd ? b : exchanged, from));
+    constexpr uint base = (J/2)*16+(J%2)*4;
+    left[base] = first.x;
+    left[base+1] = first.y;
+    left[base+2] = first.z;
+    left[base+3] = first.w;
+    left[base+8] = second.x;
+    left[base+9] = second.y;
+    left[base+10] = second.z;
+    left[base+11] = second.w;
+    if constexpr (J < 3) route_pixels<J+1>(left,packed,lane);
+}
+
+template <class Result>
+__attribute__((always_inline)) inline void fuse_downsample(thread Result &result,
+        device uchar *scratch, device const uchar *weights,
+        FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, uint lane, constant fsr411::PassParams &rawDS) {
+    // CT still needs the CNB tensor. Forward the very same rounded words to
+    // DS16 and leave missing pixels zero on the last partial group.
+    const bool full = group.x * 32u + 32u <= p.output.width && group.y * 2u + 2u <= p.output.height;
+    uint packed[8] = {};
+    if (full) {
+        uint residuals[8];
+        gather_residuals<0,32,false,32,2,16>(result, scratch, p, group, residuals);
+        scatter_outputs<0,32,false,32,2,16>(result, scratch, weights, p, group, residuals, packed);
+    } else {
+        store_edge<0,32,false,32,2,16>(result, scratch, weights, p, group, packed);
+    }
+
+#if FSR411_SPECIALIZE
+    const fsr411::PassParams ds = rawDS;
+#else
+    constant fsr411::PassParams &ds = rawDS;
+#endif
+    constexpr auto desc = matmul2d_descriptor(16,32,64,false,false,false,matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> op;
+    auto left = op.template get_left_input_cooperative_tensor<int8_t,int8_t,int>();
+    route_pixels<0>(left,packed,lane);
+    auto matrix = tensor<device int8_t,extents<int,32,64>,tensor_inline>(
+        (device int8_t *)(weights+ds.weights[0]),extents<int,32,64>());
+    auto out = op.template get_destination_cooperative_tensor<decltype(left),decltype(matrix),int>();
+    op.run(left,matrix,out);
+    if (full) ds_store_fast<0,16,32,16,1,true>(out,scratch,weights,ds,group);
+    else ds_store_fast<0,16,32,16,1,false>(out,scratch,weights,ds,group);
+}
+
+// Tag each packed CNB quartet with a unique ID and run the actual shuffle.
+// The DS matrix must see the four taps in row-major order on every lane.
+template <uint I, class Source>
+inline void tag_quartets(thread Source &src, thread uint *tags) {
+    const auto c = src.get_multidimensional_index(I);
+    tags[I / 4] = uint(c[1]) * 4 + uint(c[0]) / 4;
+    if constexpr (I + 4 < 32) tag_quartets<I + 4>(src, tags);
+}
+
+template <uint I, class Left>
+inline bool check_taps(thread Left &left) {
+    const auto c = left.get_multidimensional_index(I);
+    const uint tap = uint(c[0]) / 16;
+    const uint pixel = uint(c[1]) * 2 + tap % 2 + (tap / 2) * 32;
+    const uint expected = pixel * 4 + (uint(c[0]) % 16) / 4;
+    if (uint(uchar(left[I])) != expected) return false;
+    if constexpr (I + 4 < 32) return check_taps<I + 4>(left);
+    return true;
+}
+
+inline bool probe_fusion(device uchar *dummy, uint lane) {
+    constexpr auto mode = matmul2d_descriptor::mode::multiply;
+    constexpr auto projection = matmul2d_descriptor(64,16,32,false,false,false,mode);
+    constexpr auto downsample = matmul2d_descriptor(16,32,64,false,false,false,mode);
+    matmul2d<projection, execution_simdgroup> cnbOp;
+    matmul2d<downsample, execution_simdgroup> dsOp;
+    auto input = cnbOp.template get_left_input_cooperative_tensor<int8_t,int8_t,int>();
+    auto weights = tensor<device int8_t, extents<int,16,32>, tensor_inline>(
+        (device int8_t *)dummy, extents<int,16,32>());
+    auto result = cnbOp.template get_destination_cooperative_tensor<decltype(input),decltype(weights),int>();
+    auto left = dsOp.template get_left_input_cooperative_tensor<int8_t,int8_t,int>();
+    uint tags[8];
+    tag_quartets<0>(result, tags);
+    route_pixels<0>(left, tags, lane);
+    return simd_all(check_taps<0>(left));
+}
 } // namespace fsr411_fast
 
 // These entry points deliberately have no shared-memory fallback or per-tile
@@ -1381,6 +1484,12 @@ FSR411_COOP_FAST(fsr411_fnb32_coop_fast_32x1, fsr411_fast::fnb<false,32,1,32>(sc
 FSR411_COOP_FAST(fsr411_ct32_coop_fast_16x1, fsr411_fast::fnb<true,16,1,32>(scratch, weights, p, group))
 FSR411_COOP_FAST(fsr411_fnb64_coop_fast_16x1, fsr411_fast::fnb<false,16,1,64>(scratch, weights, p, group))
 FSR411_COOP_FAST(fsr411_ct64_coop_fast_16x1, fsr411_fast::fnb<true,16,1,64>(scratch, weights, p, group))
+kernel void fsr411_cnb_ds16(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+    constant fsr411::PassParams &raw [[buffer(2)]], constant fsr411::PassParams &ds [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    FSR411_LOCAL_PARAMS;
+    fsr411_fast::cnb<32,2,true>(scratch, weights, p, group, lane, &ds);
+}
 #undef FSR411_COOP_FAST
 #undef FSR411_COOP_CHAIN
 
@@ -1406,10 +1515,13 @@ kernel void fsr411_mpp_chain_probe(device uint *features [[buffer(0)]], device u
     const bool fnb64 = fsr411_fast::probe_fnb<false, 16, 1, 64>(dummy, p);
     const bool ct64 = fsr411_fast::probe_fnb<true, 16, 1, 64>(dummy, p);
     const bool ds32 = fsr411_fast::probe_ds<32, 64, 16, 1>(dummy);
+    const bool fusion = cnb32x2 && fsr411_fast::probe_ds<16,32,16,1>(dummy)
+        && fsr411_fast::probe_fusion(dummy, lane);
     if (!lane) features[0] = (cnb ? fsr411::kMppChainCnb : 0u)
         | (fnb32 ? fsr411::kMppChainFnb32 : 0u) | (ct32 ? fsr411::kMppChainCt32 : 0u)
         | (fnb64 ? fsr411::kMppChainFnb64 : 0u) | (ct64 ? fsr411::kMppChainCt64 : 0u)
         | (ds32 ? fsr411::kMppChainDs32 : 0u)
+        | (fusion ? fsr411::kMppCnbDs16 : 0u)
         | (cnb32x2 ? fsr411::kMppChainCnb32x2 : 0u)
         | (fnb32Wide ? fsr411::kMppChainFnb32Wide : 0u);
 }

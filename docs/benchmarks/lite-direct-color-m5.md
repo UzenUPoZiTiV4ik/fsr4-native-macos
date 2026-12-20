@@ -126,3 +126,27 @@ FSR4_LITE_DIRECT_COLOR=1 tools/bin/fsr4mac out/direct-input out/direct --fsr-ver
 
 For Fast Beta, use `--profile int8-lite-lossy --reduced-grid --frame-skip 4 --rg-fast-history`
 in both commands. Run without `--bench` to compare each pair of `fNN_out.bin` files.
+
+## Native Lite CNB and DS16 fusion
+
+This additional optimization is independent of the Direct Color results above.
+The standard INT8 Lite MPP path on Apple GPU family 10 checks the 32×2 CNB
+and 16×1 DS16 layouts at startup. The probe sends unique IDs through the
+same lane shuffles as the fused kernel and verifies every 2×2 tap. On a
+matching graph the kernel keeps the rounded CNB output for CT and forwards
+those same bytes to DS16, saving one dispatch and a scratch read. Both
+encoder APIs bind the original DS16 parameters at buffer 3.
+
+Set `FSR4_LITE_FUSE_DS16=0` before creating the session to compare against
+separate passes. Disabling MPP tuning also disables fusion. Unsupported
+layouts, Ultra Performance, Lossy and failed fused pipeline creation keep
+the separate passes. The log prints `FSR Lite MPP: fused CNB + DS16` when
+the runtime selects this path.
+
+On M5, 596 frames per API matched e3b5d22 bit for bit, including temporal
+state. For 64 recorded 1280×720 inputs with auto exposure and RCAS 0.395,
+12 series per output gave median GPU time savings of 0.69% at 1280×720,
+2.38% at 1542×867, 0.99% at 1707×960 and 1.84% at 1920×1080.
+Each series compares median times after 16 warmup frames with alternating
+execution order. Fusion won 34 of 48 series. These small differences vary
+with GPU load.

@@ -5,6 +5,15 @@
 #include <cstring>
 
 namespace fsr411 {
+inline bool compatible_cnb_ds16(const PassParams &cnb, const PassParams &ds) {
+    // Every 32x2 CNB group must produce exactly one 16x1 DS group.
+    return cnb.input.channels == 16 && cnb.output.channels == 16
+        && cnb.input.width == cnb.output.width && cnb.input.height == cnb.output.height
+        && !std::memcmp(&cnb.output, &ds.input, sizeof(Tensor))
+        && ds.output.channels == 32 && ds.output.width && ds.output.height
+        && ds.input.width == 2 * ds.output.width && ds.input.height == 2 * ds.output.height;
+}
+
 struct MppDispatch {
     const char *function;
     u32 tileX, tileY, threads;

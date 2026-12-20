@@ -185,6 +185,7 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         if(!load_native(*s,o.allowCompile,kind,error))return nullptr;
         s->nativeSequence={{"pass1",{1,4}},{"pass2",{2}},{"pass3",{3}}};
         for(int n:{1,2,3,4,13})if(!s->native.count(n)) {error="incomplete FSR 4.1.2 native graph";return nullptr;}
+        if (s->native.at(1).fusedDs16) s->nativeSequence["pass1"] = {1};
     }
     NSDictionary *entries=manifest[@"kernels"];
     // v5 bundles may have just the cache or the smaller direct tiles.

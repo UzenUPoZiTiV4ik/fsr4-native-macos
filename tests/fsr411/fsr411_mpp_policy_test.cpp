@@ -6,6 +6,23 @@
 
 int main() {
     using namespace fsr411;
+    PassParams cnb = {}, ds = {};
+    cnb.input = {15408,16,15392,960,540,16,0};
+    cnb.output = {8357872,16,15392,960,540,16,0};
+    ds.input = cnb.output;
+    ds.output = {16692656,16,7712,480,270,32,2097664};
+    assert(compatible_cnb_ds16(cnb, ds));
+
+    auto incompatible = ds;
+    incompatible.input.offset += 16;
+    assert(!compatible_cnb_ds16(cnb, incompatible));
+    incompatible = ds;
+    incompatible.output.width++;
+    assert(!compatible_cnb_ds16(cnb, incompatible));
+    incompatible = ds;
+    incompatible.output.channels = 64;
+    assert(!compatible_cnb_ds16(cnb, incompatible));
+
     struct Case {
         const char *before;
         u32 x, y, threads;
@@ -34,7 +51,7 @@ int main() {
             "fsr411_ds32_coop_fast_16x1", 16, 1, kMppChainDs32,
             nullptr, 0, 0, 0},
     };
-    unsigned checks=0;
+    unsigned checks=4;
     for (const auto &c : cases) for (u32 mask=0;mask<=kMppChainKnownMask;++mask) {
         const auto d=mpp_fast_dispatch(c.before,c.x,c.y,c.threads,mask);
         const bool usePrimary = (mask & c.primaryFeature) != 0;
