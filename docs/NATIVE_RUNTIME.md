@@ -3,7 +3,7 @@
 The universal arm64/x86_64 hook can run FSR 4.1.1 Full and FSR 4.1.2 Lite from a
 relocatable folder. It requires Apple Silicon and macOS 26 or later.
 The game must allow loading the hook. Upscaling requires MetalFX Temporal. Frame generation independently requires MetalFX interpolation.
-The CrossOver installer uses the x86_64 slice of the same prebuilt hook.
+The CrossOver installer uses the matching arm64 and/or x86_64 slices of the same prebuilt hook.
 The app copies generated shader sources and model data to
 `~/Library/Application Support/fsr4-native-macos/BottleRuntime`.
 The panel, logs and shared settings stay under `dist/crossover` in the support folder.
@@ -46,8 +46,8 @@ once per checkout. Keep generated data under the ignored `build/` folder.
 
 ```sh
 python3 tools/fsr412/import_model.py --dll /path/to/amdvkffx64.dll --with-shaders
-GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.0
-python3 tools/installer/release.py v5.0 --check-repo OWNER/REPO
+GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.1
+python3 tools/installer/release.py v5.1 --check-repo OWNER/REPO
 (cd dist/release && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -82,8 +82,8 @@ The version is an example. The release target runs the installer tests and
 builds from the current commit. It validates the extracted app signature,
 universal libraries, manifests, Mac override modes, iOS linking and resource
 copy, compares the CrossOver ZIP with the embedded payload and verifies the
-DMG. It writes `FSR4-Installer-v5.0.dmg`, `FSR4-Mac-v5.0.zip`,
-`fsr4-mac-v5.0-crossover.zip` and `SHA256SUMS` under `dist/release/`.
+DMG. It writes `FSR4-Installer-v5.1.dmg`, `FSR4-Mac-v5.1.zip`,
+`fsr4-mac-v5.1-crossover.zip` and `SHA256SUMS` under `dist/release/`.
 The app in the DMG and Mac ZIP includes the iOS SDK. ANR assets are imported
 separately. Signing is ad hoc. The command does not notarize, tag or publish.
 
@@ -211,8 +211,8 @@ needed for this selection. A direct launch passes a fallback
 for games that cannot read the file. FSR4Mac runs the Swift bottle installer in process. The standalone CrossOver
 ZIP exposes the same installer through the `fsr4-bottle` command. Both stage and sign
 a copy of the local framework and verify the binary and hook signatures.
-When Rosetta is present, a separate Intel process also verifies that the hook loads.
-A failed load test blocks installation. Without Rosetta the installer skips this test.
+The installer probes the arm64 slice natively and checks the Intel slice under Rosetta when available.
+A failed load test blocks installation. Without Rosetta only the Intel probe is skipped.
 Managed panels write the same `override-mode` preference as FSR4Mac. Editing
 sharpness, pixelization or reduced-grid parameters leaves the upscaler unchanged.
 Standalone source installs keep their own panel profiles.

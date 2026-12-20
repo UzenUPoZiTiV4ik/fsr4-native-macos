@@ -1,6 +1,14 @@
 # Releases
 
-## Unreleased
+## v5.1 (2026-12-20)
+
+- Support thin arm64 and universal D3DMetal in the app and prebuilt CrossOver
+  installer. Check each architecture and reject mismatched backups (#51).
+- Detect Windows games inheriting Steam's global NotProton choice and allow
+  plugin installation before any games appear (#52).
+- Reduce ANR texture allocations and Metal 4 CPU overhead. Keep 3× frames
+  alive through presentation and separate presentation state by layer.
+- Fuse CNB and DS16 on verified standard Lite M5 layouts.
 
 - Extend FSR 4.1.2 Lite Direct Color through Native AA on Apple GPU family
   10 and newer. [M5 replay tests](docs/benchmarks/lite-direct-color-m5.md)

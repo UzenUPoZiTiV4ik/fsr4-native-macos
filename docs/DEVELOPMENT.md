@@ -61,10 +61,10 @@ make test-fsr-pre-m5        # forced SIMD and exact Winograd
 ```
 
 See the [test environment and release checks](NATIVE_RUNTIME.md#release-checks).
-Build the FSR4Mac manager and DMG with `make installer INSTALLER_VERSION=v5.0`.
+Build the FSR4Mac manager and DMG with `make installer INSTALLER_VERSION=v5.1`.
 For the [verified release package](NATIVE_RUNTIME.md#release-build), including
 the iOS SDK, Mac ZIP, DMG, CrossOver ZIP and checksums, run
-`GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.0` from a clean, prepared checkout.
+`GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.1` from a clean, prepared checkout.
 
 ---
 
