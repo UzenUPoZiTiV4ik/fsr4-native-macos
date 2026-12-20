@@ -187,15 +187,20 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         for(int n:{1,2,3,4,13})if(!s->native.count(n)) {error="incomplete FSR 4.1.2 native graph";return nullptr;}
     }
     NSDictionary *entries=manifest[@"kernels"];
-    // Older v5 bundles contain only the cached path. Both variants use the
-    // exact same tile footprints, so the existing geometry guards apply.
+    // v5 bundles may have just the cache or the smaller direct tiles.
+    // Validate each optional pair against the footprints the host can use.
     s->directColorTiles = supportsApple10_ && !lossy && s->preparedColor
         && enabled_by_default("FSR4_LITE_DIRECT_COLOR")
         && entries[@"pre_direct"] && entries[@"post_direct"]
         && [entries[@"pre_direct"][@"tile_side"] isEqual:entries[@"pre_tile"][@"tile_side"]]
         && [entries[@"post_direct"][@"tile_side"] isEqual:entries[@"post_tile"][@"tile_side"]];
+    s->wideColorTiles = s->directColorTiles && enabled_by_default("FSR4_LITE_WIDE_COLOR")
+        && [entries[@"pre_wide"][@"tile_side"] unsignedIntValue] == 20
+        && [entries[@"post_wide"][@"tile_side"] unsignedIntValue] == 38;
     for(NSString *name in entries) {
         NSDictionary *entry=entries[name];Kernel k;const std::string stage=utf8(name);
+        const bool wideStage = stage == "pre_wide" || stage == "post_wide";
+        if (wideStage && !s->wideColorTiles) continue;
         if (!s->directColorTiles && (stage == "pre_direct" || stage == "pre_rg_direct" || stage == "post_direct")) continue;
         k.tensorSlot=entry[@"tensor_slot"]?[entry[@"tensor_slot"] intValue]:-1;
         if([entry[@"tile"] count]==2) {k.tileX=[entry[@"tile"][0] unsignedIntValue];k.tileY=[entry[@"tile"][1] unsignedIntValue];}
@@ -203,8 +208,16 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
             error="invalid FSR 4.1.2 dispatch geometry: "+stage;return nullptr;
         }
         if(portable && s->nativeSequence.count(stage)) {s->kernels.emplace(stage,std::move(k));continue;}
-        if(!load_kernel_entry(buildDir_+"/"+key,entry,stage,"FSR 4.1.2",
-                             "missing FSR 4.1.2 threadgroup size",k,error))return nullptr;
+        if (!load_kernel_entry(buildDir_+"/"+key, entry, stage, "FSR 4.1.2",
+                               "missing FSR 4.1.2 threadgroup size", k, error)) {
+            if (!wideStage) return nullptr;
+            // Keep the older paths usable if either optional pipeline fails.
+            s->wideColorTiles = false;
+            s->kernels.erase("pre_wide");
+            s->kernels.erase("post_wide");
+            error.clear();
+            continue;
+        }
         s->kernels.emplace(stage,std::move(k));
     }
     for(const auto &name:order)if(!s->kernels.count(name)) {error="incomplete FSR 4.1.2 graph: "+name;return nullptr;}

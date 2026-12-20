@@ -13,10 +13,12 @@ from __future__ import annotations
 import argparse, fcntl, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fsr412.optimization import (REVISION, POST_TILE_SIDE, input_color_cache, color_cache_source, direct_color_tile, pixelization_fix,
-                                 ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing)
+from fsr412.optimization import (
+    REVISION, POST_TILE_SIDE, POST_WIDE_SIDE, input_color_cache, color_cache_source,
+    direct_color_tile, pixelization_fix, ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing,
+)
 from fsr412.model_data import initializer_for, patch_post_tail, load_lossy_initializer, patch_post_biases_by_tap
-from fsr412.pre_opt import PRE_TILE_SIDE, pre_exposure, pre_tile, reduced_grid_pre, register_pre_tile
+from fsr412.pre_opt import PRE_TILE_SIDE, PRE_WIDE_SIDE, pre_exposure, pre_tile, reduced_grid_pre, register_pre_tile
 from fsr412.new_look import REVISION as NEW_LOOK_REVISION
 from common.hlsl_parse import balanced_end, argument_list
 
@@ -219,9 +221,13 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
     # Retain the cached path for ratios outside the tile and for older GPUs.
     if prepared and not lossy and stage in ("pre", "post"):
         if stage == "pre":
-            tiled = pre_tile(pre_quad_routing(text, direct=True))
+            routed = pre_quad_routing(text, direct=True)
+            tiled = pre_tile(routed)
+            wide = pre_tile(routed, side=PRE_WIDE_SIDE)
         else:
             tiled = post_color_tile(text)
+            wide = post_color_tile(text, side=POST_WIDE_SIDE)
+        variants[stage + "_wide"] = direct_color_tile(wide, formula)
         variants[stage + "_direct"] = direct_color_tile(tiled, formula)
     if prepared and stage == "pre":
         text = pre_quad_routing(text)
@@ -327,7 +333,12 @@ def main():
                 continue
             _, library = compile_source(source, out / name, a.source_only)
             buffers, textures, samplers = reflect_bindings(source, entry)
-            side = {"pre_direct": PRE_TILE_SIDE, "post_direct": POST_TILE_SIDE}.get(name, 0)
+            side = {
+                "pre_direct": PRE_TILE_SIDE,
+                "post_direct": POST_TILE_SIDE,
+                "pre_wide": PRE_WIDE_SIDE,
+                "post_wide": POST_WIDE_SIDE,
+            }.get(name, 0)
             kernels[name] = dict(info, stage=name, library=library.name, tile_side=side,
                                  buffers=buffers, textures=textures, samplers=samplers)
         if stage == "post" and prepared:

@@ -1,5 +1,12 @@
 # Releases
 
+## Unreleased
+
+- Extend FSR 4.1.2 Lite Direct Color through Native AA on Apple GPU family
+  10 and newer. [M5 replay tests](docs/benchmarks/lite-direct-color-m5.md)
+  measured 14-23% lower upscaling time at 75-100% render scale with
+  byte-identical output. Smaller scales keep the existing tiles.
+
 ## v5.0 (2026-12-18)
 
 [FSR4Mac v5.0](docs/releases/v5.0.md) brings native Mac games, Steam,

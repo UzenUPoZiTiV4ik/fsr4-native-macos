@@ -304,6 +304,7 @@ struct Session {
     size_t scratchBytes = 0;
     bool preparedColor = false;
     bool directColorTiles = false;
+    bool wideColorTiles = false;
     bool temporalQuality = false, retrainedWeights = false;
     unsigned neuralTileSize = 0, liteCacheBytesPerPixel = 0;
     bool ultraPerformance = false, externalPostCnb = false;
@@ -534,8 +535,22 @@ public:
         bool rgZeroTargets = false;
         // Decide once per frame. Either untiled stage and the linear RG
         // resolve can still need the shared prepared-color texture.
-        const bool inlineColor = session->directColorTiles && !rgGeom.active &&
+        const bool narrowColor = session->directColorTiles && !rgGeom.active &&
             lite_pre_tile_fits(*session, p) && lite_post_tile_fits(*session, p);
+        // Native AA may receive the same image for input and output.
+        // POST must not overwrite neighbouring groups' source texels.
+        const auto separateColorTargets = [&] {
+            if (rcas || copyOutput || (p.copyMask & FSR4_INPUT_COPY_COLOR)) return true;
+            return frame.color != frame.output && !frame.color.parentTexture && !frame.output.parentTexture
+                && !frame.color.buffer && !frame.output.buffer
+                && (!frame.color.iosurface || frame.color.iosurface != frame.output.iosurface);
+        };
+        const bool wideColor = !narrowColor && session->wideColorTiles && !rgGeom.active
+            && preTileEnabled_ && lite_post_tile_enabled()
+            && p.rw <= p.alignedUW && p.rh <= p.alignedUH
+            && std::abs(p.jitter[0]) <= 1.f && std::abs(p.jitter[1]) <= 1.f
+            && separateColorTargets();
+        const bool inlineColor = narrowColor || wideColor;
         const bool prepareColor = session->preparedColor && !inlineColor && !rgPre;
         if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgPre, rgZeroTargets,
                             metal4Buffer, copyOutput, error)) return fail(error);
@@ -789,7 +804,7 @@ public:
                     // tiled mode stays on the unified POST.
                     std::string stage = name;
                     if (inlineColor && (name == "pre" || name == "post")) {
-                        stage += "_direct";
+                        stage += wideColor ? "_wide" : "_direct";
                     } else if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (rgPre) stage = "pre_rg_direct";
@@ -2041,8 +2056,8 @@ private:
         else if(name=="InitializerBuffer" || name=="t18_initializer") kind=KernelBufferBinding::Initializer;
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
-                stage=="pre" || stage=="pre_rg_direct" || stage=="pre_direct" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_direct" || stage=="post_mpp" || stage=="post_dense" || stage=="post_tile" ||
+                stage=="pre" || stage=="pre_rg_direct" || stage=="pre_direct" || stage=="pre_wide" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
+                stage=="post" || stage=="post_direct" || stage=="post_wide" || stage=="post_mpp" || stage=="post_dense" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;
@@ -2104,6 +2119,10 @@ private:
         return float(p.rw)/p.alignedUW <= maxInvScale && float(p.rh)/p.alignedUH <= maxInvScale &&
                std::abs(p.jitter[0]) <= 1.f && std::abs(p.jitter[1]) <= 1.f;
     }
+    bool lite_post_tile_enabled() const {
+        const char *forced = std::getenv("FSR4_LITE_POST_TILE");
+        return forced && *forced ? *forced != '0' : supportsApple10_;
+    }
     // The FSR 4.1.2 tiled POST covers every colour tap only while
     // ceil(32 * inv_scale) + 6 fits its tile (tools/fsr412/optimization.py);
     // the same float expression as the shader, from the uploaded constants.
@@ -2112,9 +2131,7 @@ private:
     // families keep the untiled POST unless FSR4_LITE_POST_TILE=1. Both
     // pipelines are byte-identical.
     bool lite_post_tile_fits(const Session &s,const Fsr4InputPrepared &p) const {
-        if(!s.modelLite || !s.postTileSide) return false;
-        const char *forced=std::getenv("FSR4_LITE_POST_TILE");
-        if(forced && *forced ? *forced=='0' : !supportsApple10_) return false;
+        if (!s.modelLite || !s.postTileSide || !lite_post_tile_enabled()) return false;
         const float inv[2]={float(p.rw)/p.alignedUW,float(p.rh)/p.alignedUH};
         for(float v:inv) if(!(v>0.f) || std::ceil(v*32.f)+6.f>float(s.postTileSide)) return false;
         return true;
@@ -2122,8 +2139,8 @@ private:
     void dispatch(id __strong &enc,bool m4,FrameSlot &slot,const Session &s,const std::string &name,MTLSize groups,const Bindings &b,bool publish=true) {
         if(slot.stageProfiler) {
             const std::string profiled =
-                (name=="pre_rg_direct" || name=="pre_tile" || name=="pre_direct" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
-                (name=="post_tile" || name=="post_direct" || name=="post_full" || name=="post_full_tile" ||
+                (name=="pre_rg_direct" || name=="pre_tile" || name=="pre_direct" || name=="pre_wide" || name=="pre_reuse" || name=="pre_reuse_tile") ? "pre" :
+                (name=="post_tile" || name=="post_direct" || name=="post_wide" || name=="post_full" || name=="post_full_tile" ||
                  name=="post_reuse" || name=="post_reuse_tile") ? "post" : name;
             slot.stageProfiler->begin_stage(enc, profiled);
         }

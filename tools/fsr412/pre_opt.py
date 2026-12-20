@@ -6,6 +6,7 @@ from fsr412.optimization import closing, pre_quad_routing
 
 
 PRE_TILE_SIDE = 16
+PRE_WIDE_SIDE = 20
 _FRAME = "MLSR_Optimized_Constants"
 _CURRENT = "r_auto_exposure_texture.read(uint2(uint2(0u)), 0u).x"
 _PREVIOUS = "r_auto_exposure_texture.read(uint2(uint2(1u, 0u)), 0u).x"
@@ -66,15 +67,37 @@ def reduced_grid_pre(text):
     return text
 
 
-def pre_tile(text):
-    """One texel per lane, no divergent barriers, and no per-tap bounds tests.
+def _wide_fill(text, side):
+    # At v <= 1 and |jitter| <= 1, colour needs offsets -2..17 and
+    # depth -1..17 relative to floor(T*v). Cover all 400 cells before
+    # the barrier. Each of the 256 lanes loads one or two texels.
+    depth = "texture2d<float> r_depth" in text
+    fill = f"""    threadgroup packed_float3 fsr412ColorTile[{side * side}];
+    const int2 fsr412Origin = int2(floor(float2(gl_WorkGroupID.xy * 16u) * {_FRAME}.inv_scale)) - 2;
+    const int2 fsr412Max = int2({_FRAME}.width_lr, {_FRAME}.height_lr) - 1;
+"""
+    if depth:
+        fill += f"    threadgroup float fsr412DepthTile[{side * side}];\n"
+    fill += f"""    for (uint index = gl_LocalInvocationID.x; index < {side * side}u; index += 256u)
+    {{
+        const int2 fsr412Coord = fsr412Origin + int2(index % {side}u, index / {side}u);
+        fsr412ColorTile[index] = r_prepared_color.read(uint2(clamp(fsr412Coord, int2(0), fsr412Max)), 0u).xyz;
+"""
+    if depth:
+        fill += "        fsr412DepthTile[index] = r_depth.read(uint2(fsr412Coord), 0u).x;\n"
+    fill += "    }\n"
+    return fill
+
+
+def pre_tile(text, side=PRE_TILE_SIDE):
+    """Cooperative loading, no divergent barriers, and no per-tap bounds tests.
 
     With T the output group origin, v the render/output ratio, start the tile
     at floor(T*v)-2. Relative to floor(T*v), the four color taps are
     floor(frac(T*v) + (o+0.5)*v - 0.5 + jitter) + {0,1}, o in [0,15].
     Depth rounds frac(T*v) + (o+0.5)*v - 0.5, o in [-1,16], to nearest.
-    For |jitter|<=1 and v<=(16-3)/18 both ranges are in [-2,13] with room for
-    fp32 error even at the largest Lite tier. Thus all indices are [0,15].
+    For |jitter|<=1 the 16x16 tile covers v<=(16-3)/18 with room for
+    fp32 error. The 20x20 variant extends coverage to v=1 (see _wide_fill).
     Keep depth's *unclamped* uint2 texture read, including at negative coords.
     The optional extra clamped LossyRecord load is not a dilation tap.
     """
@@ -84,21 +107,27 @@ def pre_tile(text):
     header = re.search(r"^kernel void [^\n]*\bgl_LocalInvocationID \[\[thread_position_in_threadgroup\]\][^\n]*\)\n\{\n", text, re.M)
     if not header or "gl_WorkGroupID.x * 16u, gl_WorkGroupID.y * 16u" not in text:
         raise ValueError("Lite PRE group layout changed")
-    side = PRE_TILE_SIDE
-    fill = f"""    threadgroup packed_float3 fsr412ColorTile[{side * side}];
+    if side == PRE_TILE_SIDE:
+        fill = f"""    threadgroup packed_float3 fsr412ColorTile[{side * side}];
     const uint fsr412LaneIndex = gl_LocalInvocationID.x;
     const int2 fsr412Origin = int2(floor(float2(gl_WorkGroupID.xy * 16u) * {_FRAME}.inv_scale)) - 2;
     const int2 fsr412Coord = fsr412Origin + int2(fsr412LaneIndex % {side}u, fsr412LaneIndex / {side}u);
     const int2 fsr412Max = int2({_FRAME}.width_lr, {_FRAME}.height_lr) - 1;
     fsr412ColorTile[fsr412LaneIndex] = r_prepared_color.read(uint2(clamp(fsr412Coord, int2(0), fsr412Max)), 0u).xyz;
 """
+        if "texture2d<float> r_depth" in text:
+            fill += f"""    threadgroup float fsr412DepthTile[{side * side}];
+    fsr412DepthTile[fsr412LaneIndex] = r_depth.read(uint2(fsr412Coord), 0u).x;
+"""
+    elif side == PRE_WIDE_SIDE:
+        fill = _wide_fill(text, side)
+    else:
+        raise ValueError("Unknown Lite PRE tile size")
+
     if "texture2d<float> r_depth" in text:
         reads = _DEPTH.findall(text)
         if len(set(reads)) != 9:
             raise ValueError("Lite PRE depth dilation changed")
-        fill += f"""    threadgroup float fsr412DepthTile[{side * side}];
-    fsr412DepthTile[fsr412LaneIndex] = r_depth.read(uint2(fsr412Coord), 0u).x;
-"""
         center_depth = re.search(
             r"^( +)int2 (_\d+) = int2\(rint\((_\d+) \+ (_\d+)\)\);\n",
             text,

@@ -72,6 +72,7 @@ def post_exposure(text):
 
 
 POST_TILE_SIDE = 28
+POST_WIDE_SIDE = 38
 _TAP_READ = re.compile(
     r"r_prepared_color\.read\(uint2\(uint2\(clamp\(int2\(uint2\((_\d+), (_\d+)\)\), int2\(0\), (_\d+)\)\)\), 0u\)\.xyz")
 _CELL = re.compile(r"^( +)uint2 (_\d+) = uint2\(\(\(_\d+ % 8u\) << 1u\) \| \(gl_LocalInvocationID\.x & 1u\), "
@@ -79,12 +80,12 @@ _CELL = re.compile(r"^( +)uint2 (_\d+) = uint2\(\(\(_\d+ % 8u\) << 1u\) \| \(gl_
                    r"\(gl_WorkGroupID\.xy \* uint2\(16u\)\);\n", re.M)
 
 
-def post_color_tile(text: str) -> str:
+def post_color_tile(text: str, side: int = POST_TILE_SIDE) -> str:
     """Specialize POST to read its nine prepared-colour taps from a tile.
 
-    Returns a second POST kernel ("post_tile"); the host selects it only
-    when ceil(32 * inv_scale) + 6 <= POST_TILE_SIDE on both axes, i.e. for
-    render/output ratios up to 0.6875 (Quality and below). A group covers
+    The host requires ceil(32 * inv_scale) + 6 <= side on both axes.
+    The default 28x28 tile covers ratios up to 0.6875. Direct colour can
+    also use a 38x38 tile through Native AA (ratio 1). A group covers
     16x16 cells = 32x32 output pixels. Every lane copies part of the clamped
     prepared-colour footprint into threadgroup memory before the first early
     exit; the taps then read the tile unconditionally.
@@ -131,7 +132,6 @@ def post_color_tile(text: str) -> str:
             not re.search(rf"^{re.escape(cell[1])}if \(any\({re.escape(cell[2])} >= _\d+\)\)\n", text[cell.end():], re.M)):
         raise ValueError("Lite POST group mapping changed")
     indent = cell[1]
-    side = POST_TILE_SIDE
     fill = (f"{indent}// Clamped prepared colour of this group's 32x32-pixel footprint.\n"
             f"{indent}const int2 fsr412TileOrigin = int2(floor(float2(gl_WorkGroupID.xy * uint2(32u)) * "
             f"MLSR_Optimized_Constants.inv_scale + MLSR_Optimized_Constants.jitter)) - int2(3);\n"

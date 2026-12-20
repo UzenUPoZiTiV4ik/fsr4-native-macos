@@ -14,10 +14,17 @@ id<MTLTexture> texture(id<MTLDevice> device,MTLPixelFormat format,unsigned w,uns
     d.storageMode=MTLStorageModeShared; d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
     auto result=[device newTextureWithDescriptor:d]; require(result!=nil,"texture allocation failed"); return result;
 }
-fsr412::Frame frame(id<MTLDevice> device,unsigned index,bool ae) {
+fsr412::Frame frame(id<MTLDevice> device,unsigned index,bool ae,
+                    unsigned renderWidth = 0, unsigned renderHeight = 0) {
     fsr412::Frame f; auto &in=f.input;
     in.rw=(ae?137u:61u)+(index%3)*2u; in.rh=ae?83u:39u;
     in.uw=(ae?257u:127u)+(index>=4?2u:0u); in.uh=ae?161u:79u;
+    if (renderWidth) {
+        in.rw = renderWidth;
+        in.rh = renderHeight;
+        in.uw = 128;
+        in.uh = 80;
+    }
     in.geometry.color={in.rw+5,in.rh+3,3,2};in.geometry.depth=in.geometry.color;
     const unsigned mw=ae?in.uw:in.rw,mh=ae?in.uh:in.rh;
     in.geometry.motion={mw+5,mh+3,3,2};in.geometry.output={in.uw+5,in.uh+3,3,2};
@@ -25,6 +32,10 @@ fsr412::Frame frame(id<MTLDevice> device,unsigned index,bool ae) {
     in.mvScaleX=-1;in.mvScaleY=1;in.depthReversed=ae;in.jitteredMV=ae;in.outputResMV=ae;
     in.autoExposure=ae;in.hasExposureTexture=1;in.reset=index==0 || index==3;
     in.preExposure=index>=3?.625f:1.25f;
+    if (renderWidth && in.rw == in.uw && in.rh == in.uh) {
+        // Native AA also exercises a true in-place destination without subrect copies.
+        in.geometry.color = in.geometry.output = {in.rw, in.rh, 0, 0};
+    }
     auto g=in.geometry;
     f.color=texture(device,MTLPixelFormatRGBA16Float,g.color.width,g.color.height);
     f.depth=texture(device,MTLPixelFormatR32Float,g.depth.width,g.depth.height);
@@ -34,7 +45,7 @@ fsr412::Frame frame(id<MTLDevice> device,unsigned index,bool ae) {
     std::vector<_Float16> c(size_t(g.color.width)*g.color.height*4,(_Float16)7.f);
     std::vector<float> d(size_t(g.depth.width)*g.depth.height,1.f);
     for(unsigned y=0;y<in.rh;++y) for(unsigned x=0;x<in.rw;++x) {
-        const auto i=(size_t(y+2)*g.color.width+x+3)*4;
+        const auto i=(size_t(y+g.color.offsetY)*g.color.width+x+g.color.offsetX)*4;
         c[i]=(_Float16)(in.preExposure*(.015f+float((x+index)%23)/17.f));
         c[i+1]=(_Float16)(in.preExposure*(.025f+float((y+index)%19)/7.f));
         c[i+2]=(_Float16)(in.preExposure*(.012f+float((x+y+index)%17)/13.f));c[i+3]=1;
@@ -188,6 +199,76 @@ void check_direct_color(const std::string &root, id<MTLDevice> device, id<MTLCom
     }
     std::printf("Lite direct color matches cached tiles on 24 frames, including fallback\n");
 }
+
+void check_wide_color(const std::string &root, id<MTLDevice> device, id<MTLCommandQueue> queue,
+                      fsr412::Backend backend, bool metal4) {
+    if (![device supportsFamily:MTLGPUFamilyApple10]) return;
+
+    setenv("FSR4_LITE_DIRECT_COLOR", "1", 1);
+    setenv("FSR4_LITE_PRE_TILE", "1", 1);
+    setenv("FSR4_LITE_POST_TILE", "1", 1);
+    fsr412::Runtime previous(device, root, root + "/build");
+    fsr412::Runtime current(device, root, root + "/build");
+
+    // 88x55 is exactly 11/16 on each axis. Cross each boundary separately
+    // and keep both histories alive through changes of scale and jitter.
+    struct Case {
+        unsigned width, height;
+        float jitter;
+        bool small, wide, inPlace;
+    };
+    const Case cases[] = {
+        {88, 55, 0, true, false, false},
+        {89, 55, 1, false, true, false},
+        {88, 56, -1, false, true, false},
+        {96, 60, .5f, false, true, false},
+        {106, 66, -.5f, false, true, false},
+        {127, 79, 1, false, true, false},
+        {128, 80, 0, false, true, false},
+        {128, 80, 1.25f, false, false, false},
+        {128, 80, -1, false, false, true},
+        {128, 80, 1, false, true, false},
+        {129, 80, 0, false, false, false},
+        {128, 81, 0, false, false, false},
+        {88, 55, 0, true, false, false},
+    };
+    for (bool autoExposure : {false, true}) {
+        fsr412::View original, candidate;
+        fsr412::Options options;
+        options.backend = backend;
+        options.sharpness = .395f;
+        unsigned index = 0;
+        for (const auto &test : cases) {
+            auto a = frame(device, index, autoExposure, test.width, test.height);
+            a.input.jitterX = test.jitter;
+            a.input.jitterY = -test.jitter;
+            auto b = a;
+            options.rcas = !test.inPlace && index % 2;
+            b.output = test.inPlace ? b.color : texture(device, a.output.pixelFormat, a.output.width, a.output.height);
+            std::vector<_Float16> sentinel(a.output.width * a.output.height * 4, (_Float16)-9);
+            for (auto target : {a.output, b.output}) {
+                if (target == b.color) continue;
+                [target replaceRegion:MTLRegionMake2D(0,0,target.width,target.height) mipmapLevel:0
+                            withBytes:sentinel.data() bytesPerRow:target.width * 8];
+            }
+
+            // The wide toggle is read once per session, including for the old path.
+            setenv("FSR4_LITE_WIDE_COLOR", "0", 1);
+            encode(previous, device, queue, original, a, options, metal4);
+            unsetenv("FSR4_LITE_WIDE_COLOR");
+            encode(current, device, queue, candidate, b, options, metal4);
+            require((original.preparedColor == nil) == test.small, "wrong old path at tile boundary");
+            require((candidate.preparedColor == nil) == (test.small || test.wide), "wrong wide tile fallback");
+            compare(a.output, b.output, 8, "wide output", true);
+            compare(original.reprojected, candidate.reprojected, 8, "wide PRE", true);
+            compare(original.history, candidate.history, 8, "wide history", true);
+            compare(original.recurrent, candidate.recurrent, 4, "wide recurrent", true);
+            compare(original.autoExposure, candidate.autoExposure, 4, "wide exposure", true);
+            ++index;
+        }
+    }
+    std::printf("Lite wide color matches on 26 frames including tile boundaries and in-place Native AA\n");
+}
 }
 int main(int argc,char **argv) {
     @autoreleasepool {try {
@@ -241,6 +322,7 @@ int main(int argc,char **argv) {
         }
         check_post_tiles(runtime,dev,queue,backend,metal4);
         check_direct_color(argv[1],dev,queue,backend,metal4);
+        check_wide_color(argv[1],dev,queue,backend,metal4);
         std::printf("FSR 4.1.2 %s: tiled POST matches untiled Lite, Lossy and new-look byte for byte\n",metal4?"Metal 4":"classic");
         return 0;
     } catch(const std::exception &e) {std::fprintf(stderr,"FSR 4.1.2 optimization: %s\n",e.what());return 1;}}

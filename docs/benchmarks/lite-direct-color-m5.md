@@ -1,8 +1,61 @@
 # FSR 4.1.2 Lite on Apple M5
 
-The table measures GPU time for upscaling one frame. A game also spends
+The tables measure GPU time for upscaling one frame. A game also spends
 time rendering the input, presenting frames and doing CPU work. FPS depends
 on which of those limits the frame rate.
+
+## Wide Direct Color through Native AA
+
+Full-grid Lite can now avoid the RGBA32Float colour cache above 68.75%
+on Apple GPU family 10 and newer. PRE loads 20×20 texels with 256 lanes
+and POST loads up to 38×38. Both keep the original FP32 transform.
+
+| Input | Output | Scale | Previous Lite (ms) | Wide (ms) | Time saved |
+| --- | --- | --- | ---: | ---: | ---: |
+| Gameplay 1280×720 | 1707×960 | 75% | 2.244 | 1.930 | 14.0% |
+| Gameplay 1280×720 | 1542×867 | 83% | 1.961 | 1.614 | 17.7% |
+| Gameplay 1280×720 | 1280×720 | Native AA | 1.515 | 1.163 | 23.2% |
+| Synthetic 1920×1080 | 1920×1080 | Native AA | 3.174 | 2.142 | 32.5% |
+| Synthetic 2560×1440 | 2560×1440 | Native AA | 5.697 | 3.996 | 29.9% |
+| Synthetic 3840×2160 | 3840×2160 | Native AA | 12.766 | 8.751 | 31.5% |
+
+On an M5 running macOS 27.0.1, the native INT8 MPP runtime compiled MSL
+on device. We compared against the shader bundle from `0f0abd4`. Each
+path had its own history. Classic Metal GPU timestamps exclude readback
+and compilation. The order alternated after 16 warmup frames per path.
+Values are medians of six run medians.
+
+* The same eight gameplay recordings (eight frames each) ran at three
+  output sizes with auto exposure and RCAS 0.395. At the original 1080p
+  output both versions kept the smaller tiles (2.281 vs 2.297 ms).
+* Synthetic runs used `bench_gpu.h`, seed `0x2451`, varying jitter, neutral
+  exposure and no sharpening. Each run measured 96, 64 or 40 frames in
+  increasing order of output size. At 4K Native AA the removed texture
+  held 126.56 MiB of texels and Metal reported 128.5 MiB allocated.
+* Across classic Metal and Metal 4, all 1,192 frame comparisons matched
+  byte for byte, including PRE reprojection, output, history, recurrent
+  state and exposure. 872 exercised wide tiles. The rest covered smaller
+  tiles and fallback. Inputs included gameplay, six small landscape
+  photos, synthetic scenes through 4K and boundary cases.
+
+The runtime checks both axes against the output rounded up to eight.
+It requires absolute jitter at most one pixel per axis. The cache remains
+available for larger inputs, potential in-place POST writes and unavailable
+wide pipelines. Older v5 bundles keep their existing paths. Regenerate
+the shader bundle once to enable the new kernels.
+
+Set `FSR4_LITE_WIDE_COLOR=0` before launch to disable just this extension.
+Disabling `FSR4_LITE_DIRECT_COLOR`, `FSR4_LITE_PRE_TILE` or
+`FSR4_LITE_POST_TILE` with `0` also disables wide tiles. For a local
+comparison, run the CLI with the same input and compare `gpu_mean_ms`.
+
+```sh
+tools/bin/gen_testcase out/wide-input quality 1440 810 1920 1080 8
+FSR4_LITE_WIDE_COLOR=0 tools/bin/fsr4mac out/wide-input out/previous --fsr-version 4.1.2 --profile int8-lite --bench 10
+FSR4_LITE_WIDE_COLOR=1 tools/bin/fsr4mac out/wide-input out/wide --fsr-version 4.1.2 --profile int8-lite --bench 10
+```
+
+## Original Direct Color and Fast Beta
 
 | Mode | Render to output | Before (ms) | After (ms) | Time saved | Temporary textures saved (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -14,10 +67,10 @@ on which of those limits the frame rate.
 | Fast Beta | 864x560 to 1712x1112 | 2.139 | 2.093 | 2.2% | 15.08 |
 | Fast Beta | 1000x648 to 1712x1112 | 2.234 | 2.119 | 5.2% | 17.58 |
 
-## What changed
+### What changed
 
 * **Lite** applies the same FP32 colour transform while loading the PRE
-  and POST tiles. Both footprints must fit. With the current tile sizes,
+  and POST tiles. Both footprints must fit. With the original 16×16 and 28×28 tiles,
   the ratio of render to aligned output size must be at most 0.6875 on
   both axes and absolute jitter must be at most one pixel per axis.
 * **Fast Beta** uses the Lite network with a reduced grid. When its final
@@ -30,10 +83,10 @@ on which of those limits the frame rate.
 
 Selection is automatic for optimized linear input on Apple GPU family 10
 and newer. Full-grid Lite Lossy and earlier GPU families keep their existing
-paths. Older v5 shader bundles work with `--no-compile` and use the cache.
+paths. Bundles without direct kernels work with `--no-compile` and use the cache.
 Allow compilation once per variant to generate the optional kernels.
 
-## Measurement and validation
+### Measurement and validation
 
 Apple M5, macOS 27.0.1, Apple Metal compiler 32023.922, native INT8 MPP,
 classic Metal GPU timestamps. The paths ran interleaved with independent history and

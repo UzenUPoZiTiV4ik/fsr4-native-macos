@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from fsr412.optimization import ct2d_float_dot, post_color_tile, pre_quad_routing, POST_TILE_SIDE  # noqa: E402
+from fsr412.optimization import ct2d_float_dot, post_color_tile, pre_quad_routing, POST_TILE_SIDE, POST_WIDE_SIDE  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,11 +77,11 @@ class PostColorTile(unittest.TestCase):
         # Mirror of the coverage bound in post_color_tile's docstring; Python
         # round() and Metal rint() both round half to even.
         import math
-        ratios = [k / 64 for k in range(1, 45)] + [1 / 1.5, 1 / 1.7, 1 / 2, 1 / 3, 1000 / 1712]
+        ratios = [k / 64 for k in range(1, 65)] + [1 / 1.5, 1 / 1.7, 1 / 2, 1 / 3, 1000 / 1712]
         for inv in ratios:
-            if math.ceil(32 * inv) + 6 > POST_TILE_SIDE:
-                continue
-            for jitter in (-0.5, -0.17, 0.0, 0.31, 0.5):
+            side = POST_TILE_SIDE if inv <= 11 / 16 else POST_WIDE_SIDE
+            self.assertLessEqual(math.ceil(32 * inv) + 6, side)
+            for jitter in (-1, -0.5, -0.17, 0.0, 0.31, 0.5, 1):
                 for group in range(4):
                     first = group * 32
                     origin = math.floor(first * inv + jitter) - 3
