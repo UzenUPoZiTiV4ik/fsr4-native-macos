@@ -2,6 +2,7 @@
 // Shared by the launcher and the standalone CrossOver release. No developer tools at install time.
 import Foundation
 import Darwin
+import CryptoKit
 
 struct InstallFailure: LocalizedError {
     let errorDescription: String?
@@ -108,7 +109,6 @@ private final class Changes {
 
 struct BottleInstaller {
     private let hook = "libfsr4hook.dylib"
-    private let load = Data("@loader_path/libfsr4hook.dylib".utf8)
     private let fm = FileManager.default
     private let root = Payload.installRoot.resolvingSymlinksInPath()
     private var dist: URL { root.appendingPathComponent("dist/crossover") }
@@ -126,61 +126,40 @@ struct BottleInstaller {
         guard result.ok else { throw InstallFailure(result.output.isEmpty ? "\(path) failed" : result.output) }
     }
 
-    // Same loader contract as crossover_fsr4.py. Only edit a private staging copy.
-    private func patch(_ url: URL) throws {
-        var bytes = try Data(contentsOf: url)
-        let invalid = InstallFailure("Unsupported D3DMetal layout. No changes made.")
-        func word(_ offset: Int) throws -> Int {
-            guard offset >= 0, offset + 4 <= bytes.count else { throw invalid }
-            return bytes.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
-        }
-        guard try word(0) == 0xfeedfacf, try word(4) == 0x01000007, bytes.range(of: load) == nil else { throw invalid }
-        let count = try word(16), size = try word(20), end = 32 + size
-        var cursor = 32, text = 0
-        for _ in 0..<count {
-            let cmd = try word(cursor), length = try word(cursor + 4)
-            guard length >= 8, cursor + length <= end, end <= bytes.count else { throw invalid }
-            if cmd == 0x19 {
-                let n = try word(cursor + 64)
-                guard 72 + 80 * n <= length else { throw invalid }
-                for i in 0..<n {
-                    let section = cursor + 72 + i * 80
-                    if bytes[section..<(section+7)].elementsEqual("__text\0".utf8) { text = try word(section + 48) }
-                }
+    private func probe(_ binary: URL, original: D3DMetal) throws {
+        let staged = try D3DMetal(binary)
+        try staged.verifyBackup(original)
+        for slice in staged.slices {
+            if slice.architecture == "x86_64" && !intelAvailable {
+                log("Skipping Intel load test because Rosetta is unavailable.")
+                continue
             }
-            cursor += length
+            try run("/usr/bin/arch", ["-" + slice.architecture, tools.appendingPathComponent("dlopen_test").path,
+                                      binary.path, "--require-hook"])
         }
-        let length = (24 + load.count + 8) & ~7
-        guard cursor == end, end + length <= text, text <= bytes.count,
-              bytes[end..<(end + length)].allSatisfy({ $0 == 0 }) else { throw invalid }
-        func put(_ offset: Int, _ value: Int) {
-            withUnsafeBytes(of: UInt32(value).littleEndian) { bytes.replaceSubrange(offset..<(offset+4), with: $0) }
-        }
-        put(16, count + 1)
-        put(20, size + length)
-        for (i, value) in [12, length, 24, 0, 65536, 65536].enumerated() { put(end + i * 4, value) }
-        bytes.replaceSubrange((end + 24)..<(end + 24 + load.count), with: load)
-        try bytes.write(to: url)
-        try run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", url.path])
-    }
-
-    private func probe(_ binary: URL) throws {
-        guard intelAvailable else {
-            log("Skipping Intel load test because Rosetta is unavailable.")
-            return
-        }
-        try run(tools.appendingPathComponent("dlopen_test").path, [binary.path, "--require-hook"])
     }
 
     private func install(_ app: URL, panel: Bool, staging: URL, changes: Changes) throws -> [String:String] {
         guard let framework = SystemCheck.d3dmetal(in: app) else { throw InstallFailure("D3DMetal not found in \(app.path)") }
         let shared = framework.deletingLastPathComponent().appendingPathComponent("libd3dshared.dylib")
-        let redirect = try Data(contentsOf: shared).range(of: Data(redirectKey.utf8)) != nil
+        let loader = try D3DMetal(shared)
+        let redirectSlices = loader.slices.filter {
+            loader.bytes.range(of: Data(redirectKey.utf8), in: $0.range) != nil
+        }
+        let redirect = redirectSlices.count == loader.slices.count
+        guard redirect || redirectSlices.isEmpty else {
+            throw InstallFailure("CrossOver architectures disagree on D3DMetal redirection. No changes made.")
+        }
         let relative = "Versions/A/D3DMetal"
         let binary = framework.appendingPathComponent(relative)
         let backup = binary.appendingPathExtension("fsr4-original")
         let library = binary.deletingLastPathComponent().appendingPathComponent(hook)
-        let patched = try Data(contentsOf: binary).range(of: load) != nil
+        let current = try D3DMetal(binary)
+        log("Selected \(binary.path) (\(current.architectures))")
+        guard Set(current.slices.map(\.architecture)) == Set(loader.slices.map(\.architecture)) else {
+            throw InstallFailure("Architecture mismatch between D3DMetal (\(current.architectures)) and libd3dshared (\(loader.architectures)).")
+        }
+        let patched = current.patched
         guard !patched || fm.fileExists(atPath: backup.path) else { throw InstallFailure("Missing original D3DMetal backup. Reinstall CrossOver first.") }
         if !patched && !redirect && fm.fileExists(atPath: library.path) && !fm.fileExists(atPath: backup.path) {
             throw InstallFailure("An unknown hook is already installed. Check the CrossOver app before continuing.")
@@ -200,15 +179,23 @@ struct BottleInstaller {
         for file in [staged, stagedHook, staged.appendingPathExtension("fsr4-original")] where fm.fileExists(atPath: file.path) {
             try fm.removeItem(at: file)
         }
-        try fm.copyItem(at: patched ? backup : binary, to: staged)
+        let original = try patched ? D3DMetal(backup) : current
+        if patched { try current.verifyBackup(original) }
+        try original.addingHook().write(to: staged)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
         try fm.copyItem(at: runtime.appendingPathComponent(hook).resolvingSymlinksInPath(), to: stagedHook)
-        try patch(staged)
+        try run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", staged.path])
         // Verify the staged framework and universal library before touching
         // CrossOver. The in-place install only replaces the two binaries.
         for file in [staged, stagedHook] {
             try run("/usr/bin/codesign", ["--verify", "--strict", "--all-architectures", file.path])
         }
-        try probe(staged)
+        let hookImage = try D3DMetal(stagedHook)
+        let available = Set(hookImage.slices.map(\.architecture))
+        guard current.slices.allSatisfy({ available.contains($0.architecture) }) else {
+            throw InstallFailure("The bundled hook does not support D3DMetal (\(current.architectures)).")
+        }
+        try probe(staged, original: original)
 
         let files = staging.appendingPathComponent("BottleRuntime")
         try fm.createDirectory(at: files, withIntermediateDirectories: false)
@@ -226,7 +213,9 @@ struct BottleInstaller {
                         "FSR4_HOOK_LOG": dist.appendingPathComponent("hook.log").path, "D3DM_ENABLE_METALFX": "1"]
         if panel { settings["FSR4_PANEL"] = "1" }
         if redirect {
-            let target = dist.appendingPathComponent("D3DMetal.framework")
+            // Bottles using different CrossOver builds must not overwrite one another.
+            let build = SHA256.hash(data: original.bytes).map { String(format: "%02x", $0) }.joined()
+            let target = dist.appendingPathComponent(build).appendingPathComponent("D3DMetal.framework")
             try changes.replace(target, with: copy)
             settings[redirectKey] = target.appendingPathComponent(relative).path
         } else {
@@ -237,7 +226,7 @@ struct BottleInstaller {
                   fm.contentsEqual(atPath: stagedHook.path, andPath: library.path) else {
                 throw InstallFailure("Installed files differ from the verified copies.")
             }
-            try probe(binary)
+            try probe(binary, original: original)
             settings[frameworkKey] = binary.path
         }
         return settings
@@ -254,9 +243,11 @@ struct BottleInstaller {
             if Bottles.values(in: other)[frameworkKey] == path { return }
         }
         let backup = binary.appendingPathExtension("fsr4-original")
-        guard try Data(contentsOf: binary).range(of: load) != nil else { return }
+        let current = try D3DMetal(binary)
+        guard current.patched else { return }
         guard backup.resolvingSymlinksInPath().path == backup.path else { throw InstallFailure("Unexpected backup symlink.") }
         guard fm.fileExists(atPath: backup.path) else { throw InstallFailure("Missing original D3DMetal backup.") }
+        try current.verifyBackup(D3DMetal(backup))
         try FrameworkAccessError.check(binary.deletingLastPathComponent())
         try changes.replaceFrameworkFile(binary, with: backup)
         try changes.replaceFrameworkFile(backup, with: nil)

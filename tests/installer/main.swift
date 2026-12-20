@@ -796,6 +796,76 @@ do {
     check(false, "MFXSwitch lifecycle: \(error)")
 }
 
+// MARK: D3DMetal universal headers and backup identity
+do {
+    func thin(_ cpu: UInt32, uuid: UInt8) -> Data {
+        var bytes = Data(count: 4096)
+        func put(_ position: Int, _ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { bytes.replaceSubrange(position..<position+4, with: $0) }
+        }
+        put(0, 0xfeedfacf)
+        put(4, cpu)
+        put(12, 6)
+        put(16, 2)
+        put(20, 176)
+        put(32, 0x19)
+        put(36, 152)
+        put(96, 1)
+        bytes.replaceSubrange(104..<111, with: "__text\0".utf8)
+        put(152, 512)
+        put(184, 0x1b)
+        put(188, 24)
+        bytes[192] = uuid
+        return bytes
+    }
+    let intel = thin(0x01000007, uuid: 1)
+    let arm = thin(0x0100000c, uuid: 2)
+    for wide in [false, true] {
+        var fat = Data()
+        func appendWord(_ value: UInt32) {
+            withUnsafeBytes(of: value.bigEndian) { fat.append(contentsOf: $0) }
+        }
+        appendWord(wide ? 0xcafebabf : 0xcafebabe)
+        appendWord(2)
+        for (cpu, offset) in [(0x01000007, 4096), (0x0100000c, 8192)] {
+            appendWord(UInt32(cpu))
+            appendWord(0)
+            if wide { appendWord(0) }
+            appendWord(UInt32(offset))
+            if wide { appendWord(0) }
+            appendWord(4096)
+            appendWord(12)
+            if wide { appendWord(0) }
+        }
+        fat.count = 4096
+        fat.append(intel)
+        fat.append(arm)
+        let original = try D3DMetal(bytes: fat)
+        let updated = try D3DMetal(bytes: original.addingHook())
+        try updated.verifyBackup(original)
+        check(updated.slices.count == 2 && updated.slices.allSatisfy { $0.patched && $0.commands == 3 },
+              "both universal slices receive the hook")
+        check(updated.bytes.prefix(4096) == fat.prefix(4096), "preserve fat header and padding")
+        check((try? updated.addingHook()) == nil, "reject a second hook")
+        fat[8192 + 192] = 3
+        check((try? updated.verifyBackup(D3DMetal(bytes: fat))) == nil, "reject backup from another build")
+        fat[8192 + 208] = 1
+        check((try? D3DMetal(bytes: fat).addingHook()) == nil, "reject occupied padding in second slice")
+        fat.removeLast()
+        check((try? D3DMetal(bytes: fat)) == nil, "reject truncated slice")
+    }
+    for bytes in [intel, arm] {
+        let original = try D3DMetal(bytes: bytes)
+        let updated = try D3DMetal(bytes: original.addingHook())
+        try updated.verifyBackup(original)
+        check(updated.slices.count == 1 && updated.patched, "thin dylib remains thin")
+    }
+    check((try? D3DMetal(bytes: thin(7, uuid: 3))) == nil, "reject unsupported CPU")
+    check((try? D3DMetal(bytes: Data())) == nil, "reject empty binary")
+} catch {
+    check(false, "D3DMetal layout: \(error)")
+}
+
 // MARK: End to end (opt-in, a few minutes)
 //   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/CrossOver" \
 //   FSR4_INSTALLER_CROSSOVER="/path/to/a/CrossOver copy.app" build/tests/installer_test
@@ -825,7 +895,12 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         var steps = Set<String>()
         wait(120) { if !model.step.isEmpty { steps.insert(model.step) }; return !model.busy }
         check(model.banner == nil, "install: \(String(describing: model.banner))\n\(model.log.suffix(2000))")
-        check(model.log.contains("dlopen_test") == SystemCheck.canLoadIntelCode(), "optional Intel probe")
+        let framework = SystemCheck.d3dmetal(in: SystemCheck.crossoverOverride!)!
+        let image = try D3DMetal(framework.appendingPathComponent("Versions/A/D3DMetal"))
+        let intel = image.slices.contains { $0.architecture == "x86_64" }
+        let arm = image.slices.contains { $0.architecture == "arm64" }
+        check(model.log.contains("arch -x86_64") == (intel && SystemCheck.canLoadIntelCode()), "optional Intel probe")
+        check(model.log.contains("arch -arm64") == arm, "native ARM probe")
         print("  steps: \(steps.sorted())")
         let installed = Bottles.list(in: bottles).first { $0.name == "E2E Bottle" }
         check(installed?.installed == true && installed?.globalMode == true && installed?.panel == false,
@@ -851,9 +926,10 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
         var messages: [String] = []
         let installer = BottleInstaller(tools: URL(fileURLWithPath: tool), intelAvailable: false) { messages.append($0) }
         try installer.execute(.install(app: SystemCheck.crossoverOverride!, panel: true), bottle: conf)
-        check(!messages.contains { $0.contains("dlopen_test") }, "no Intel process without Rosetta")
+        check(!messages.contains { $0.contains("arch -x86_64") }, "no Intel process without Rosetta")
         check(messages.contains { $0.contains("--verify") }, "signature validation still ran")
-        check(messages.contains { $0.contains("Skipping Intel") }, "skipped probe logged")
+        check(messages.contains { $0.contains("arch -arm64") } == arm, "native probe without Rosetta")
+        check(messages.contains { $0.contains("Skipping Intel") } == intel, "skipped probe logged")
         check(Bottles.bottle(conf: conf)?.panel == true, "install without Rosetta")
         try installer.execute(.restore, bottle: conf)
         check(Bottles.bottle(conf: conf)?.installed == false, "restore without Rosetta")

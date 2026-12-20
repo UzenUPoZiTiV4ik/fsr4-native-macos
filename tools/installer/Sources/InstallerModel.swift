@@ -14,6 +14,7 @@ struct Banner: Equatable {
 @Observable
 final class InstallerModel {
     private(set) var requirements: [Requirement] = []
+    private(set) var frameworkDetail: String?
     private(set) var hasMultipleApps = false
     private(set) var bottles: [Bottle] = []
     private(set) var checking = false
@@ -56,9 +57,11 @@ final class InstallerModel {
         Task.detached(priority: .userInitiated) { [checkBottle] in
             let requirements = recheck ? checkBottle() : []
             let apps = SystemCheck.crossoverApps
+            let detail = SystemCheck.installCandidates(apps).lazy.compactMap(SystemCheck.frameworkDetail).first
             let bottles = Bottles.list(apps: apps)
             await MainActor.run {
                 self.requirements = requirements
+                self.frameworkDetail = detail
                 self.hasMultipleApps = apps.count > 1
                 self.apply(bottles)
                 self.checking = false

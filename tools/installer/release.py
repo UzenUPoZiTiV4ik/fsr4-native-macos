@@ -45,6 +45,8 @@ def check_payload(app, crossover, version):
         run("codesign", "--verify", "--strict", "--all-architectures", lib)
     if (resources / "CrossOver/fsr4-bottle").exists():
         raise ValueError("Standalone installer included in the app")
+    probe = resources / "CrossOver/dlopen_test"
+    run("lipo", probe, "-verify_arch", "arm64", "x86_64")
     for name in ("FSR4 Panel.app", "dlopen_test"):
         run("codesign", "--verify", "--strict", resources / "CrossOver" / name)
     with zipfile.ZipFile(crossover) as archive:

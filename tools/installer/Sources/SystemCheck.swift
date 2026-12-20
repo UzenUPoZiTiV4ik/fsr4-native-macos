@@ -136,13 +136,27 @@ enum SystemCheck {
 
     // MARK: CrossOver
 
+    static func frameworkDetail(_ app: URL) -> String? {
+        guard let framework = d3dmetal(in: app) else { return nil }
+        let version = Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let binary = framework.appendingPathComponent("Versions/A/D3DMetal")
+        let arch = (try? D3DMetal(binary).architectures) ?? "?"
+        return "\(app.deletingPathExtension().lastPathComponent) \(version) · \(arch) · \(app.deletingLastPathComponent().path)"
+    }
+
+    static func installCandidates(_ apps: [URL]) -> [URL] {
+        if ProcessInfo.processInfo.environment[crossoverOverrideVariable] == nil, let chosen = chosenCrossOver {
+            return [chosen]
+        }
+        return apps
+    }
+
     static func checkCrossOver() -> Requirement {
         let title = String(localized: "CrossOver 24+")
         let apps = crossoverApps
         let choose = String(localized: "Choose…")
         // A copy picked by hand is used as is, never swapped for another one.
-        let candidates = ProcessInfo.processInfo.environment[crossoverOverrideVariable] == nil
-            ? (chosenCrossOver.map { [$0] } ?? apps) : apps
+        let candidates = installCandidates(apps)
         if let app = candidates.first(where: { d3dmetal(in: $0) != nil }) {
             let version = (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String).map { " \($0)" } ?? ""
             let folder = (app.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath

@@ -351,6 +351,12 @@ struct ContentView: View {
                         if let banner = model.banner { BannerView(banner: banner) { model.banner = nil } }
                         if !model.requirements.isEmpty && !model.requirementsMet { requirementsSection }
                         Section {
+                            if let detail = model.frameworkDetail {
+                                Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                            if model.hasMultipleApps {
+                                Button("Choose CrossOver…") { model.chooseCrossOver() }.disabled(model.busy)
+                            }
                             bottleOptions
                             actionRow
                             bottleTools

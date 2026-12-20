@@ -54,7 +54,7 @@ def build_crossover(resources: Path, scratch: Path):
     write_icon(iconset, resources / "AppIcon.icns")
     shutil.copyfile(resources / "AppIcon.icns", icons / "icon.icns")
     probe = tools / "dlopen_test"
-    run(["xcrun", "clang", "-arch", "x86_64", ROOT / "tools/crossover/dlopen_test.c", "-o", probe])
+    run(["xcrun", "clang", "-arch", "arm64", "-arch", "x86_64", ROOT / "tools/crossover/dlopen_test.c", "-o", probe])
     panelProbe = app / "Contents/Helpers/TemporalProbe"
     panelProbe.parent.mkdir()
     shutil.copy2(resources.parent / "Helpers/TemporalProbe", panelProbe)

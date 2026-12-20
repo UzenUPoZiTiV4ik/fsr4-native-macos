@@ -48,7 +48,12 @@ bottle to uninstall restores the backup. CrossOver 24/25 use a separate copy.
   below.
 
 The app installs bottles directly. Both installers verify the signed framework
-binary and hook. They also run an Intel load test when Rosetta is available.
+binary and hook. They test arm64 natively and x86_64 when Rosetta is available.
+For a universal D3DMetal, both slices must have room for the hook. Check the
+selected app, version and architectures in bottle setup before installing.
+If you have multiple copies, use **Choose CrossOver…** or pass the exact
+app path to the standalone command. A backup from another build will block
+restoration. Keep it and check which CrossOver copy you selected.
 CrossOver may still need Rosetta to run the game.
 
 The prebuilt installer needs no Xcode, Metal Toolchain download or Python.

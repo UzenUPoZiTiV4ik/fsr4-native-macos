@@ -94,7 +94,7 @@ def build_bottle_cli(output):
     """Only the standalone ZIP needs a command-line entry point."""
     installer = ROOT / "tools/installer"
     shared = [installer / "Sources" / (name + ".swift")
-              for name in ("Shell", "SystemCheck", "Bottles", "Payload", "BottleInstaller")]
+              for name in ("Shell", "SystemCheck", "Bottles", "Payload", "D3DMetal", "BottleInstaller")]
     subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "6", "-parse-as-library",
                     "-target", "arm64-apple-macos26.0", *shared,
                     installer / "BottleTool/Install.swift", "-o", output], check=True)
