@@ -51,7 +51,7 @@ enum NativeGames {
     // Steam records per-game tool overrides in the client config, including
     // games installed on other volumes. A Mac bundle can outlive a depot switch.
     static func compatibilityIDs(_ steam: URL) -> Set<String>? {
-        compatibilityTools(steam).map { Set($0.keys) }
+        compatibilityTools(steam).map { Set($0.keys).subtracting(["0"]) }
     }
 
     static func compatibilityTools(_ steam: URL) -> [String: String]? {
@@ -114,13 +114,46 @@ enum NativeGames {
         return false
     }
 
-    static func notProtonGames(_ steam: URL = steam, scanForDLSS: Bool = true) -> [NotProtonGame] {
+    // A global runner also applies to a library containing native Mac games.
+    // Only infer Windows when the installed files support that conclusion.
+    private static func hasWindowsGame(in install: URL) -> Bool {
+        guard apps(in: install, depth: 2).isEmpty,
+              let files = FileManager.default.enumerator(
+                  at: install, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                  options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                  errorHandler: { _, _ in true }
+              ) else { return false }
+
+        let supportFolders: Set<String> = ["_commonredist", "redist", "redistributables", "directx", "vcredist",
+                                           "prereqsetup", "prerequisites", "easyanticheat", "battleye", "installers"]
+        let helpers = ["setup", "install", "unins", "dxsetup", "vcredist", "vc_redist", "ueprereq",
+                       "ue4prereq", "crashreport", "crashpad", "unitycrashhandler", "easyanticheat_setup",
+                       "steamservice", "steamwebhelper", "dotnetfx", "oalinst", "eosoverlayrenderer"]
+        for case let file as URL in files {
+            let name = file.lastPathComponent.lowercased()
+            if supportFolders.contains(name) || name.hasSuffix(".app") {
+                files.skipDescendants()
+                continue
+            }
+            guard name.hasSuffix(".exe"), !helpers.contains(where: name.hasPrefix),
+                  let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+            return true
+        }
+        return false
+    }
+
+    static func notProtonGames(_ steam: URL = steam, scanForDLSS: Bool = true, onlyID: String? = nil) -> [NotProtonGame] {
         guard let tools = compatibilityTools(steam) else { return [] }
         var seen = Set<String>()
         return installations(steam).compactMap { id, file, install -> NotProtonGame? in
-            guard let tool = tools[id], isNotProtonTool(tool),
-                  id != "0", FileManager.default.fileExists(atPath: install.path),
-                  seen.insert(id).inserted else { return nil }
+            guard id != "0", onlyID == nil || onlyID == id, !seen.contains(id),
+                  let tool = tools[id] ?? tools["0"], isNotProtonTool(tool),
+                  FileManager.default.fileExists(atPath: install.path) else { return nil }
+
+            // An explicit choice wins even if a stale Mac bundle remains.
+            if tools[id] == nil && !hasWindowsGame(in: install) { return nil }
+            seen.insert(id)
             return NotProtonGame(id: id, name: fields(file, "name").first ?? install.lastPathComponent,
                                  installation: install, dlssDetected: scanForDLSS && detectsDLSS(in: install))
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

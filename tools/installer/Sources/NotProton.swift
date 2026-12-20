@@ -51,7 +51,13 @@ struct NotProtonPlugin: Sendable {
         return Data(([header] + group + lines + [""]).joined(separator: "\n").utf8)
     }
 
-    enum State: Equatable { case absent, installed, repair, conflict }
+    enum State: Equatable {
+        case absent, installed, repair, conflict
+
+        // Installation is available before Steam discovers any games.
+        var needsInstallation: Bool { self == .absent || self == .repair }
+    }
+
     var state: State {
         let hasRoot = fm.fileExists(atPath: root.path)
         if hasRoot && !owned { return .conflict }

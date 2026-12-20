@@ -34,7 +34,8 @@ final class NotProtonController {
     func play(_ game: NotProtonGame) -> Bool {
         refresh()
         guard supported, state == .installed else { return false }
-        guard let url = game.launchURL, NativeGames.notProtonGames(scanForDLSS: false).contains(where: { $0.id == game.id }),
+        guard let url = game.launchURL,
+              !NativeGames.notProtonGames(scanForDLSS: false, onlyID: game.id).isEmpty,
               NSWorkspace.shared.open(url) else {
             error = String(localized: "Could not open Steam.")
             library.refresh()
@@ -103,7 +104,7 @@ struct NotProtonSection: View {
             if plugin.state == .installed && plugin.supported, let error = plugin.error {
                 Text(error).foregroundStyle(.red)
             }
-        } else if plugin.state == .repair && plugin.supported {
+        } else if plugin.supported && plugin.state.needsInstallation {
             Section("NotProton") {
                 installationControls
             }
