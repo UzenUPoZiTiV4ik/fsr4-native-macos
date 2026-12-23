@@ -812,6 +812,30 @@ __attribute__((always_inline)) inline bool downsample(device uchar *scratch, dev
 // and no scalar fallback. Interior tiles skip per-quartet bounds checks and
 // batch all residual loads before output stores to eliminate alias stalls.
 namespace fsr411_fast {
+
+// 3x3x16x16 as three row-wise 48-wide products over an overlapping view of
+// the scratch rows. Interior tiles only: every tap must be a real pixel.
+template <uint T, bool ACC>
+constexpr matmul2d_descriptor row_descriptor() {
+    return matmul2d_descriptor(int(T), 16, 48, false, false, false,
+        ACC ? matmul2d_descriptor::mode::multiply_accumulate : matmul2d_descriptor::mode::multiply);
+}
+using RowWeights = tensor<device int8_t, extents<int, 16, 48>, tensor_inline>;
+template <uint T> using RowInput = tensor<device int8_t, extents<int, 48, T>, tensor_inline>;
+template <uint T, class Result>
+__attribute__((always_inline)) inline void row_conv(thread Result &result, device uchar *scratch, device const uchar *weights,
+    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint x, uint y, uint bank) {
+    constexpr auto d0 = row_descriptor<T, false>();
+    constexpr auto d1 = row_descriptor<T, true>();
+    matmul2d<d0, execution_simdgroup> first;
+    matmul2d<d1, execution_simdgroup> next;
+    device int8_t *in = (device int8_t *)(scratch + fsr411::tensor_address(p.input, x - 1u, y - 1u, bank * 16u));
+    device int8_t *w = (device int8_t *)(weights + p.weights[0] + bank * 2304u);
+    const array<int, 2> strides{1, int(p.input.strideX)};
+    { RowInput<T> a(in, extents<int, 48, T>(), strides); RowWeights b(w, extents<int, 16, 48>()); first.run(a, b, result); }
+    { RowInput<T> a(in + p.input.strideY, extents<int, 48, T>(), strides); RowWeights b(w + 768, extents<int, 16, 48>()); next.run(a, b, result); }
+    { RowInput<T> a(in + 2u * p.input.strideY, extents<int, 48, T>(), strides); RowWeights b(w + 1536, extents<int, 16, 48>()); next.run(a, b, result); }
+}
 template <uint I, uint COUNT, uint MAX_C, uint T, class Tensor>
 __attribute__((always_inline)) inline bool bounded_quartet(thread Tensor &value) {
     const auto c = value.get_multidimensional_index(I);
@@ -1125,6 +1149,22 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device con
                 convolution2d_activation_layout::nhwc, convolution2d_weights_layout::hwio,
                 int2(1), int2(1), 1, false, convolution2d_descriptor::mode::multiply);
             convolution2d<descriptor, execution_simdgroup> convolution;
+            const uint rx = group.x * TW, ry = group.y * TH;
+            if (rx > 0u && ry > 0u && rx + TW < p.input.width && ry + TH < p.input.height) {
+                constexpr auto rowOp = row_descriptor<TW, false>();
+                matmul2d<rowOp, execution_simdgroup> row;
+#pragma clang loop unroll(full)
+                for (uint r = 0; r < TH; ++r) {
+                    auto result = row.template get_destination_cooperative_tensor<RowInput<TW>, RowWeights, int>();
+                    row_conv<TW>(result, scratch, weights, p, rx, ry + r, 0u);
+#if FSR411_SPECIALIZE
+                    if (fsr411Spec3.w & fsr411::kFp32FirstConv)
+                        fsr411_coop::quantize_into<0, TW / 2u, false, true, true>(result, expansion_input, weights, p.biases[0], p.q[0], r * TW / 2u);
+                    else
+#endif
+                        fsr411_coop::quantize_into<0, TW / 2u, false>(result, expansion_input, weights, p.biases[0], p.q[0], r * TW / 2u);
+                }
+            } else {
             auto result = convolution.template get_destination_cooperative_tensor<decltype(input), decltype(weight), int>();
             convolution.set_offsets(int2(group * uint2(TW, TH)));
             convolution.run(input, weight, result);
@@ -1141,6 +1181,7 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device con
                 fsr411_coop::quantize_into<0, T / 2u, false>(result, expansion_input, weights, p.biases[0], p.q[0]);
             } else {
                 fsr411_chain::quantize_first_into<0, T / 2u, TW, TH>(result, expansion_input, weights, p, group);
+            }
             }
         }
         auto weight = tensor<device int8_t, extents<int, 32, 16>, tensor_inline>(
@@ -1187,10 +1228,18 @@ __attribute__((always_inline)) inline void fnb(device uchar *scratch, device con
                 convolution2d_activation_layout::nhwc, convolution2d_weights_layout::hwio,
                 int2(1), int2(1), 1, false, convolution2d_descriptor::mode::multiply);
             convolution2d<descriptor, execution_simdgroup> convolution;
+            if (gx > 0u && gy > 0u && gx + TW < p.input.width && gy + TH < p.input.height) {
+                constexpr auto rowOp = row_descriptor<TW, false>();
+                matmul2d<rowOp, execution_simdgroup> row;
+                auto result = row.template get_destination_cooperative_tensor<RowInput<TW>, RowWeights, int>();
+                row_conv<TW>(result, scratch, weights, p, gx, gy, bank);
+                quantize_conv_tiled<0, 0, M_TILES, NF>(result, expansion_input, weights, p.biases[0], p.q[0], bank);
+            } else {
             auto result = convolution.template get_destination_cooperative_tensor<decltype(input), decltype(weight), int>();
             convolution.set_offsets(int2(group * uint2(TW, TH)));
             convolution.run(input, weight, result);
             quantize_conv_tiled<0, 0, M_TILES, NF>(result, expansion_input, weights, p.biases[0], p.q[0], bank);
+            }
         }
         if (inInterior) {
             load_bypass_tiled<0, 0, M_TILES, TW, TH, NF, true>(expansion_input, scratch, p, group);
@@ -1292,6 +1341,33 @@ __attribute__((always_inline)) inline void downsample(device uchar *scratch, dev
     }
 }
 
+
+// Row products must place every element exactly where the 3x3 convolution did.
+template <uint I, uint COUNT, uint BASE, uint OFFSET, class Source, class Destination>
+__attribute__((always_inline)) inline bool row_elements(thread Source &src, thread Destination &dst) {
+    const auto s = src.get_multidimensional_index(I);
+    const auto d = dst.get_multidimensional_index(BASE + I);
+    bool matches = fsr411_coop::quartet_element<I>(src) && dst.is_valid_element(BASE + I)
+        && d[0] == s[0] && d[1] == s[1] + int(OFFSET);
+    if constexpr (I + 1u < COUNT) matches = row_elements<I + 1u, COUNT, BASE, OFFSET>(src, dst) && matches;
+    return matches;
+}
+template <uint T>
+__attribute__((always_inline)) inline auto row_result() {
+    constexpr auto descriptor = row_descriptor<T, false>();
+    matmul2d<descriptor, execution_simdgroup> op;
+    return op.template get_destination_cooperative_tensor<RowInput<T>, RowWeights, int>();
+}
+// The FNB path indexes by the convolution layout, so compare with that tensor.
+template <uint I, uint COUNT, class Source, class Conv>
+__attribute__((always_inline)) inline bool row_matches_conv(thread Source &src, thread Conv &conv) {
+    const auto s = src.get_multidimensional_index(I);
+    const auto c = conv.get_multidimensional_index(I);
+    bool matches = src.is_valid_element(I) && c[0] == s[0] && c[1] == s[1] && c[2] == 0 && c[3] == 0;
+    if constexpr (I + 1u < COUNT) matches = row_matches_conv<I + 1u, COUNT>(src, conv) && matches;
+    return matches;
+}
+
 template <uint TW, uint TH>
 __attribute__((always_inline)) inline bool probe_cnb(device uchar *dummy, FSR411_PARAMS_ADDRESS fsr411::PassParams &p) {
     constexpr uint T = TW * TH;
@@ -1312,6 +1388,10 @@ __attribute__((always_inline)) inline bool probe_cnb(device uchar *dummy, FSR411
     convolution2d<conv_descriptor, execution_simdgroup> convolution;
     auto conv_result = convolution.template get_destination_cooperative_tensor<decltype(input), decltype(conv_weight), int>();
     if (!fsr411_chain::matching_layout<T / 2u, true, TW>(conv_result, expansion_input)) return false;
+    auto row = row_result<TW>();
+    bool rows = row.get_capacity() == TW / 2u && row_elements<0, TW / 2u, 0, 0>(row, expansion_input);
+    if constexpr (TH == 2u) rows = rows && row_elements<0, TW / 2u, TW / 2u, TW>(row, expansion_input);
+    if (!simd_all(rows)) return false;
     auto exp_weight = tensor<device int8_t, extents<int, 32, 16>, tensor_inline>((device int8_t *)dummy, extents<int, 32, 16>());
     auto exp_result = expansion.template get_destination_cooperative_tensor<decltype(expansion_input), decltype(exp_weight), int>();
     if (!fsr411_chain::matching_layout<T, false, TW>(exp_result, projection_input)) return false;
@@ -1340,6 +1420,9 @@ __attribute__((always_inline)) inline bool probe_fnb(device uchar *dummy, FSR411
         int2(1), int2(1), 1, false, convolution2d_descriptor::mode::multiply);
     convolution2d<conv_descriptor, execution_simdgroup> convolution;
     auto conv_result = convolution.template get_destination_cooperative_tensor<decltype(input), decltype(conv_weight), int>();
+    static_assert(TH == 1u, "Row products cover one output row");
+    auto row = row_result<TW>();
+    if (!simd_all(row.get_capacity() == T / 2u && row_matches_conv<0, T / 2u>(row, conv_result))) return false;
     for (uint bank = 0; bank < NF / 32u; ++bank) {
         if (!concat_tiled_layout<NF, TW, TH>(conv_result, expansion_input, bank)) return false;
     }
@@ -1549,6 +1632,46 @@ inline bool probe_fusion(device uchar *dummy, uint lane) {
     route_pixels<0>(left, tags, lane);
     return simd_all(check_taps<0>(left));
 }
+
+// tools/fsr412/post_mpp.py generates the Lite POST that relies on this layout.
+// Tag each product with its matrix position, run the same two shuffles, and
+// check that every lane ends up with all 32 products of the cell it shades.
+template <uint I, class Source>
+inline void tag_products(thread Source &src, thread int4 *tags) {
+    const auto c = src.get_multidimensional_index(I);
+    tags[I / 4] = int(c[1]) * 32 + int(c[0]) + int4(0, 1, 2, 3);
+    if constexpr (I + 4 < 32) tag_products<I + 4>(src, tags);
+}
+
+inline bool probe_lite_post(device uchar *dummy, uint lane) {
+    constexpr auto projection = matmul2d_descriptor(32,32,16,false,false,false,matmul2d_descriptor::mode::multiply);
+    matmul2d<projection, execution_simdgroup> op;
+    auto input = op.template get_left_input_cooperative_tensor<int8_t,int8_t,int>();
+    auto weights = tensor<device int8_t, extents<int,32,16>, tensor_inline>(
+        (device int8_t *)dummy, extents<int,32,16>());
+    auto result = op.template get_destination_cooperative_tensor<decltype(input),decltype(weights),int>();
+    if (!valid_quartet<16, 16, 32>(input) || !valid_quartet<32, 32, 32>(result)) return false;
+    int4 tags[8];
+    tag_products<0>(result, tags);
+    bool valid = true;
+    const bool odd = lane & 1u, high = lane & 8u;
+    for (uint i = 0; i < 8; i += 2) {
+        const int4 a = tags[i], b = tags[i + 1], x = simd_shuffle_xor(odd ? a : b, ushort(1));
+        tags[i] = odd ? x : a;
+        tags[i + 1] = odd ? b : x;
+    }
+    for (uint i = 0; i < 4; ++i) {
+        const int4 a = tags[i], b = tags[i + 4], x = simd_shuffle_xor(high ? a : b, ushort(8));
+        tags[i] = high ? x : a;
+        tags[i + 4] = high ? b : x;
+    }
+    const uint row = ((lane >> 1) & 3u) | ((lane >> 2) & 4u) | ((lane & 1u) << 3) | ((lane & 8u) << 1);
+    for (uint i = 0; i < 8; ++i) {
+        const uint column = (i & 4u) * 2u + (i & 2u) * 8u + (i & 1u) * 4u;
+        valid = valid && all(tags[i] == int(row * 32u + column) + int4(0, 1, 2, 3));
+    }
+    return simd_all(valid);
+}
 } // namespace fsr411_fast
 
 // These entry points deliberately have no shared-memory fallback or per-tile
@@ -1613,12 +1736,14 @@ kernel void fsr411_mpp_chain_probe(device uint *features [[buffer(0)]], device u
     const bool fusion = cnb32x2 && fsr411_fast::probe_ds<16,32,16,1>(dummy)
         && fsr411_fast::probe_fusion(dummy, lane);
     const bool rgHeads = cnb32x2 && fsr411_fast::probe_rg_heads(dummy);
+    const bool litePost = fsr411_fast::probe_lite_post(dummy, lane);
     if (!lane) features[0] = (cnb ? fsr411::kMppChainCnb : 0u)
         | (fnb32 ? fsr411::kMppChainFnb32 : 0u) | (ct32 ? fsr411::kMppChainCt32 : 0u)
         | (fnb64 ? fsr411::kMppChainFnb64 : 0u) | (ct64 ? fsr411::kMppChainCt64 : 0u)
         | (ds32 ? fsr411::kMppChainDs32 : 0u)
         | (fusion ? fsr411::kMppCnbDs16 : 0u)
         | (rgHeads ? fsr411::kMppCnbRgHeads : 0u)
+        | (litePost ? fsr411::kMppLitePost : 0u)
         | (cnb32x2 ? fsr411::kMppChainCnb32x2 : 0u)
         | (fnb32Wide ? fsr411::kMppChainFnb32Wide : 0u);
 }

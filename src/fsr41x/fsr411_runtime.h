@@ -819,6 +819,7 @@ public:
                     std::string stage = name;
                     if (inlineColor && (name == "pre" || name == "post")) {
                         stage += wideColor ? "_wide" : "_direct";
+                        if (session->kernels.count(stage + "_mpp")) stage += "_mpp";
                     } else if (name == "pre") {
                         if (skip && session->kernels.count("pre_reuse")) stage = "pre_reuse";
                         if (rgPre) stage = "pre_rg_direct";
@@ -2124,7 +2125,8 @@ private:
         else if(name=="MLSR_Optimized_Constants") {
             const bool frameStage =
                 stage=="pre" || stage=="pre_rg_direct" || stage=="pre_direct" || stage=="pre_wide" || stage=="pre_tile" || stage=="pre_reuse" || stage=="pre_reuse_tile" || stage=="prepare_color" ||
-                stage=="post" || stage=="post_direct" || stage=="post_wide" || stage=="post_mpp" || stage=="post_dense" || stage=="post_tile" ||
+                stage=="post" || stage=="post_direct" || stage=="post_wide" || stage=="post_mpp" ||
+                stage=="post_direct_mpp" || stage=="post_wide_mpp" || stage=="post_dense" || stage=="post_tile" ||
                 stage=="post_full" || stage=="post_full_tile" ||
                 stage=="post_reuse" || stage=="post_reuse_tile";
             kind=frameStage?KernelBufferBinding::FrameConstants:KernelBufferBinding::TensorConstants;

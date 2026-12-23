@@ -21,6 +21,7 @@ from fsr412.model_data import initializer_for, patch_post_tail, load_lossy_initi
 from fsr412.pre_convolution import pre_literal_convolution
 from fsr412.pre_opt import PRE_TILE_SIDE, PRE_WIDE_SIDE, pre_exposure, pre_tile, reduced_grid_pre, register_pre_tile
 from fsr412.new_look import REVISION as NEW_LOOK_REVISION
+from fsr412.post_mpp import lower_projection
 from common.hlsl_parse import balanced_end, argument_list
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -166,10 +167,10 @@ def signed_square(text: str) -> str:
     return "".join(result)
 
 
-def compile_source(text: str, out: Path, source_only=False):
+def compile_source(text: str, out: Path, source_only=False, std="macos-metal2.3"):
     generated = out.with_suffix(".metal")
     generated.write_text(text)
-    return generated, stage_library(out, source_only)
+    return generated, stage_library(out, source_only, std)
 
 
 def stage_library(out, source_only, std="macos-metal2.3"):
@@ -300,7 +301,7 @@ def main():
     if a.lossy:extra += [Path(__file__).with_name("lossy_shaders.py"),Path(__file__).with_name("lossy_weights.py"),
         root/"build/fsr412_lossy/import.json",root/"src/fsr41x/fsr412_neural_tile.h",Path(__file__).with_name("neural_tiling.py")]
     if a.new_look:extra.append(Path(__file__).with_name("new_look.py"))
-    for path in [Path(__file__),Path(__file__).with_name("optimization.py"),CATALOG,*extra,
+    for path in [Path(__file__),Path(__file__).with_name("optimization.py"),Path(__file__).with_name("post_mpp.py"),CATALOG,*extra,
                  *[source_for(row) for row in selected.values()],
                  *[support_dir/support_manifest["kernels"][s]["library"] for s in ("ae","ae_finalize","rcas")]]:
         digest.update(path.read_bytes())
@@ -343,6 +344,14 @@ def main():
             }.get(name, 0)
             kernels[name] = dict(info, stage=name, library=library.name, tile_side=side,
                                  buffers=buffers, textures=textures, samplers=samplers)
+            if name in ("post_direct", "post_wide") and not a.pixelization_fix:
+                # Optional Metal 4 twin. The host checks the GPU before using it.
+                source, weights = lower_projection(source)
+                (out / "post_projection.bin").write_bytes(weights)
+                twin = name + "_mpp"
+                _, library = compile_source(source, out / twin, a.source_only, "metal4.0")
+                kernels[twin] = dict(kernels[name], stage=twin, library=library.name,
+                                     buffers=reflect_bindings(source, entry)[0], literal_tables="post_projection.bin")
         if stage == "post" and prepared:
             # Same POST with its colour taps read from a threadgroup tile;
             # the host selects it when the tile covers every tap.

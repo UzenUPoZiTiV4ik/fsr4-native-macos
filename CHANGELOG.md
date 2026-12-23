@@ -1,6 +1,8 @@
 # Releases
 
-## Unreleased
+## v5.2 (2026-12-23)
+
+[Release notes](docs/releases/v5.2.md)
 
 - Ship the 4320 tier in the Mac app. Full, Lite and Lite with the pixelization
   fix no longer fall back to system MetalFX on outputs taller than 2160 pixels,
@@ -9,26 +11,29 @@
   has no compatibility tool selected (#52).
 - Write `display-status.conf` only from the process drawing the game. Steam, its
   overlay and idle CrossOver helpers no longer replace live FPS with zero (#47).
-
-M5 GPU time for one upscaled frame, against v5.1 sources. Output matched byte
-for byte in Full, Lite, Full RG and Lite RG (32 recorded 720p to 1080p frames
-and 8 synthetic 1440p to 4K frames per mode).
-
+- Run the 3×3 network convolutions and the standard Lite POST projection as
+  matrix products on Apple GPU family 10.
+  [M5 replay tests](docs/benchmarks/lite-direct-color-m5.md#row-products-and-the-lite-post-projection).
+  `FSR4_LITE_POST_MPP=0` disables the POST path.
 - Lite RG above 2560 pixels wide: convert colour inside the final pass instead
   of a separate FP32 texture. `FSR4_RG_INLINE_COLOR=0` disables it.
 - Full RG and Lite RG: run the last CNB and the heads in one kernel.
   `FSR4_RG_FUSE_HEADS=0` disables it.
 - Lite and Lite RG: compile the PRE convolution weights into the direct-colour shaders.
 
+GPU time saved per upscaled frame on M5 against v5.1. Each range covers two
+runs of 12 interleaved rounds. Output matched byte for byte in every mode (32
+recorded 720p to 1080p frames and 8 synthetic 1440p to 4K frames).
+
 | Mode | 720p to 1080p | 1440p to 4K (synthetic) |
 | --- | ---: | ---: |
-| Lite RG | 3.0-3.1% less | 14-16% less |
-| Full RG | 0.2-1.0% less, near noise | 2.4-2.6% less |
-| Lite | no measurable change | 1.5-1.6% less |
-| Full | not changed | not changed |
+| Full | 7.1-7.2% | 3.7-4.0% |
+| Lite | 8.5-8.7% | 6.4-7.8% |
+| Full RG | 5.7-6.7% | 6.0-8.2% |
+| Lite RG | 5.1-5.2% | 14.3-16.1% |
 
-Two runs of 12 interleaved rounds each. Rebuild the CLI and the CrossOver hook
-after updating: binaries older than the shaders fall back to slower kernels.
+Rebuild the CLI and reinstall the CrossOver hook after updating. Binaries older
+than the shaders fall back to slower kernels or fail to load Full.
 
 ## v5.1 (2026-12-20)
 

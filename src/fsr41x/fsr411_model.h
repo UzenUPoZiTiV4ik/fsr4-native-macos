@@ -43,7 +43,8 @@ enum : u32 {
     kMppChainFnb32Wide = 1u << 7,
     kMppCnbDs16 = 1u << 8,
     kMppCnbRgHeads = 1u << 9,
-    kMppChainKnownMask = (1u << 10) - 1u,
+    kMppLitePost = 1u << 10,
+    kMppChainKnownMask = (1u << 11) - 1u,
     kMppProbeDummyBytes = 16384u,
 };
 

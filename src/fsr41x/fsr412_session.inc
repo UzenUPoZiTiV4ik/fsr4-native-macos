@@ -19,7 +19,7 @@ bool load_kernel_entry(const std::string &dir,NSDictionary *entry,const std::str
         // The generated MSL has already been translated and reflected at
         // package time. Preserve the offline compiler's per-stage math policy.
         MTLCompileOptions *options=[MTLCompileOptions new];
-        options.languageVersion=(stage == "post_mpp")
+        options.languageVersion=(stage == "post_mpp" || stage == "post_direct_mpp" || stage == "post_wide_mpp")
             ? MTLLanguageVersion4_0 : MTLLanguageVersion2_3;
         NSString *mode=entry[@"metal_math_mode"] ?: @"default";
         if ([mode isEqual:@"ordered-no-contract"]) {
@@ -202,6 +202,25 @@ Session *ensure_lite_session(int tier,const Fsr4InputPrepared &p,const Options &
         NSDictionary *entry=entries[name];Kernel k;const std::string stage=utf8(name);
         const bool wideStage = stage == "pre_wide" || stage == "post_wide";
         if (wideStage && !s->wideColorTiles) continue;
+        if (stage == "post_direct_mpp" || stage == "post_wide_mpp") {
+            // Optional: the same POST with its projection on the neural
+            // accelerators. post_direct and post_wide remain the fallback.
+            if (!(s->mppFeatures & kMppLitePost) || !(stage == "post_wide_mpp" ? s->wideColorTiles : s->directColorTiles)
+                || !enabled_by_default("FSR4_LITE_POST_MPP")) continue;
+            std::string detail;
+            if (load_kernel_entry(buildDir_+"/"+key, entry, stage, "FSR 4.1.2",
+                                  "missing FSR 4.1.2 threadgroup size", k, detail)
+                && k.threads.width == 256 && k.threads.height == 1 && k.threads.depth == 1
+                && k.pso.threadExecutionWidth == 32 && k.pso.maxTotalThreadsPerThreadgroup >= 256
+                && k.literalTables.length == 512) {
+                fsr4_logf("FSR Lite MPP: %s projection", stage.c_str());
+                s->kernels.emplace(stage, std::move(k));
+            } else {
+                fsr4_logf("FSR Lite MPP: using the standard POST for %s (%s)", stage.c_str(),
+                          detail.empty() ? "unsupported pipeline or table" : detail.c_str());
+            }
+            continue;
+        }
         if (!s->directColorTiles && (stage == "pre_direct" || stage == "pre_rg_direct" || stage == "post_direct")) continue;
         k.tensorSlot=entry[@"tensor_slot"]?[entry[@"tensor_slot"] intValue]:-1;
         if([entry[@"tile"] count]==2) {k.tileX=[entry[@"tile"][0] unsignedIntValue];k.tileY=[entry[@"tile"][1] unsignedIntValue];}

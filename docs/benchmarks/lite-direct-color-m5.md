@@ -150,3 +150,38 @@ state. For 64 recorded 1280×720 inputs with auto exposure and RCAS 0.395,
 Each series compares median times after 16 warmup frames with alternating
 execution order. Fusion won 34 of 48 series. These small differences vary
 with GPU load.
+
+## Row products and the Lite POST projection
+
+Two more changes use the neural accelerators on Apple GPU family 10:
+
+- Interior tiles of CNB and FNB, in Lite and Full, compute the 3×3
+  convolution as three accumulating 48-wide matrix products. Edge tiles
+  keep `convolution2d`.
+- Lite POST multiplies 32 cells per SIMD group by the final projection in
+  one operation, then routes the products with two shuffles. The generated
+  `post_direct_mpp` and `post_wide_mpp` stages write the original filter's
+  FMA placement out by hand to keep its rounding.
+
+The startup probe checks both layouts. Without the POST layout the runtime
+keeps `post_direct` and `post_wide`. Set `FSR4_LITE_POST_MPP=0` before
+creating the session to compare. HDR colour spaces and the pixelization fix
+keep the existing POST and gain only from the network change. Regenerated
+Lite graphs contain the new stages, so rebuild the host together with them.
+
+Output, history, reprojected colour, recurrent state and exposure matched
+7c477e8 byte for byte on M5: eight recordings of eight 1280×720 frames, Lite
+and Full, Metal 3 and Metal 4. One recording also matched at four output
+sizes in Lite, and in Ultra Performance, colour spaces 1-3 and Reduced Grid
+in Lite and Full.
+
+On one recording, 21 paired series gave these median GPU time savings:
+
+| Profile | Output | Saving | Series won |
+|---|---|---:|---:|
+| Lite | 1280×720 | 6.6% | 21/21 |
+| Lite | 1920×1080 | 6.7% | 19/21 |
+| Full | 1920×1080 | 4.8% | 15/21 |
+
+These numbers cover the upscaler only, vary with GPU load and were not
+measured in a running game.
