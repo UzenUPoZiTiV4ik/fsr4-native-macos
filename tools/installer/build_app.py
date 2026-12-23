@@ -299,9 +299,11 @@ def build_native(contents: Path, version: str):
     # The native MetalFX bridge defaults to linear colour. Cover every
     # depth, motion resolution, jitter and auto-exposure combination.
     variants = [f"{d},{m},{j},0,{e}" for d, m, j, e in product(range(2), repeat=4)]
+    # 16:10 Retina displays reach 3456x2232, which no longer fits the 2160 tier.
+    tiers = ["1080", "2160", "4320"]
     run([sys.executable, ROOT / "tools/native/build_runtime.py", contents / "Resources/NativeRuntime",
          "--profiles", "exact-fast", "int8-lite", "int8-lite-pixfix",
-         "--presets", "normal", "ultraperformance", "--variants", *variants])
+         "--tiers", *tiers, "--presets", "normal", "ultraperformance", "--variants", *variants])
 
 
 def build_app(version: str, rev: str, out: Path, *, release: bool = False) -> Path:

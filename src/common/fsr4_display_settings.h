@@ -2,7 +2,9 @@
 #pragma once
 #ifdef __cplusplus
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -169,6 +171,26 @@ inline bool write_settings(const std::string &path, VSyncMode vsync, int fpsLimi
         return false;
     }
     return true;
+}
+
+// Steam and its overlay draw their own frames in the same bottle as the game.
+inline bool is_steam_helper(std::string process) {
+    std::transform(process.begin(), process.end(), process.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    for (const char *helper : {"steam.exe", "steamwebhelper.exe", "steamservice.exe",
+                               "gameoverlayui.exe", "gameoverlayui64.exe"}) {
+        if (process == helper) return true;
+    }
+    return false;
+}
+
+// Every process in a bottle shares one status file. Only the one drawing the
+// game may write it, and only while its measured FPS is still current.
+constexpr uint64_t kPresentingWindowNs = 2000000000ULL;
+
+inline bool owns_display_status(const std::string &process, uint64_t lastPresentNs, uint64_t nowNs) {
+    if (lastPresentNs == 0 || is_steam_helper(process)) return false;
+    return nowNs <= lastPresentNs || nowNs - lastPresentNs <= kPresentingWindowNs;
 }
 
 inline std::string settings_path(const char *root, const char *overridePath) {

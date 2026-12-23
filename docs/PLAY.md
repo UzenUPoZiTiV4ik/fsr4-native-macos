@@ -29,7 +29,8 @@ If **Hardened Runtime** or **Library Validation** blocks launch, click
 3. Launch from Steam and select **DLSS Super Resolution** in the game.
 
 Steam can use NotProton as its default tool or as a per-game override.
-An explicit choice takes priority. For the default, FSR4Mac looks for a Windows
+NotProton also runs Windows-only games when Steam has no tool selected at all.
+An explicit choice takes priority. For either default, FSR4Mac looks for a Windows
 executable and skips installations with a Mac app or only recognized setup tools.
 If a game is missing, show all games and refresh, or select NotProton explicitly
 in Steam. You can also install the plugin from the NotProton section of the main

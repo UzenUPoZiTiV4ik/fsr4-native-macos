@@ -11,9 +11,50 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 
 static void need(bool ok, const char *why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+// Several processes share one status file. A process that is not presenting
+// must leave the game's record alone.
+static void check_status_ownership(CAMetalLayer *layer) {
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *folder = [root stringByAppendingPathComponent:@"dist/crossover"];
+    NSString *path = [folder stringByAppendingPathComponent:@"display-status.conf"];
+    need([NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                                 attributes:nil error:nil], "status directory");
+    setenv("FSR4_ROOT", root.UTF8String, 1);
+    unsetenv("FSR4_DISPLAY_STATUS_DISABLED");
+    auto status = [&] { return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil]; };
+    auto refresh = [] {
+        usleep(1100000);  // Status is published at most once a second.
+        fsr4_display_refresh_settings();
+        usleep(200000);   // The file is written on a background queue.
+    };
+
+    refresh();
+    need(status() == nil, "a process without frames published display status");
+
+    for (int i = 0; i < 3; ++i) {
+        @autoreleasepool { need([layer nextDrawable] != nil, "status drawable nil"); }
+        usleep(20000);
+    }
+    refresh();
+    NSString *own = [NSString stringWithFormat:@"pid=%d\n", getpid()];
+    need([status() containsString:own], "a presenting process did not publish display status");
+    need(![status() containsString:@"measured_fps=0.0"], "presenting process published zero FPS");
+
+    NSString *game = @"pid=1\nmeasured_fps=60.0\n";
+    need([game writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil], "write game status");
+    refresh();
+    refresh();
+    need([game isEqualToString:status()], "an idle process overwrote the game's status");
+
+    setenv("FSR4_DISPLAY_STATUS_DISABLED", "1", 1);
+    unsetenv("FSR4_ROOT");
+    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
 }
 
 int main() {
@@ -38,6 +79,7 @@ int main() {
 
             setenv("FSR4_VSYNC", "on", 1);
             fsr4_display_refresh_settings();
+            check_status_ownership(layer);
             // Live nextDrawable picks up Force On even without game calling setDisplaySyncEnabled again.
             {
                 id<CAMetalDrawable> d = [layer nextDrawable];

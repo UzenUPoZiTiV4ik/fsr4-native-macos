@@ -1,5 +1,15 @@
 # Releases
 
+## Unreleased
+
+- Ship the 4320 tier in the Mac app. Full, Lite and Lite with the pixelization
+  fix no longer fall back to system MetalFX on outputs taller than 2160 pixels,
+  such as 3456x2232 on a 16-inch MacBook Pro (#53).
+- List Windows games that NotProton runs with its own default runner when Steam
+  has no compatibility tool selected (#52).
+- Write `display-status.conf` only from the process drawing the game. Steam, its
+  overlay and idle CrossOver helpers no longer replace live FPS with zero (#47).
+
 ## v5.1 (2026-12-20)
 
 - Support thin arm64 and universal D3DMetal in the app and prebuilt CrossOver

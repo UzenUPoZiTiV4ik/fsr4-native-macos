@@ -143,12 +143,23 @@ enum NativeGames {
         return false
     }
 
+    // NotProton runs Windows-only games with its own runner when Steam has no
+    // mapping for them. That default never reaches config.vdf.
+    private static func hasNotProtonRunner(_ steam: URL) -> Bool {
+        let tools = steam.deletingLastPathComponent().appendingPathComponent("compatibilitytools.d")
+        return children(tools).contains { tool in
+            isNotProtonTool(tool.lastPathComponent.lowercased()) &&
+                FileManager.default.fileExists(atPath: tool.appendingPathComponent("compatibilitytool.vdf").path)
+        }
+    }
+
     static func notProtonGames(_ steam: URL = steam, scanForDLSS: Bool = true, onlyID: String? = nil) -> [NotProtonGame] {
         guard let tools = compatibilityTools(steam) else { return [] }
+        let defaultTool = tools["0"] ?? (hasNotProtonRunner(steam) ? "notproton" : nil)
         var seen = Set<String>()
         return installations(steam).compactMap { id, file, install -> NotProtonGame? in
             guard id != "0", onlyID == nil || onlyID == id, !seen.contains(id),
-                  let tool = tools[id] ?? tools["0"], isNotProtonTool(tool),
+                  let tool = tools[id] ?? defaultTool, isNotProtonTool(tool),
                   FileManager.default.fileExists(atPath: install.path) else { return nil }
 
             // An explicit choice wins even if a stale Mac bundle remains.

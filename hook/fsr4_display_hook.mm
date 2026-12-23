@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <libproc.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,6 +36,7 @@ std::atomic<int> g_fpsLimit{0};       // 0=off, -1=auto_vrr, >0=explicit fps
 std::atomic<int> g_anisoForce{0};     // 0=game, 2/4/8/16
 std::atomic<double> g_refreshHz{60.0};
 std::atomic<double> g_measuredFps{0.0};
+std::atomic<uint64_t> g_lastPresentNs{0};
 std::atomic<uint64_t> g_configGen{1};
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_statusInFlight{false};
@@ -93,12 +95,20 @@ void write_display_status_file(const std::string &path, const std::string &paylo
     rename(tmp.c_str(), path.c_str());
 }
 
+std::string process_name() {
+    char name[256] = {};
+    return proc_name(getpid(), name, sizeof name) > 0 ? name : "";
+}
+
 void publish_display_status(bool sync) {
     if (const char *disabled = getenv("FSR4_DISPLAY_STATUS_DISABLED")) {
         if (!strcmp(disabled, "1")) return;
     }
     const char *root = getenv("FSR4_ROOT");
     if (!root || !*root) return;
+    // Wine names the process after the hook loads, so read the name each time.
+    if (!fsr4_display::owns_display_status(process_name(), g_lastPresentNs.load(std::memory_order_relaxed),
+                                           mono_ns())) return;
     if (!sync && g_statusInFlight.exchange(true, std::memory_order_acq_rel)) return;
     const auto vsync = static_cast<fsr4_display::VSyncMode>(g_vsyncMode.load(std::memory_order_relaxed));
     const int fpsLimit = g_fpsLimit.load(std::memory_order_relaxed);
@@ -289,6 +299,7 @@ void pace_before_next_drawable(CAMetalLayer *layer, Fsr4LayerPacer *st) {
         }
     }
     st->lastSampleNs = tNow;
+    g_lastPresentNs.store(tNow, std::memory_order_relaxed);
 }
 
 void hooked_setDisplaySyncEnabled(id self, SEL _cmd, BOOL enabled) {

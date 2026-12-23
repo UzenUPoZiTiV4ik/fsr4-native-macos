@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 CXX = ["xcrun", "--sdk", "iphoneos", "clang++", "-target", "arm64-apple-ios26.0",
        "-std=c++17", "-fobjc-arc", "-O2"]
+TIERS = (1080, 2160)  # Every built-in iPhone and iPad display fits 2160.
 
 
 def package_resources(runtime, dest):
@@ -39,6 +40,8 @@ def package_resources(runtime, dest):
         for path in bindings:
             if path.parent.name.endswith("_px2"):  # CrossOver panel only
                 continue
+            if int(path.parent.name.split("_")[1]) not in TIERS:
+                continue
             graph = json.loads(path.read_text())
             target = graphs / path.parent.name
             target.mkdir()
@@ -53,7 +56,7 @@ def package_resources(runtime, dest):
                 if Path(name).name != name or Path(name).suffix not in (".metal", ".json", ".bin"):
                     raise ValueError(f"Unexpected iOS shader asset {name}")
                 shutil.copyfile(path.parent / name, target / name)
-        for tier in (1080, 2160):
+        for tier in TIERS:
             for suffix in ("", "_ultraperformance"):
                 folder = f"{family}_native_{tier}{suffix}"
                 (models / folder).mkdir()

@@ -26,7 +26,7 @@ bash tests/installer/mfxswitch/live_modes.sh "$app"
 The version above labels a local development build. Keep the app in its
 final location before configuring a game, since launch options refer to its path.
 
-The app packages the current working tree. It includes Full and Lite for the 1080 and 2160 tiers, both normal
+The app packages the current working tree. It includes Full and Lite for the 1080, 2160 and 4320 tiers, both normal
 and Ultra Performance networks and all 16 combinations of the four binary
 input flags for linear color. The unified game and bottle list launches Mac games directly and
 offers a per-game Steam helper under `Contents/Helpers/FSR4Steam`. The helper
@@ -262,7 +262,11 @@ python3 tools/native/build_runtime.py build/native-runtime
 Choose a new output directory for each build. The default creates four
 configurations for the settings observed in Resident Evil 4. It pairs
 Full (`exact-fast`) and Lite (`int8-lite`) with the 1080 and 2160 tiers.
-The latter includes 1440p. The default uses reversed depth, low-resolution
+The latter includes 1440p. Outputs taller than 2160 pixels, such as 3456x2232
+on a 16-inch MacBook Pro, need `--tiers 4320`. The manager build includes it,
+the iOS resources do not. That tier allocates 332 MB of scratch memory for Full
+and 399 MB for Lite, about four times the 2160 tier. Reduced Grid can use a
+smaller tier for the same output. The default uses reversed depth, low-resolution
 unjittered motion, linear color and no auto exposure.
 
 To include more configurations, pass space-separated lists. The builder
@@ -354,8 +358,13 @@ detection. Recheck at launch and keep the normal renderer if unavailable.
   and copies the universal runtime to `~/.local/share/fsr4-mac/notproton`.
   The plugin uses the same runtime settings as the native launcher. NotProton
   controls loading through its per-game switch. No Steam configuration edits or
-  persistent bottle changes are needed. The installer lists explicit NotProton
-  AppID mappings only. Default-tool assignments are ambiguous for Mac titles.
+  persistent bottle changes are needed. The installer lists games with an
+  explicit NotProton mapping, then games covered by Steam's default tool. Without
+  either, NotProton picks its first runner for Windows-only games and does not
+  record that in `config.vdf`. The installer therefore treats an installed
+  `compatibilitytools.d/notproton*` runner as the default. For both defaults it
+  requires a Windows executable and no Mac app, since a default is ambiguous for
+  Mac titles.
 - **Recompiles and emulators** such as NxNative can keep their existing
   MetalFX Temporal renderer. Load the hook before the first scaler factory
   call and keep using the normal MetalFX descriptor and encode methods.

@@ -1,4 +1,5 @@
-// Run live_modes.sh on a Mac with the packaged 1080p profiles.
+// Run live_modes.sh on a Mac. It covers the packaged 1080p profiles and an
+// output taller than 2160, which needs the 4320 tier.
 // Keep one game-facing scaler for the whole run. No reset on switch frames.
 #import <MetalFX/MetalFX.h>
 #include <dlfcn.h>
@@ -10,7 +11,7 @@ using namespace bench;
 int main(int argc, char **argv) {
     @autoreleasepool {
         try {
-            require(argc == 3 && [NSHomeDirectory().stringByResolvingSymlinksInPath isEqualToString:[NSString stringWithUTF8String:argv[2]].stringByResolvingSymlinksInPath], "expected isolated home");
+            require((argc == 3 || argc == 7) && [NSHomeDirectory().stringByResolvingSymlinksInPath isEqualToString:[NSString stringWithUTF8String:argv[2]].stringByResolvingSymlinksInPath], "expected isolated home");
             NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/fsr4-native-macos"];
             require([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
                 attributes:nil error:NULL], "create settings directory");
@@ -39,10 +40,13 @@ int main(int argc, char **argv) {
             }
             id<MTLDevice> dev;
             auto queue = device_queue(dev, (MTLGPUFamily)0, "Metal unavailable");
-            constexpr unsigned w = 1280, h = 720;
+            const bool customSize = argc == 7;
+            const unsigned w = customSize ? atoi(argv[3]) : 1280, h = customSize ? atoi(argv[4]) : 720;
+            const unsigned outputWidth = customSize ? atoi(argv[5]) : 1920;
+            const unsigned outputHeight = customSize ? atoi(argv[6]) : 1080;
             auto d = [MTLFXTemporalScalerDescriptor new];
             d.inputWidth = w; d.inputHeight = h;
-            d.outputWidth = 1920; d.outputHeight = 1080;
+            d.outputWidth = outputWidth; d.outputHeight = outputHeight;
             d.colorTextureFormat = d.outputTextureFormat = MTLPixelFormatRGBA16Float;
             d.motionTextureFormat = MTLPixelFormatRG16Float;
             d.depthTextureFormat = MTLPixelFormatR32Float;
@@ -54,7 +58,7 @@ int main(int argc, char **argv) {
             std::vector<uint64_t> black(w*h,0);
             [blank replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:black.data() bytesPerRow:w*8];
             auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:d.outputTextureFormat
-                width:1920 height:1080 mipmapped:NO];
+                width:outputWidth height:outputHeight mipmapped:NO];
             td.storageMode = MTLStorageModePrivate;
             td.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
             auto output = [dev newTextureWithDescriptor:td];

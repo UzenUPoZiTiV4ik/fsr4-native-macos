@@ -44,6 +44,15 @@ int main() {
     assert(parse_anisotropy("16", aniso) && aniso == 16);
     assert(!parse_anisotropy("32", aniso));
 
+    // Only the process drawing the game owns the shared status file.
+    const uint64_t second = 1000000000ULL;
+    assert(owns_display_status("re9.exe", 10 * second, 11 * second));
+    assert(!owns_display_status("re9.exe", 0, 11 * second));
+    assert(!owns_display_status("re9.exe", 10 * second, 13 * second));
+    assert(!owns_display_status("Steam.exe", 10 * second, 10 * second));
+    assert(!owns_display_status("gameoverlayui64.exe", 10 * second, 10 * second));
+    assert(owns_display_status("steamworld.exe", 10 * second, 10 * second));
+
     // Atomic file round-trip.
     char dir[] = "/tmp/fsr4-display-settings-XXXXXX";
     assert(mkdtemp(dir) != nullptr);
