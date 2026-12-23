@@ -319,6 +319,10 @@ struct Session {
     std::map<std::string,std::vector<int>> nativeSequence;
     std::vector<std::string> order;
     bool nativeBordersUnused = false;
+    id<MTLLibrary> mppLibrary = nil;
+    // Last CNB and Reduced Grid heads in one kernel, built on first use.
+    id<MTLComputePipelineState> rgCnbHeads = nil;
+    bool rgCnbHeadsAttempted = false;
 };
 
 struct FrameSlot {
@@ -521,8 +525,6 @@ public:
             if (!fsr4_input_status_ok(status)) return fail(fsr4_input_status_reason(status));
         }
         const bool metal4Buffer = [commandBuffer respondsToSelector:@selector(beginCommandBufferWithAllocator:)];
-        const bool rgPre = session->directColorTiles && rgGeom.active &&
-            rgGeom.usePreTonemapped && session->kernels.count("pre_rg_direct");
         const bool rcas = options.rcas && options.sharpness > 0;
         const bool needsOutputCopy = p.copyMask & FSR4_INPUT_COPY_OUTPUT;
         // Full POST samples input color while writing the destination. Preserve
@@ -546,6 +548,12 @@ public:
                 && !frame.color.buffer && !frame.output.buffer
                 && (!frame.color.iosurface || frame.color.iosurface != frame.output.iosurface);
         };
+        // The tiled RG resolve tonemaps each input texel once per 16x16 output
+        // group, so Lite needs no FP32 prepared colour texture or pass.
+        const bool rgInlineColor = rgGeom.active && !rgGeom.nonLinear && !rgGeom.usePreTonemapped
+            && session->preparedColor && rg_inline_color_enabled(p.uw) && fsr41x_rg::color_tile_fits(p.rw, p.rh, p.uw, p.uh) && separateColorTargets();
+        const bool rgPre = session->directColorTiles && rgGeom.active &&
+            (rgGeom.usePreTonemapped || rgInlineColor) && session->kernels.count("pre_rg_direct");
         const bool wideColor = !narrowColor && session->wideColorTiles && !rgGeom.active
             && preTileEnabled_ && lite_post_tile_enabled()
             && p.rw <= p.alignedUW && p.rh <= p.alignedUH
@@ -581,15 +589,17 @@ public:
         Fsr4InputPrepared pNet = p;
         id<MTLComputePipelineState> rgFinal = nil, rgWarp = nil;
         uint32_t rgSkipRuleMask = 0;
+        const bool rgColorTile = rgInlineColor || options.reducedGrid.useColorTile;
         if (rgGeom.active) {
             pNet.alignedUW = rgGeom.iw;
             pNet.alignedUH = rgGeom.ih;
             rgSkipRuleMask = fsr41x_rg::resolve_skip_rule_mask(options.reducedGrid.skipRules, !supportsApple10_);
             const bool rgSkipParticle = rgSkip && (rgSkipRuleMask & fsr41x_rg::kSkipRuleParticle) != 0u;
-            const bool rgFinalPreTonemapped = rgGeom.usePreTonemapped
-                || (!rgSkip && !rgGeom.nonLinear && session->preparedColor);
+            const bool rgFinalPreTonemapped = !rgInlineColor && (rgGeom.usePreTonemapped
+                || (!rgSkip && !rgGeom.nonLinear && session->preparedColor));
             const uint32_t mask = rg_function_mask(options.reducedGrid, p, rgSkip, rcas,
-                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle);
+                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle, rgColorTile,
+                rgInlineColor && !rgSkip, rgInlineColor);
             rgFinal = rg_final_pso(mask, error);
             if (!rgFinal) return fail(error);
             if (rgSkip) {
@@ -759,11 +769,14 @@ public:
                 bNet.reprojected = view.rgPreReproj;
                 bNet.recurrent = view.rgRecurrent[view.rgParity];
             }
+            // Stage captures expect the CNB tensor in scratch, so they keep both passes.
+            const id<MTLComputePipelineState> rgCnbHeads = rgGeom.active && !rgSkip && rgMppHeads && view.captures.empty()
+                ? ensure_rg_cnb_heads(*session) : nil;
             for (const auto &name : session->order) {
                 if (rgSkip) break;
                 if (skip && name!="pre" && name!="post") continue;
                 if (skipPads && name.rfind("pad",0) == 0) continue;
-                if (name=="post" && session->externalPostCnb && !skip)
+                if (name=="post" && session->externalPostCnb && !skip && !rgCnbHeads)
                     dispatch_native(enc,m4,*slot,*session,13,view,sizes);
                 if (rgGeom.active && name == "post") {
                     // RG reads post_cnb's tensor directly; the stock POST must not run.
@@ -841,18 +854,29 @@ public:
                 if (rgSkip) {
                     rg_dispatch(enc, m4, *slot, "rg_warp_features", rgWarp, {{slot->constants, kRgWarp}},
                                 {b.motion, b.depth, bNet.recurrent, recCur}, rgGeom.iw, rgGeom.ih, 8);
+                } else if (rgCnbHeads) {
+                    const auto &cnb = session->native.at(13);
+                    if (slot->stageProfiler) slot->stageProfiler->begin_stage(enc, "rg_cnb_heads");
+                    bind_dense(enc, m4, *slot, "rg_heads",
+                               {{view.scratch, 0}, {session->nativeWeights, 0}, {slot->constants, kNative + cnb.offset},
+                                {slot->constants, kRgHeads}, {rgHeadsTable, 0}}, {recCur, view.rgHeads});
+                    [enc setComputePipelineState:rgCnbHeads];
+                    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(rgGeom.gw, cnb.tileX), ceil_div(rgGeom.gh, cnb.tileY), 1)
+                        threadsPerThreadgroup:MTLSizeMake(cnb.threads, 1, 1)];
+                    barrier(enc, m4);
+                    if (slot->stageProfiler) slot->stageProfiler->end_stage(enc);
                 } else {
                     rg_dispatch(enc, m4, *slot, "rg_heads", rgHeadsPipeline,
                                 {{slot->constants, kRgHeads}, {rgHeadsTable, 0}, {view.scratch, 0}},
                                 {recCur, view.rgHeads}, rgGeom.iw, rgGeom.ih, 16, rgMppHeads);
                 }
-                auto finalColor = rgGeom.usePreTonemapped
+                auto finalColor = rgInlineColor ? b.color : rgGeom.usePreTonemapped
                     ? view.rgPreparedColor
                     : ((!rgSkip && !rgGeom.nonLinear && session->preparedColor) ? view.preparedColor : b.color);
                 rg_dispatch(enc, m4, *slot, "rg_final", rgFinal, {{slot->constants, kRgFinal}},
                             {bNet.history, b.motion, b.depth, finalColor, b.exposure,
                              view.rgHeads, view.autoExposure, histCur, b.output},
-                            p.uw, p.uh, options.reducedGrid.useColorTile ? 16 : 8);
+                            p.uw, p.uh, rgColorTile ? 16 : 8);
                 // RCAS removes mu-law after sharpening. Read the actual history RGB.
                 b.rcasInput = histCur;
             }
@@ -1369,13 +1393,14 @@ private:
         return true;
     }
 
-    // Match function_constant(0..11) in fsr41x_reduced_grid.metal.
-    static constexpr unsigned kRgFlagCount = 12;
+    // Match function_constant(0..13) in fsr41x_reduced_grid.metal.
+    static constexpr unsigned kRgFlagCount = 14;
     static uint32_t rg_function_mask(const fsr41x_rg::Config &config, const Fsr4InputPrepared &p,
-                                     bool skip, bool rcas, bool preTonemapped, bool nonLinear, bool skipParticle) {
-        const bool flags[kRgFlagCount] = {config.depth5Tap, config.history5Tap, skip, config.useColorTile,
+                                     bool skip, bool rcas, bool preTonemapped, bool nonLinear, bool skipParticle,
+                                     bool colorTile, bool liteTonemap, bool tileFits) {
+        const bool flags[kRgFlagCount] = {config.depth5Tap, config.history5Tap, skip, colorTile,
             p.depthReversed != 0, p.lowResMV != 0, p.jitteredMV != 0, p.autoExposure != 0, rcas,
-            preTonemapped, nonLinear, skipParticle};
+            preTonemapped, nonLinear, skipParticle, liteTonemap, tileFits};
         uint32_t mask = 0;
         for (unsigned i = 0; i < kRgFlagCount; ++i) mask |= uint32_t(flags[i]) << i;
         return mask;
@@ -1496,6 +1521,19 @@ private:
             error="pipeline "+name+" exceeds the verified SIMD32/shared-memory contract"; return nil;
         }
         return pso;
+    }
+
+    id<MTLComputePipelineState> ensure_rg_cnb_heads(Session &s) {
+        if (s.rgCnbHeadsAttempted) return s.rgCnbHeads;
+        s.rgCnbHeadsAttempted = true;
+        const auto found = s.native.find(13);
+        if (!s.mppLibrary || found == s.native.end()) return nil;
+        const auto &cnb = found->second;
+        if (cnb.tileX != 32 || cnb.tileY != 2 || cnb.threads != 32 || cnb.inputDispatch) return nil;
+        std::string detail;
+        s.rgCnbHeads = native_pipeline(s.mppLibrary, "fsr411_cnb_rg_heads", cnb, true, true, true, true, detail);
+        fsr4_logf("FSR Reduced Grid MPP: %s CNB and heads %s", s.rgCnbHeads ? "fused" : "separate", detail.c_str());
+        return s.rgCnbHeads;
     }
 
     bool load_native(Session &s, bool compile, Kernels kind, std::string &error) {
@@ -1675,6 +1713,9 @@ private:
                 }
             }
         }
+        if (useMpp && supportsApple10_ && !s.ultraPerformance && !s.neuralTileSize
+            && s.profile == (s.modelLite ? Profile::Int8Lite : Profile::ExactFast)
+            && (s.mppFeatures & kMppCnbRgHeads) && enabled_by_default("FSR4_RG_FUSE_HEADS")) s.mppLibrary = lib;
         // Legacy caches may omit a native pass and fall back to an imported
         // border-reading shader. Only elide pads on a fully native graph.
         s.nativeBordersUnused = s.externalPostCnb;
@@ -2144,6 +2185,11 @@ private:
         const float maxInvScale = float(s.preTileSide - 3u) / 18.f;
         return float(p.rw)/p.alignedUW <= maxInvScale && float(p.rh)/p.alignedUH <= maxInvScale &&
                std::abs(p.jitter[0]) <= 1.f && std::abs(p.jitter[1]) <= 1.f;
+    }
+    // Confirmed on M5 at 4K; the same tile was slower at 1080p.
+    bool rg_inline_color_enabled(uint32_t outputWidth) const {
+        const char *forced = std::getenv("FSR4_RG_INLINE_COLOR");
+        return forced && *forced ? *forced != '0' : supportsApple10_ && outputWidth > 2560u;
     }
     bool lite_post_tile_enabled() const {
         const char *forced = std::getenv("FSR4_LITE_POST_TILE");

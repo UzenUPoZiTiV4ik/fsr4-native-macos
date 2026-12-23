@@ -18,6 +18,7 @@ from fsr412.optimization import (
     direct_color_tile, pixelization_fix, ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing,
 )
 from fsr412.model_data import initializer_for, patch_post_tail, load_lossy_initializer, patch_post_biases_by_tap
+from fsr412.pre_convolution import pre_literal_convolution
 from fsr412.pre_opt import PRE_TILE_SIDE, PRE_WIDE_SIDE, pre_exposure, pre_tile, reduced_grid_pre, register_pre_tile
 from fsr412.new_look import REVISION as NEW_LOOK_REVISION
 from common.hlsl_parse import balanced_end, argument_list
@@ -195,7 +196,7 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
     text = signed_square(text)
     variants = {}
     if prepared and not lossy and stage == "pre" and low_res_mv and not pixel_fix:
-        variants["pre_rg_direct"] = reduced_grid_pre(text)
+        variants["pre_rg_direct"] = pre_literal_convolution(reduced_grid_pre(text), base_initializer)
     if prepared and stage in ("pre", "pre_reuse", "post", "post_full", "post_reuse"):
         text, formula = input_color_cache(text, 9 if is_post else 4)
         if stage == "pre":
@@ -227,8 +228,9 @@ def compile_metal(src: Path, out: Path, entry: str, external: bool = False, tier
         else:
             tiled = post_color_tile(text)
             wide = post_color_tile(text, side=POST_WIDE_SIDE)
-        variants[stage + "_wide"] = direct_color_tile(wide, formula)
-        variants[stage + "_direct"] = direct_color_tile(tiled, formula)
+        for suffix, tile in (("_wide", wide), ("_direct", tiled)):
+            direct = direct_color_tile(tile, formula)
+            variants[stage + suffix] = pre_literal_convolution(direct, base_initializer) if stage == "pre" else direct
     if prepared and stage == "pre":
         text = pre_quad_routing(text)
     generated, lib = compile_source(text, out, source_only)
@@ -294,7 +296,7 @@ def main():
     selected={stage:pick(rows,stage,a.res,opts) for stage in order}
     support_dir,support_manifest=support_bundle(root,bdir,a.colorspace,a.auto_exposure,a.source_only)
     digest=hashlib.sha256(json.dumps(vars(a),sort_keys=True).encode())
-    extra=[init,Path(__file__).with_name("model_data.py"),Path(__file__).with_name("pre_opt.py")]
+    extra=[init,Path(__file__).with_name("model_data.py"),Path(__file__).with_name("pre_opt.py"),Path(__file__).with_name("pre_convolution.py")]
     if a.lossy:extra += [Path(__file__).with_name("lossy_shaders.py"),Path(__file__).with_name("lossy_weights.py"),
         root/"build/fsr412_lossy/import.json",root/"src/fsr41x/fsr412_neural_tile.h",Path(__file__).with_name("neural_tiling.py")]
     if a.new_look:extra.append(Path(__file__).with_name("new_look.py"))

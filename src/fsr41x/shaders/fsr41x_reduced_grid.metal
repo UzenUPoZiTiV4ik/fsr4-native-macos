@@ -14,6 +14,9 @@ constant bool kRcas [[function_constant(8)]];
 constant bool kUsePreTonemapped [[function_constant(9)]];
 constant bool kNonLinear [[function_constant(10)]];
 constant bool kSkipParticleRule [[function_constant(11)]];
+constant bool kLiteTonemap [[function_constant(12)]];
+// The host proved that every colour and depth tap of a group fits its tile.
+constant bool kTileFits [[function_constant(13)]];
 
 struct RgMotionDisplayConstants {
     uint renderWidth;
@@ -367,9 +370,14 @@ static float2 jitteredPosition(uint2 pixel, float2 scale, float2 jitter) {
     return (scale * 0.5f - 0.5f) + scale * float2(pixel) + jitter;
 }
 
-static float3 loadColor(texture2d<float, access::read> color, uint2 pos, float gain) {
+static float3 loadColor(texture2d<float, access::read> color, uint2 pos, float exposure) {
     float3 sample = color.read(pos).rgb;
-    return (kNonLinear || kUsePreTonemapped) ? sample : tm(sample, gain);
+    if (kNonLinear || kUsePreTonemapped) return sample;
+    // Same curve, but FP32 rounding must follow Lite's prepare_color exactly.
+    if (kLiteTonemap) {
+        return precise::max(log(1.0f + sample * exposure * 150.0f) * 0.117399998009204864501953125f, 0.0f);
+    }
+    return tm(sample, exposure * 150.0f);
 }
 
 kernel void fsr41x_rg_final(
@@ -398,7 +406,7 @@ kernel void fsr41x_rg_final(
     float gain = k * 150.0f;
 
     // Endpoints bound every rounded centre in the group plus its one-texel halo.
-    threadgroup float3 colorTile[16][16];
+    threadgroup packed_float3 colorTile[16][16];
     threadgroup float depthTile[16][16];
     int2 tileOrigin = 0;
     int2 depthOrigin = 0;
@@ -411,15 +419,15 @@ kernel void fsr41x_rg_final(
         int2 lastCenter = int2(rint(jitteredPosition(last, scale, c.jitter)));
         tileOrigin = clamp(firstCenter - 1, int2(0), renderMax);
         int2 extent = clamp(lastCenter + 1, int2(0), renderMax) - tileOrigin + 1;
-        tiled = all(extent <= 16);
+        tiled = kTileFits || all(extent <= 16);
         if (tiled && all(int2(lid) < extent)) {
-            colorTile[lid.y][lid.x] = loadColor(r_color, uint2(tileOrigin) + lid, gain);
+            colorTile[lid.y][lid.x] = loadColor(r_color, uint2(tileOrigin) + lid, k);
         }
         if (kLowResMV) {
             depthOrigin = clamp(renderPixel(float2(first) - 1.0f, scale), int2(0), renderMax);
             int2 depthEnd = clamp(renderPixel(float2(last) + 1.0f, scale), int2(0), renderMax);
             int2 depthExtent = depthEnd - depthOrigin + 1;
-            depthTiled = all(depthExtent <= 16);
+            depthTiled = kTileFits || all(depthExtent <= 16);
             if (depthTiled && all(int2(lid) < depthExtent)) {
                 depthTile[lid.y][lid.x] = r_depth.read(uint2(depthOrigin) + lid).x;
             }
@@ -427,13 +435,16 @@ kernel void fsr41x_rg_final(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (any(gid >= size)) return;
+    // Spell the constants out so the untiled fallback leaves no code behind.
+    const bool useColorTile = kTileFits || tiled;
+    const bool useDepthTile = (kTileFits && kLowResMV) || depthTiled;
 
     float2 pos = float2(gid);
     Reprojection hp = kLowResMV
         ? reproject<true, true>(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
-                                int2(gid), c.mvScale, c.jitterCancel, depthTiled ? depthTile : nullptr, depthOrigin)
+                                int2(gid), c.mvScale, c.jitterCancel, useDepthTile ? depthTile : nullptr, depthOrigin)
         : reproject<true, false>(r_mv, r_depth, pos, outSize, renderSize, int2(c.mvWidth, c.mvHeight),
-                                 int2(gid), c.mvScale, c.jitterCancel, depthTiled ? depthTile : nullptr, depthOrigin);
+                                 int2(gid), c.mvScale, c.jitterCancel, useDepthTile ? depthTile : nullptr, depthOrigin);
     float4 q = float4(0.0f, 0.0f, 0.0f, -30.0f);
     if (!kSkippedFrame || hp.inside) {
         float2 uv = ((kSkippedFrame ? hp.pos : pos) + 0.5f) / outSize;
@@ -493,7 +504,7 @@ kernel void fsr41x_rg_final(
             int2 tap = center + int2(x, y) - 1;
             int2 source = clamp(tap, int2(0), renderMax);
             int2 offset = source - tileOrigin;
-            float3 color = tiled ? colorTile[offset.y][offset.x] : loadColor(r_color, uint2(source), gain);
+            float3 color = useColorTile ? float3(colorTile[offset.y][offset.x]) : loadColor(r_color, uint2(source), k);
             boxMin = min(boxMin, color);
             boxMax = max(boxMax, color);
             if (kSkipParticleRule) {
@@ -511,7 +522,7 @@ kernel void fsr41x_rg_final(
     }
     float3 smpUp = kSkipParticleRule ? min(smpMid, min(smpRow, smpCol)) : float3(0.0f);
     // Extremely large jitter / scale can put every weighted tap outside or underflow it.
-    float3 cur = curNorm > 0.0f ? curSum / curNorm : loadColor(r_color, uint2(clamp(center, int2(0), renderMax)), gain);
+    float3 cur = curNorm > 0.0f ? curSum / curNorm : loadColor(r_color, uint2(clamp(center, int2(0), renderMax)), k);
     float3 filt = filtNorm > 0.0f ? filtSum / filtNorm : cur;
     float wm = peak * 0.1f;
 
@@ -525,7 +536,7 @@ kernel void fsr41x_rg_final(
             // Reuse the 4 X+-8 motion comparisons for G1 below so those reads are never duplicated.
             bool cov = false;
             int2 depthPx = kLowResMV ? hp.pixel : clamp(renderPixel(pos, scale), int2(0), renderMax);
-            float dX = loadDepth(r_depth, depthPx, renderMax, depthTiled ? depthTile : nullptr, depthOrigin);
+            float dX = loadDepth(r_depth, depthPx, renderMax, useDepthTile ? depthTile : nullptr, depthOrigin);
             #pragma clang loop unroll(full)
             for (int ci = 0; ci < 5; ++ci) {
                 float2 o = ci == 0 ? float2(0.0f)

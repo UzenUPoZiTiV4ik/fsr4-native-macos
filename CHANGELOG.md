@@ -10,6 +10,26 @@
 - Write `display-status.conf` only from the process drawing the game. Steam, its
   overlay and idle CrossOver helpers no longer replace live FPS with zero (#47).
 
+M5 GPU time for one upscaled frame, against v5.1 sources. Output matched byte
+for byte in Full, Lite, Full RG and Lite RG (32 recorded 720p to 1080p frames
+and 8 synthetic 1440p to 4K frames per mode).
+
+- Lite RG above 2560 pixels wide: convert colour inside the final pass instead
+  of a separate FP32 texture. `FSR4_RG_INLINE_COLOR=0` disables it.
+- Full RG and Lite RG: run the last CNB and the heads in one kernel.
+  `FSR4_RG_FUSE_HEADS=0` disables it.
+- Lite and Lite RG: compile the PRE convolution weights into the direct-colour shaders.
+
+| Mode | 720p to 1080p | 1440p to 4K (synthetic) |
+| --- | ---: | ---: |
+| Lite RG | 3.0-3.1% less | 14-16% less |
+| Full RG | 0.2-1.0% less, near noise | 2.4-2.6% less |
+| Lite | no measurable change | 1.5-1.6% less |
+| Full | not changed | not changed |
+
+Two runs of 12 interleaved rounds each. Rebuild the CLI and the CrossOver hook
+after updating: binaries older than the shaders fall back to slower kernels.
+
 ## v5.1 (2026-12-20)
 
 - Support thin arm64 and universal D3DMetal in the app and prebuilt CrossOver

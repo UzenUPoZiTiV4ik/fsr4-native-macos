@@ -82,6 +82,19 @@ see [FSR_PRE_M5_OPTIMIZATION.md](FSR_PRE_M5_OPTIMIZATION.md). The new SIMD DS
 experiments did not improve M5 timings and are not enabled. Performance on
 physical M1-M4 still requires measurements on those chips.
 
+## Reduced Grid: last CNB and heads in one kernel
+
+`fsr411_cnb_rg_heads` keeps the last CNB result in registers, multiplies it
+by the CT2D heads table and writes both textures directly. This removes one
+dispatch, one barrier and the INT8 scratch round trip. The host selects it for
+Full RG and Lite RG only when the startup probe verifies the register layout
+(`kMppCnbRgHeads`). Stage captures and all other devices keep `post_cnb` plus
+`rg_heads`. Set `FSR4_RG_FUSE_HEADS=0` before launch to disable it.
+
+Apple M5, 1280x720 -> 1920x1080 recordings, 12 interleaved rounds against the
+previous build: Lite RG 2.13% less GPU time (95% interval 1.77 to 2.82), Full RG
+1.56% (1.18 to 2.09). All 32 output frames matched byte for byte in each mode.
+
 ## Reproduce
 
 ```sh

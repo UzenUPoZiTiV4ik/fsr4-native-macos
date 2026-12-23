@@ -981,7 +981,7 @@ __attribute__((always_inline)) inline void residual_into_fast(thread Source &src
     if (INTERIOR || (x < p.input.width && y < p.input.height))
         packed = *(device const uint *)(scratch + fsr411::tensor_address(p.input, x, y, channel));
     const char4 value = as_type<char4>(
-        quantize_output<fsr411::kFp32Residual, NF == 32u>(accumulator, bias, packed, p.q[2], p.q[3], channel < NF / 2u));
+        quantize_output<fsr411::kFp32Residual, NF <= 32u>(accumulator, bias, packed, p.q[2], p.q[3], channel < NF / 2u));
     dst[I] = value.x;
     dst[I + 1u] = value.y;
     dst[I + 2u] = value.z;
@@ -1093,14 +1093,18 @@ __attribute__((always_inline)) inline void quantize_expansion(thread Source &res
     fsr411_coop::quantize_into<0, COUNT, true>(result, projection_input, weights, p.biases[1], q);
 }
 
-template <class Result>
-inline void fuse_downsample(thread Result &result, device uchar *scratch, device const uchar *weights,
-    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, uint lane, constant fsr411::PassParams &ds);
+// A tail consumes the CNB projection while it is still in registers.
+struct StoreTail {
+    template <uint TW, uint TH, class Result>
+    __attribute__((always_inline)) void finish(thread Result &result, device uchar *scratch, device const uchar *weights,
+        FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) const {
+        store_fast<TW * TH / 2u, false, TW, TH, 16u>(result, scratch, weights, p, group);
+    }
+};
 
-template <uint TW, uint TH, bool FUSE = false>
+template <uint TW, uint TH, class Tail = StoreTail>
 __attribute__((always_inline)) inline void cnb(device uchar *scratch, device const uchar *weights,
-    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, uint lane = 0,
-    constant fsr411::PassParams *ds = nullptr) {
+    FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group, Tail tail = Tail()) {
     constexpr uint T = TW * TH;
     constexpr auto expansion_descriptor = matmul2d_descriptor(T, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply);
     constexpr auto projection_descriptor = matmul2d_descriptor(T, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply);
@@ -1149,11 +1153,7 @@ __attribute__((always_inline)) inline void cnb(device uchar *scratch, device con
         (device int8_t *)(weights + p.weights[2]), extents<int, 16, 32>());
     auto result = projection.template get_destination_cooperative_tensor<decltype(projection_input), decltype(weight), int>();
     projection.run(projection_input, weight, result);
-    if constexpr (FUSE) {
-        fuse_downsample(result, scratch, weights, p, group, lane, *ds);
-    } else {
-        store_fast<T / 2u, false, TW, TH, 16u>(result, scratch, weights, p, group);
-    }
+    tail.template finish<TW, TH>(result, scratch, weights, p, group);
 }
 
 template <bool UPSAMPLE, uint TW, uint TH, uint NF>
@@ -1428,6 +1428,91 @@ __attribute__((always_inline)) inline void fuse_downsample(thread Result &result
     else ds_store_fast<0,16,32,16,1,false>(out,scratch,weights,ds,group);
 }
 
+struct DownsampleTail {
+    uint lane;
+    constant fsr411::PassParams *ds;
+    template <uint TW, uint TH, class Result>
+    __attribute__((always_inline)) void finish(thread Result &result, device uchar *scratch, device const uchar *weights,
+        FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) const {
+        fuse_downsample(result, scratch, weights, p, group, lane, *ds);
+    }
+};
+
+// Reduced Grid reads nothing but these heads from the last CNB, so its INT8
+// result never has to reach the scratch buffer. The arithmetic must stay the
+// same as in fsr41x_rg_heads_mpp.metal.
+struct RgHeadsGrid {
+    uint gridWidth;
+    uint gridHeight;
+    uint scratchBaseByte;
+    uint scratchRowBytes;
+};
+struct RgHeadsWeights {
+    int8_t weights[16][32];
+    int4 biases[8];
+    float scaleLog2E;
+    uint pad[3];
+};
+static_assert(sizeof(RgHeadsWeights) == 656, "Packed CT2D table ABI");
+
+template <uint I, uint COUNT, uint TW, uint TH, class Result>
+__attribute__((always_inline)) inline void write_heads(thread Result &result, constant RgHeadsGrid &grid,
+    device const RgHeadsWeights &table, texture2d<float, access::write> recurrentTexture,
+    texture2d<float, access::write> headsTexture, uint2 group) {
+    const auto c = result.get_multidimensional_index(I);
+    const uint quartet = uint(c[0]) / 4u, phase = quartet / 2u;
+    const uint2 cell = group * uint2(TW, TH) + uint2(uint(c[1]) % TW, uint(c[1]) / TW);
+    if (cell.x < grid.gridWidth && cell.y < grid.gridHeight) {
+        const uint2 pixel = cell * 2u + uint2(phase & 1u, phase >> 1u);
+        const int4 accumulator(result[I], result[I + 1u], result[I + 2u], result[I + 3u]);
+        const float4 biased = float4(accumulator + table.biases[quartet]);
+        if (quartet & 1u) headsTexture.write(biased * table.scaleLog2E, pixel);
+        else recurrentTexture.write(1.0f / (1.0f + exp2(biased * -table.scaleLog2E)), pixel);
+    }
+    if constexpr (I + 4u < COUNT)
+        write_heads<I + 4u, COUNT, TW, TH>(result, grid, table, recurrentTexture, headsTexture, group);
+}
+
+struct RgHeadsTail {
+    constant RgHeadsGrid *grid;
+    device const RgHeadsWeights *table;
+    texture2d<float, access::write> recurrentTexture;
+    texture2d<float, access::write> headsTexture;
+    template <uint TW, uint TH, class Result>
+    __attribute__((always_inline)) void finish(thread Result &result, device uchar *scratch, device const uchar *weights,
+        FSR411_PARAMS_ADDRESS fsr411::PassParams &p, uint2 group) const {
+        constexpr uint T = TW * TH;
+        constexpr auto descriptor = matmul2d_descriptor(T, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply);
+        matmul2d<descriptor, execution_simdgroup> op;
+        auto input = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+        const uint2 end = group * uint2(TW, TH) + uint2(TW, TH);
+        if (end.x <= p.input.width && end.y <= p.input.height)
+            residual_into_fast<0, T / 2u, TW, TH, 16u, true>(result, input, scratch, weights, p, group);
+        else
+            residual_into_fast<0, T / 2u, TW, TH, 16u, false>(result, input, scratch, weights, p, group);
+        auto matrix = tensor<device int8_t, extents<int, 32, 16>, tensor_inline>(
+            (device int8_t *)&table->weights[0][0], extents<int, 32, 16>());
+        auto projected = op.template get_destination_cooperative_tensor<decltype(input), decltype(matrix), int>();
+        op.run(input, matrix, projected);
+        write_heads<0, T, TW, TH>(projected, *grid, *table, recurrentTexture, headsTexture, group);
+    }
+};
+
+inline bool probe_rg_heads(device uchar *dummy) {
+    constexpr auto mode = matmul2d_descriptor::mode::multiply;
+    constexpr auto projection = matmul2d_descriptor(64, 16, 32, false, false, false, mode);
+    constexpr auto heads = matmul2d_descriptor(64, 32, 16, false, false, false, mode);
+    matmul2d<projection, execution_simdgroup> projectionOp;
+    matmul2d<heads, execution_simdgroup> headsOp;
+    auto projectionInput = projectionOp.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto headsInput = headsOp.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto projectionWeights = tensor<device int8_t, extents<int, 16, 32>, tensor_inline>((device int8_t *)dummy, extents<int, 16, 32>());
+    auto headsWeights = tensor<device int8_t, extents<int, 32, 16>, tensor_inline>((device int8_t *)dummy, extents<int, 32, 16>());
+    auto projected = projectionOp.template get_destination_cooperative_tensor<decltype(projectionInput), decltype(projectionWeights), int>();
+    auto result = headsOp.template get_destination_cooperative_tensor<decltype(headsInput), decltype(headsWeights), int>();
+    return !FSR411_CHAIN_FORCE_FALLBACK && fsr411_coop::matching_layout<32>(projected, headsInput) && valid_quartet<64, 32, 64>(result);
+}
+
 // Tag each packed CNB quartet with a unique ID and run the actual shuffle.
 // The DS matrix must see the four taps in row-major order on every lane.
 template <uint I, class Source>
@@ -1488,7 +1573,17 @@ kernel void fsr411_cnb_ds16(device uchar *scratch [[buffer(0)]], device const uc
     constant fsr411::PassParams &raw [[buffer(2)]], constant fsr411::PassParams &ds [[buffer(3)]],
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     FSR411_LOCAL_PARAMS;
-    fsr411_fast::cnb<32,2,true>(scratch, weights, p, group, lane, &ds);
+    fsr411_fast::cnb<32,2>(scratch, weights, p, group, fsr411_fast::DownsampleTail{lane, &ds});
+}
+kernel void fsr411_cnb_rg_heads(device uchar *scratch [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+    constant fsr411::PassParams &raw [[buffer(2)]], constant fsr411_fast::RgHeadsGrid &grid [[buffer(3)]],
+    device const fsr411_fast::RgHeadsWeights &table [[buffer(4)]],
+    texture2d<float, access::write> recurrentTexture [[texture(0)]],
+    texture2d<float, access::write> headsTexture [[texture(1)]],
+    uint2 group [[threadgroup_position_in_grid]]) {
+    FSR411_LOCAL_PARAMS;
+    fsr411_fast::cnb<32,2>(scratch, weights, p, group,
+        fsr411_fast::RgHeadsTail{&grid, &table, recurrentTexture, headsTexture});
 }
 #undef FSR411_COOP_FAST
 #undef FSR411_COOP_CHAIN
@@ -1517,11 +1612,13 @@ kernel void fsr411_mpp_chain_probe(device uint *features [[buffer(0)]], device u
     const bool ds32 = fsr411_fast::probe_ds<32, 64, 16, 1>(dummy);
     const bool fusion = cnb32x2 && fsr411_fast::probe_ds<16,32,16,1>(dummy)
         && fsr411_fast::probe_fusion(dummy, lane);
+    const bool rgHeads = cnb32x2 && fsr411_fast::probe_rg_heads(dummy);
     if (!lane) features[0] = (cnb ? fsr411::kMppChainCnb : 0u)
         | (fnb32 ? fsr411::kMppChainFnb32 : 0u) | (ct32 ? fsr411::kMppChainCt32 : 0u)
         | (fnb64 ? fsr411::kMppChainFnb64 : 0u) | (ct64 ? fsr411::kMppChainCt64 : 0u)
         | (ds32 ? fsr411::kMppChainDs32 : 0u)
         | (fusion ? fsr411::kMppCnbDs16 : 0u)
+        | (rgHeads ? fsr411::kMppCnbRgHeads : 0u)
         | (cnb32x2 ? fsr411::kMppChainCnb32x2 : 0u)
         | (fnb32Wide ? fsr411::kMppChainFnb32Wide : 0u);
 }

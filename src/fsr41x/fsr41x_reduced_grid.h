@@ -159,6 +159,12 @@ inline bool use_pretonemapped(uint32_t uw, uint32_t uh, uint32_t rw, uint32_t rh
     return uw <= 2560u && !(uw > 2ull * rw && uh > 2ull * rh);
 }
 
+// A 16x16 output group plus its 3x3 taps spans at most ceil(15 * scale) + 3
+// input texels. Leave slack below the 16-texel tile for FP32 coordinates.
+inline bool color_tile_fits(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh) {
+    return ow && oh && 15.0f * float(rw) / float(ow) <= 12.9f && 15.0f * float(rh) / float(oh) <= 12.9f;
+}
+
 inline Geometry compute(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh,
                         int colorspace, bool modelLite, const Config &cfg,
                         bool lowResMV = true, bool jitteredMV = false) {

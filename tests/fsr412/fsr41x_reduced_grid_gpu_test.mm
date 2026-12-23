@@ -326,6 +326,31 @@ void direct_gradient(GPU &gpu, bool lite) {
     }
 }
 
+// Forced on for a small >2x frame: the shipping policy needs a >2560 wide output.
+void inline_color_parity(GPU &gpu) {
+    if (![gpu.device supportsFamily:MTLGPUFamilyApple10]) return;
+    auto opts = options(true);
+    opts.reducedGrid.frameSkip = 4;
+    for (bool rcas : {false, true}) {
+        opts.rcas = rcas;
+        opts.sharpness = .303f;
+        View inlined, prepared;
+        for (unsigned index = 0; index < 9; ++index) {
+            auto frame = fixture(gpu.device, 151, 95, 320, 200);
+            frame.input.autoExposure = true;
+            setenv("FSR4_RG_INLINE_COLOR", "1", 1);
+            const auto actual = gpu.run(inlined, frame, opts, index);
+            setenv("FSR4_RG_INLINE_COLOR", "0", 1);
+            const auto expected = gpu.run(prepared, frame, opts, index);
+            unsetenv("FSR4_RG_INLINE_COLOR");
+            require(!inlined.preparedColor && prepared.preparedColor, "wrong RG color route");
+            require(actual == expected, "inline RG color changed output");
+        }
+        require(inlined.rgSkippedFrames > 0, "inline RG color test skipped no frames");
+    }
+    std::puts("  inline RG color parity ok");
+}
+
 void direct_pre_parity(GPU &gpu, const std::string &root) {
     if (![gpu.device supportsFamily:MTLGPUFamilyApple10]) return;
 
@@ -707,6 +732,7 @@ int main(int argc, char **argv) {
     @autoreleasepool { try {
         require(argc == 2 || (argc == 3 && !std::strcmp(argv[2], "mtl4")), "usage: fsr41x_reduced_grid_gpu_test ROOT [mtl4]");
         GPU gpu(argv[1], argc == 3);
+        inline_color_parity(gpu);
         direct_pre_parity(gpu, argv[1]);
         for (bool lite : {true, false}) { @autoreleasepool {
             std::printf("%s / %s RG on %s\n", argc == 3 ? "Metal 4" : "classic", lite ? "Lite" : "Full", gpu.device.name.UTF8String);
