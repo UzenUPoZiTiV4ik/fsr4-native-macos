@@ -4,7 +4,7 @@ Use AMD FSR 4 on your Mac even when the game only offers MetalFX or DLSS.
 Choose **Full** for image quality or **Lite** for speed. Set up each game
 once and keep launching it from Steam or CrossOver.
 
-**[Download v5.1 for Mac](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/download/crossover-v5.1/FSR4-Installer-v5.1.dmg)** · [All downloads](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.1) · [Game setup](docs/PLAY.md) · [Upgrade guide](docs/releases/v5.1.md#upgrading)
+**[Download v5.2 for Mac](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/download/crossover-v5.2/FSR4-Installer-v5.2.dmg)** · [All downloads](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.2) · [Game setup](docs/PLAY.md) · [Upgrade guide](docs/releases/v5.2.md#upgrading)
 
 Move **FSR4Mac** into Applications before setting up games. If you used the
 v4.7 CrossOver installer, reinstall the integration in each configured bottle.

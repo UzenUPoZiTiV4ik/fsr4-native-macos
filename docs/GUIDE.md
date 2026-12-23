@@ -10,7 +10,7 @@
 
 ## 2. Установка в CrossOver через FSR4Mac
 
-[Скачать FSR4Mac v5.1](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.1). Если вы обновляетесь с v4.7, повторите установку для каждой бутылки.
+[Скачать FSR4Mac v5.2](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.2). Если вы обновляетесь с v4.7, повторите установку для каждой бутылки.
 
 1. Откройте DMG или распакуйте архив для Mac. Переместите **FSR4Mac**
    в «Программы» до первого запуска.

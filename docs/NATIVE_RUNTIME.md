@@ -46,8 +46,8 @@ once per checkout. Keep generated data under the ignored `build/` folder.
 
 ```sh
 python3 tools/fsr412/import_model.py --dll /path/to/amdvkffx64.dll --with-shaders
-GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.1
-python3 tools/installer/release.py v5.1 --check-repo OWNER/REPO
+GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.2
+python3 tools/installer/release.py v5.2 --check-repo OWNER/REPO
 (cd dist/release && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -82,8 +82,8 @@ The version is an example. The release target runs the installer tests and
 builds from the current commit. It validates the extracted app signature,
 universal libraries, manifests, Mac override modes, iOS linking and resource
 copy, compares the CrossOver ZIP with the embedded payload and verifies the
-DMG. It writes `FSR4-Installer-v5.1.dmg`, `FSR4-Mac-v5.1.zip`,
-`fsr4-mac-v5.1-crossover.zip` and `SHA256SUMS` under `dist/release/`.
+DMG. It writes `FSR4-Installer-v5.2.dmg`, `FSR4-Mac-v5.2.zip`,
+`fsr4-mac-v5.2-crossover.zip` and `SHA256SUMS` under `dist/release/`.
 The app in the DMG and Mac ZIP includes the iOS SDK. ANR assets are imported
 separately. Signing is ad hoc. The command does not notarize, tag or publish.
 

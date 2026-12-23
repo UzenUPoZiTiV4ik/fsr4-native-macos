@@ -1,6 +1,6 @@
 # Set up a game in FSR4Mac
 
-[Download FSR4Mac v5.0](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.0) or [build it locally](NATIVE_RUNTIME.md#manager-build).
+[Download FSR4Mac v5.2](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v5.2) or [build it locally](NATIVE_RUNTIME.md#manager-build).
 Move **FSR4Mac** to **Applications**, open it and choose **FSR 4 Full** or
 **FSR 4 Lite**. Choose the section below that matches how you play.
 
