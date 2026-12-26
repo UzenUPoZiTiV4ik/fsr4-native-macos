@@ -11,6 +11,7 @@ static void choose_mode(PanelApp *panel, int profile) {
     require([panel.modePicker selectItemWithTag:profile], "mode is missing from the list");
     [panel changed:panel.modePicker];
 }
+static void check_layout(PanelApp *panel);
 static bool lists_mode(PanelApp *panel, int profile) { return [panel.modePicker indexOfItemWithTag:profile] >= 0; }
 static bool can_pick(PanelApp *panel, int profile) { return [panel.modePicker.menu itemWithTag:profile].enabled; }
 
@@ -19,6 +20,17 @@ static void collect_controls(NSView *view, NSMutableArray<NSView *> *controls) {
     if (view.hidden) return;
     if ([view isKindOfClass:NSControl.class]) { [controls addObject:view]; return; }
     for (NSView *child in view.subviews) collect_controls(child, controls);
+}
+
+static void check_russian_tips(PanelApp *panel) {
+    [panel refresh]; check_layout(panel);
+    NSMutableArray<NSView *> *controls = [NSMutableArray array];
+    collect_controls(panel.stack, controls);
+    for (NSView *control in controls) {
+        if (!control.toolTip.length || [control isKindOfClass:NSTextField.class]) continue;
+        require([control.toolTip rangeOfString:@"[а-яё]{3}" options:NSRegularExpressionSearch].location != NSNotFound,
+                [@"untranslated tooltip: " stringByAppendingString:control.toolTip].UTF8String);
+    }
 }
 
 static void check_layout(PanelApp *panel) {
@@ -260,8 +272,17 @@ int main() { @autoreleasepool { try {
     setenv("FSR4_PANEL_LANG", "ru", 1);
     [panel refresh];
     require([panel.headline.stringValue isEqual:@"Игра ещё не запускалась с FSR 4"], "Russian text missing");
-    setenv("FSR4_PANEL_LANG", "en", 1);
     [panel.panel close];
+    // Every hint of a Russian panel is in Russian, in each group of modes.
+    panel = [PanelApp new]; [panel build]; [panel.timer invalidate]; [panel.panel orderOut:nil];
+    panel.expanded = YES;
+    for (int profile : {7, 5, kMetalFXBBR}) for (int beta : {0, 1}) {
+        require(write_settings(.4f, true, profile, false, .7f, 1, beta, 0.f, 1.35f, 4, 1, 0), "cannot save Russian fixture");
+        check_russian_tips(panel);
+    }
+    fprintf(stdout, "Russian panel hints passed\n");
+    [panel.panel close];
+    setenv("FSR4_PANEL_LANG", "en", 1);
     g_managed = true;
     panel = [PanelApp new]; [panel build]; [panel.timer invalidate]; [panel.panel orderOut:nil];
     require(panel.modePicker.numberOfItems == 8, "managed mode menu missing");

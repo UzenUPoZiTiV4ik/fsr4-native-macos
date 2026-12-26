@@ -1030,6 +1030,13 @@ static NSStackView *column(CGFloat spacing) {
     NSString *message = [NSString stringWithUTF8String:kv["message"].c_str()];
     if (!message.length) return;
     self.awaitingCaptureStatus = NO;
+    // The hook writes English. Errors stay as they are, so reports can be searched.
+    if (panel_in_russian()) {
+        if (state == "waiting") message = @"Двигайте камеру, запись начнётся через 1,5 с.";
+        else if (state == "recording") message = @"Записываю кадры…";
+        else if (state == "writing") message = @"Сохраняю кадры…";
+        else if (state == "complete") message = @"Готово, кадры записаны.";
+    }
     self.captureMessage.stringValue = message;
     self.captureMessage.textColor = state == "error" ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
     NSString *directory = [NSString stringWithUTF8String:kv["directory"].c_str()];
@@ -1112,10 +1119,10 @@ static NSStackView *column(CGFloat spacing) {
             [parts addObject:[NSString stringWithFormat:@"/%.3g", grid.gridDiv]];
         }
         if (grid.frameSkip)
-            [parts addObject:[NSString stringWithFormat:@"skip 1/%d", grid.frameSkip]];
+            [parts addObject:[NSString stringWithFormat:tr(@"skip 1/%d", @"пропуск 1/%d"), grid.frameSkip]];
         suffix = [NSString stringWithFormat:@" (%@)", [parts componentsJoinedByString:@", "]];
     } else if (profile == 7 && newLook) {
-        suffix = @" + fine details";
+        suffix = tr(@" + fine details", @" + мелкие детали");
     }
     self.modeDescription = [NSString stringWithFormat:@"%s%@", mode_title(profile), suffix];
     NSString *explanation = panel_in_russian()
@@ -1129,9 +1136,11 @@ static NSStackView *column(CGFloat spacing) {
     self.modePicker.enabled = !pinned;
     const int gridPin = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
     const int lookPin = fsr4_settings::environment_flag("FSR4_NEW_LOOK");
-    NSString *betaTip = @"Faster Lossy engine (Beta 3): higher FPS, half history memory, and fixed dark screen edges. "
+    NSString *betaTip = tr(@"Faster Lossy engine (Beta 3): higher FPS, half history memory, and fixed dark screen edges. "
                          @"Supports any upscale ratio (including Native AA), display-res & jittered motion vectors, "
-                         @"non-linear SDR, Lite Ultra Performance, coarser grids up to /5, and up to 5K.";
+                         @"non-linear SDR, Lite Ultra Performance, coarser grids up to /5, and up to 5K.",
+                         @"Ускоренный Lossy (Beta 3): больше FPS и вдвое меньше памяти на историю кадров. "
+                         @"Работает с любым масштабом, SDR и разрешением до 5K.");
     const bool showBeta = lossyProfile && !pinned;
     const bool showBetaControls = showBeta && reducedGrid;
     const bool showNewLook = profile == 7 && g_has_lite_lossy && !pinned && !reducedGrid;
@@ -1140,13 +1149,14 @@ static NSStackView *column(CGFloat spacing) {
     self.lossyGrid.hidden = g_managed || !showBeta;
     self.lossyGrid.enabled = !g_managed && showBeta && gridPin < 0;
     self.lossyGrid.state = reducedGrid ? NSControlStateValueOn : NSControlStateValueOff;
-    self.lossyGrid.toolTip = gridPin < 0 ? betaTip : [NSString stringWithFormat:@"Set by FSR4_LOSSY_GRID=%d. %@", gridPin, betaTip];
+    self.lossyGrid.toolTip = gridPin < 0 ? betaTip : [NSString stringWithFormat:tr(@"Set by FSR4_LOSSY_GRID=%d. %@", @"Задано в FSR4_LOSSY_GRID=%d. %@"), gridPin, betaTip];
 
     self.newLook.hidden = !showNewLook;
     self.newLook.state = showNewLook && newLook ? NSControlStateValueOn : NSControlStateValueOff;
     self.newLook.enabled = showNewLook && lookPin < 0;
-    self.newLook.toolTip = lookPin >= 0 ? [NSString stringWithFormat:@"Set by FSR4_NEW_LOOK=%d.", lookPin]
-        : @"Default for Lite Lossy: keeps thin lines, wires, and small particles sharper.";
+    self.newLook.toolTip = lookPin >= 0 ? [NSString stringWithFormat:tr(@"Set by FSR4_NEW_LOOK=%d.", @"Задано в FSR4_NEW_LOOK=%d."), lookPin]
+        : tr(@"Default for Lite Lossy: keeps thin lines, wires, and small particles sharper.",
+             @"Включено по умолчанию для Lite Lossy: тонкие линии, провода и мелкие частицы остаются чётче.");
 
     self.fastHistory.hidden = !showBetaControls;
     self.fastHistory.state = grid.fastHistory ? NSControlStateValueOn : NSControlStateValueOff;
