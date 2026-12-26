@@ -1,5 +1,42 @@
 # Releases
 
+## v5.3 (2026-12-26)
+
+[Release notes](docs/releases/v5.3.md)
+
+- Update FSR4Mac from inside the app. It checks the latest GitHub release at launch
+  and once a day, accepts only releases signed with the project's key and
+  replaces itself in one step.
+- Mark CrossOver bottles that still run files from another FSR4Mac version.
+- Redesign FSR4Mac as a compact launcher with **Steam**, **Mac** and **CrossOver**
+  tabs. Download, plugin and bottle setup sit next to the games that need them.
+  The upscaler and frame generation controls stay at the bottom of the window.
+- Redesign FSR4 Panel. It opens compact with FPS, upscaler, frame generation and
+  sharpness; **All settings** reveals the rest. The panel is available in Russian.
+- Add **MetalFX V4** and **MetalFX BBR** to the panel of source installs, and
+  support both in games that use Metal 4. The panel says when a variant is still
+  starting or does not work in the current game.
+- MetalFX BBR no longer freezes classic Metal games under Rosetta for about four
+  seconds. It starts in the background while system MetalFX keeps running.
+- Replace the panel's quality slider with a list. **Exact** is now called **Full**.
+  The old FSR 4.0.2 model left the list, but `FSR4_PROFILE=fsr4` still selects it.
+- Remove the FSR4Mac menu bar icon. The app stays in the Dock, and its window
+  shows the active games.
+- ANR 3x: give every frame an absolute display time instead of a minimum gap
+  after the previous one. Synthetic tests show 13-27% less uneven motion at low
+  frame rates and about the same near the refresh rate, without losing FPS. Latency
+  grows by 5-12 ms in some cases.
+  [Measurements](docs/ANR_RESEARCH.md#anr-3x-display-times).
+- One NaN or infinite input pixel no longer spoils the whole frame when a game
+  uses auto exposure, in FSR 4.1.1 and 4.1.2. Valid frames stay byte-identical.
+  Thanks to testamanesca for the guards.
+- ANR accepts interpolation outputs that only allow rendering. It used to refuse
+  them with `FG texture shader usage flags unavailable`.
+- List non-Steam games that use NotProton, launch them and show their activity.
+  Thanks to @ANKITRA-J for the shortcut parser.
+- Write ANR counters for Mac and NotProton games to
+  `~/Library/Caches/fsr4-native-macos/anr-status`, one file per game (#27).
+
 ## v5.2 (2026-12-23)
 
 [Release notes](docs/releases/v5.2.md)

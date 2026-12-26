@@ -46,8 +46,8 @@ once per checkout. Keep generated data under the ignored `build/` folder.
 
 ```sh
 python3 tools/fsr412/import_model.py --dll /path/to/amdvkffx64.dll --with-shaders
-GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.2
-python3 tools/installer/release.py v5.2 --check-repo OWNER/REPO
+GH_REPO=OWNER/REPO make release INSTALLER_VERSION=v5.3
+python3 tools/installer/release.py v5.3 --check-repo OWNER/REPO
 (cd dist/release && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -82,10 +82,33 @@ The version is an example. The release target runs the installer tests and
 builds from the current commit. It validates the extracted app signature,
 universal libraries, manifests, Mac override modes, iOS linking and resource
 copy, compares the CrossOver ZIP with the embedded payload and verifies the
-DMG. It writes `FSR4-Installer-v5.2.dmg`, `FSR4-Mac-v5.2.zip`,
-`fsr4-mac-v5.2-crossover.zip` and `SHA256SUMS` under `dist/release/`.
+DMG. It writes `FSR4-Installer-v5.3.dmg`, `FSR4-Mac-v5.3.zip`,
+`fsr4-mac-v5.3-crossover.zip`, `SHA256SUMS` and the signed update feed
+`FSR4Mac-update.json` under `dist/release/`.
 The app in the DMG and Mac ZIP includes the iOS SDK. ANR assets are imported
 separately. Signing is ad hoc. The command does not notarize, tag or publish.
+
+### Update feed
+
+Installed copies read `FSR4Mac-update.json` from the latest GitHub release. Upload
+it together with the archives and tag the release `crossover-vX.Y`, because the
+feed links to that tag. While the latest release has no such file, installed
+copies find no updates. They never see prereleases.
+
+The feed contains the version, size and SHA-256 of the Mac ZIP and an Ed25519
+signature. The app verifies the signature with the public key from
+`tools/installer/update.json`, then checks the archive, bundle ID, version and code
+signature before it swaps the two copies in one step. It never installs an
+older version.
+
+The private key is in the maintainer's login keychain as
+`org.fsr4mac.update-signing`. `python3 tools/installer/updates.py check-key` tells
+whether this Mac has it. Keep a backup: without the key nobody can publish
+updates, and users would have to download the next version by hand. Never commit it.
+
+Forks and development builds have no feed and never check for updates. To give
+a fork its own updates, delete the original settings and run
+`python3 tools/installer/updates.py create-key --repository OWNER/REPO`.
 
 ## Release checks
 
@@ -161,12 +184,10 @@ time when available. A paused game can retain its last measurements for
 one minute. For Steam games, the manager remembers setup when the library
 loads, even before the first upscale.
 
-The menu bar icon shows the most active host’s indicator. Solid green
-takes priority over a green ring, then yellow. The indicator disappears when
-all hosts exit.
-Hover over the icon for per-host details.
+FSR4Mac stays in the Dock after its window closes. Click the Dock icon to open
+the window again.
 
-The active row and menu bar tooltip show the logical input and output resolutions
+The active row shows the logical input and output resolutions
 and the rate of successful upscales for the most recently used scaler. FPS is
 measured over the trailing second after a half-second warmup. It excludes
 generated frames and counts encodes, so it can differ from presentation FPS.
@@ -223,8 +244,9 @@ A game with a different descriptor may get another implementation. Experimental
 V3, V4 and BBR depend on private implementation details. The helper checks the
 initializer and encode signatures and attempts creation. BBR also requires a
 successful Metal tensor allocation. The game repeats those checks on its own
-device. A failed initialization uses the system factory. Metal 4 compiler-based
-creation always stays with the system for these variants. Successful probing
+device. A failed initialization uses the system factory. A Metal 4 scaler gets the
+matching Metal 4 implementation when macOS has one. The helper checks only the
+classic API. Successful probing
 cannot guarantee rendering on every game or OS version.
 
 The performance rating uses Apple M5 patterned-motion GPU medians at 1080p. The FSR figures
