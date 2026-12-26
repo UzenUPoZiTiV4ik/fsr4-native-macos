@@ -13,6 +13,8 @@ struct Bottle: Identifiable, Hashable, Sendable {
     let profile: String?
     let panel: Bool
     var globalMode = false
+    /// The patched D3DMetal binary this bottle loads.
+    var framework: String? = nil
 
     var id: String { conf.path }
 }
@@ -104,7 +106,8 @@ enum Bottles {
             installed: values["D3DMETAL_FRAMEWORK_PATH"] != nil || values["FSR4_FRAMEWORK"] != nil,
             root: values["FSR4_ROOT"],
             profile: values["FSR4_PROFILE"],
-            panel: values["FSR4_PANEL"] == "1", globalMode: values["FSR4_GLOBAL_MODE"] == "1")
+            panel: values["FSR4_PANEL"] == "1", globalMode: values["FSR4_GLOBAL_MODE"] == "1",
+            framework: values["FSR4_FRAMEWORK"] ?? values["D3DMETAL_FRAMEWORK_PATH"])
     }
 
     static func list(in directory: URL? = nil, apps: [URL]? = nil) -> [Bottle] {

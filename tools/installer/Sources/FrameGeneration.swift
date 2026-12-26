@@ -44,9 +44,7 @@ struct FrameGenerationPicker: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if installed { picker.disabled(busy) }
-        }
+        picker.disabled(busy)
         .onAppear { refresh() }
         .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("org.fsr4mac.settingsChanged"))) { _ in
             refresh()
@@ -56,23 +54,12 @@ struct FrameGenerationPicker: View {
     }
 
     private var picker: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Frame Generation").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-            Button { expanded.toggle() } label: {
-                HStack {
-                    mode.title.lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption.bold())
-                }
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Frame Generation")
-            .accessibilityValue(mode.title)
+        // Without the ANR files there is nothing to choose yet, so the same button installs them.
+        ModeButton(caption: Text("Frame Generation"), value: installed ? mode.title : Text("Set Up ANR…"),
+                   opensMenu: installed) {
+            if installed { expanded.toggle() } else { showSetup = true }
         }
-        .frame(width: 212, alignment: .leading)
-        .popover(isPresented: $expanded, arrowEdge: .bottom) {
+        .popover(isPresented: $expanded, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach([FrameMode.metalfx, .anr, .anr3x], id: \.self) { option in
                     Button {
@@ -127,7 +114,7 @@ struct FrameGenerationPicker: View {
                 Button("Done") { showSetup = false }.keyboardShortcut(.defaultAction)
             }.disabled(importing)
         }
-        .padding(24).frame(width: 500).fixedSize(horizontal: false, vertical: true)
+        .padding(20).frame(width: 440).fixedSize(horizontal: false, vertical: true)
         .interactiveDismissDisabled(importing)
     }
 

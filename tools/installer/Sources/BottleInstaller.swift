@@ -254,6 +254,27 @@ struct BottleInstaller {
         try changes.replaceFrameworkFile(binary.deletingLastPathComponent().appendingPathComponent(hook), with: nil)
     }
 
+    /// Whether the bottle still runs files from another version of this app.
+    func isOutdated(_ bottle: Bottle) -> Bool {
+        guard bottle.installed, let framework = bottle.framework else { return false }
+        let installedHook = URL(fileURLWithPath: framework).deletingLastPathComponent().appendingPathComponent(hook)
+        let bundledHook = runtime.appendingPathComponent(hook).resolvingSymlinksInPath()
+        let panel = "FSR4 Panel.app/Contents/MacOS/FSR4 Panel"
+        // Shader packs take 80 MB, so compare only their names and sizes.
+        return !fm.contentsEqual(atPath: installedHook.path, andPath: bundledHook.path) ||
+            !fm.contentsEqual(atPath: dist.appendingPathComponent(panel).path, andPath: tools.appendingPathComponent(panel).path) ||
+            fileSizes(in: assets.appendingPathComponent("build")) != fileSizes(in: runtime.appendingPathComponent("build"))
+    }
+
+    private func fileSizes(in folder: URL) -> [String: Int] {
+        guard let files = fm.enumerator(atPath: folder.path) else { return [:] }
+        var sizes: [String: Int] = [:]
+        for case let name as String in files where files.fileAttributes?[.type] as? FileAttributeType == .typeRegular {
+            sizes[name] = files.fileAttributes?[.size] as? Int
+        }
+        return sizes
+    }
+
     enum Operation: Sendable {
         case install(app: URL, panel: Bool)
         case restore

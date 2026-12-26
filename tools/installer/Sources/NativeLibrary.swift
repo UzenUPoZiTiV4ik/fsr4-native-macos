@@ -180,6 +180,25 @@ final class NativeLibrary {
     }
 }
 
+/// Launcher tabs. NotProton games start through Steam, so they share its tab.
+enum LauncherSection: String, CaseIterable, Sendable {
+    case steam, mac, crossover
+
+    var title: String {
+        switch self {
+        case .steam: "Steam"
+        case .mac: "Mac"
+        case .crossover: "CrossOver"
+        }
+    }
+
+    /// The saved tab, or the first one that has something to show.
+    static func initial(saved: String, items: [LibraryItem]) -> Self {
+        if let section = Self(rawValue: saved) { return section }
+        return allCases.first { section in items.contains { $0.section == section } } ?? .steam
+    }
+}
+
 enum LibraryItem: Identifiable {
     case mac(NativeGame)
     case notProton(NotProtonGame)
@@ -198,6 +217,14 @@ enum LibraryItem: Identifiable {
         case .mac(let game): game.name
         case .notProton(let game): game.name
         case .bottle(let bottle): bottle.name
+        }
+    }
+
+    var section: LauncherSection {
+        switch self {
+        case .mac(let game): game.steamID == nil ? .mac : .steam
+        case .notProton: .steam
+        case .bottle: .crossover
         }
     }
 

@@ -5,9 +5,12 @@ struct NotProtonGame: Identifiable, Sendable, Equatable {
     let name: String
     let installation: URL
     var dlssDetected = false
+    var isShortcut = false
     var launchURL: URL? {
         guard let number = UInt32(id), number > 0 else { return nil }
-        return URL(string: "steam://rungameid/\(number)")
+        // Steam maps tools by a 32-bit AppID, but launches shortcuts by a 64-bit game ID.
+        let gameID = isShortcut ? (UInt64(number) << 32) | 0x0200_0000 : UInt64(number)
+        return URL(string: "steam://rungameid/\(gameID)")
     }
 }
 

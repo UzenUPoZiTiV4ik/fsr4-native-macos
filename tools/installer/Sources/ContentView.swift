@@ -8,7 +8,9 @@ struct ContentView: View {
     @Bindable var overrides: MFXSwitchController
     @Binding var showANRSetup: Bool
     let plugin: NotProtonController
+    let updater: AppUpdater
     private var library: NativeLibrary { plugin.library }
+    @AppStorage("launcherSection") private var savedSection = ""
     @State private var setup: LibraryItem?
     @State private var launchGuide: NotProtonGame?
     @State private var confirmRunning: Bottle?
@@ -22,45 +24,27 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if library.mode.profile != nil && !Chip.hasNeuralAccelerators {
-                Label {
-                    Text("FSR 4 may run slowly on this Mac without GPU tensor acceleration. Try “Use system default” for better performance.")
-                        .font(.callout).fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(Color.orange.opacity(0.1))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                notices
+                ForEach(activity.hosts) { ActivityRow(host: $0, titles: activity.titles) }
+                setupRows
+                ForEach(sectionItems) { libraryRow($0) }
+                notProtonOffer
+                if sectionItems.isEmpty { emptyMessage } else { graphicsHint }
             }
-            Divider()
-            Form {
-                HookActivitySection(activity: activity)
-                librarySection
-                if overrides.canMakeDefault {
-                    Section("MFXSwitch") {
-                        HStack(spacing: 12) {
-                            Text("Make FSR4Mac your default MFXSwitch provider?")
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                            Button("Make Default") { overrides.makeDefault() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                    }
-                } else if overrides.conflict {
-                    Section("MFXSwitch") {
-                        Text("Another entry uses the FSR4Mac provider ID. Check the registration in Finder.")
-                        Button("Show in Finder") { overrides.reveal() }
-                    }
-                } else if overrides.current == .blocked {
-                    Text("The default path is occupied by a file or folder. It will be left alone.")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { modeBar }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Section", selection: Binding(get: { section }, set: { savedSection = $0.rawValue })) {
+                    ForEach(LauncherSection.allCases, id: \.self) { Text(verbatim: $0.title).tag($0) }
                 }
-                if let failure = overrides.failure { Text(failure).foregroundStyle(.red) }
-                NotProtonSection(plugin: plugin)
+                .pickerStyle(.segmented).labelsHidden()
             }
-            .formStyle(.grouped)
+            ToolbarItem(placement: .primaryAction) { libraryMenu }
         }
         .alert("Make FSR4Mac your default MFXSwitch provider?", isPresented: Binding(get: { overrides.pending != nil }, set: { if !$0 { overrides.pending = nil } }), presenting: overrides.pending) { path in
             Button("Make Default") { overrides.makeDefault(replacing: path) }
@@ -91,142 +75,248 @@ struct ContentView: View {
         .task { plugin.refresh(); library.refresh(); model.refresh(); await library.probeModes() }
     }
 
-    // MARK: Header
-
-    private var header: some View {
-        HStack(spacing: 14) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 56, height: 56)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("FSR4Mac")
-                    .font(.title2.bold())
-                Text("AMD FSR 4 upscaling on Apple Silicon")
-                    .foregroundStyle(.secondary)
-                Text(chipLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 6) {
-                modePicker
-                FrameGenerationPicker(overrides: overrides, showSetup: $showANRSetup, busy: model.busy || plugin.busy)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-    }
-
-    private var modePicker: some View {
-        UpscalerPicker(library: library) { mode in
-            overrides.perform {
-                try overrides.provider.setMode(mode)
-                library.mode = mode
-                library.notice = nil
-            }
-        }
-        .disabled(model.busy || plugin.busy)
-    }
-
-    private var chipLine: String {
-        let version = model.payload?.version ?? "—"
-        let backend = Chip.hasNeuralAccelerators
-            ? String(localized: "native INT8 on the neural accelerators")
-            : String(localized: "half-matrix INT8 backend")
-        return "\(version) · \(Chip.name) · \(backend)"
-    }
-
-    // MARK: Games and bottles
+    // MARK: Sections
 
     private var items: [LibraryItem] {
         LibraryItem.sorted(games: library.visible, steam: library.visibleNotProtonGames, bottles: model.bottles)
     }
 
-    private var librarySection: some View {
-        Section {
+    private var section: LauncherSection { .initial(saved: savedSection, items: items) }
+    private var sectionItems: [LibraryItem] { items.filter { $0.section == section } }
+    private var busy: Bool { model.busy || plugin.busy || library.scanning }
+
+    /// Things that need attention. Nothing is shown when all is well.
+    @ViewBuilder private var notices: some View {
+        updateNotice
+        if library.mode.profile != nil && !Chip.hasNeuralAccelerators {
+            notice(Text("FSR 4 may run slowly on this Mac without GPU tensor acceleration. Try “Use system default” for better performance."), warning: true)
+        }
+        if let banner = model.banner { BannerView(banner: banner) { model.banner = nil } }
+        if let message = library.notice { notice(Text(message)) }
+        if let error = plugin.error ?? overrides.failure { notice(Text(error), warning: true) }
+        if overrides.conflict {
+            notice(Text("Another entry uses the FSR4Mac provider ID. Check the registration in Finder."), warning: true)
+            Button("Show in Finder") { overrides.reveal() }.padding(.leading, 10)
+        } else if overrides.current == .blocked {
+            notice(Text("The default path is occupied by a file or folder. It will be left alone."), warning: true)
+        }
+    }
+
+    @ViewBuilder private var updateNotice: some View {
+        switch updater.state {
+        case .idle: EmptyView()
+        case .checking: notice(Text("Checking for updates…"))
+        case .upToDate: notice(Text("You have the latest version of FSR4Mac."))
+        case .available(let release):
+            updateRow(release) {
+                // A running game loads its files from this app.
+                if activity.hosts.isEmpty { Link("What’s new", destination: release.notes).foregroundStyle(Color.accentColor) }
+                else { Text("Quit the game to update") }
+            } actions: {
+                Button("Update") { Task { await updater.install(release) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || !activity.hosts.isEmpty)
+            }
+        case .downloading(let release, let fraction):
+            updateRow(release) {
+                if fraction < 1 { Text("Downloading…") } else { Text("Installing…") }
+            } actions: {
+                ProgressView(value: fraction).frame(width: 90)
+            }
+        case .failed(let error):
+            notice(Text(error.localizedDescription), warning: true)
             HStack {
-                Menu {
-                    Button("Add Game…") { library.choose() }
-                    Button("Add Game Folder…") { library.chooseFolder() }
-                    if !library.folders.isEmpty {
-                        Menu("Stop Scanning Folder") {
-                            ForEach(library.folders, id: \.self) { path in
-                                Button(path) { library.forgetFolder(path) }
-                            }
-                        }
+                Button("Try Again") { Task { await updater.check(quietly: false) } }
+                Link("Download", destination: AppUpdater.downloads).buttonStyle(.bordered)
+                if error == .denied { Button("Open App Management") { openAppManagement() } }
+            }
+            .controlSize(.small).padding(.leading, 32)
+        }
+    }
+
+    private func updateRow<Detail: View, Actions: View>(_ release: AppRelease, @ViewBuilder detail: () -> Detail,
+                                                       @ViewBuilder actions: () -> Actions) -> some View {
+        LauncherRow(title: "FSR4Mac \(release.version)") {
+            Image(nsImage: NSApp.applicationIconImage).resizable()
+        } detail: { detail() } actions: { actions() }
+    }
+
+    private func notice(_ message: Text, warning: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if warning { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+            message.font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+    }
+
+    private var libraryMenu: some View {
+        Menu {
+            Button("Add Game…") { library.choose() }
+            Button("Add Game Folder…") { library.chooseFolder() }
+            if !library.folders.isEmpty {
+                Menu("Stop Scanning Folder") {
+                    ForEach(library.folders, id: \.self) { path in
+                        Button(path) { library.forgetFolder(path) }
                     }
-                    Divider()
-                    Button("Choose bottle folder…") {
-                        if let bottle = model.chooseBottle() { openSetup(.bottle(bottle)) }
-                    }
-                    if model.hasMultipleApps {
-                        Button("Choose CrossOver…") { model.chooseCrossOver() }
-                    }
-                } label: { Label("Add", systemImage: "plus") }
-                .menuIndicator(.hidden)
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                Button { library.refresh(); model.refresh() } label: {
-                    Label("Refresh List", systemImage: "arrow.clockwise")
                 }
-                if library.scanning || model.checking { ProgressView().controlSize(.small) }
-                Spacer()
-                Picker("Filter", selection: Bindable(library).showAll) {
-                    Text("Supported Games").tag(false)
-                    Text("All").tag(true)
+            }
+            Divider()
+            Button("Choose bottle folder…") {
+                if let bottle = model.chooseBottle() { openSetup(.bottle(bottle)) }
+            }
+            Button("Choose CrossOver…") { model.chooseCrossOver() }
+            Divider()
+            Picker("Filter", selection: Bindable(library).showAll) {
+                Text("Supported Games").tag(false)
+                Text("All").tag(true)
+            }
+            .pickerStyle(.inline).labelsHidden()
+            Button("Refresh List") { library.refresh(); model.refresh(); plugin.refresh() }
+        } label: { Label("Add", systemImage: "plus") }
+        .menuIndicator(.hidden)
+        .disabled(busy)
+    }
+
+    /// What this tab cannot work without, each with one button.
+    @ViewBuilder private var setupRows: some View {
+        switch section {
+        case .steam:
+            if !plugin.steamInstalled {
+                setupRow("Steam", detail: Text("Library for Mac and Windows games")) {
+                    Link("Download", destination: URL(string: "https://store.steampowered.com/about/")!)
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .fixedSize()
             }
-            .disabled(model.busy || library.scanning)
-            if let banner = model.banner {
-                BannerView(banner: banner) { model.banner = nil }
+            if plugin.supported && plugin.state != .installed {
+                setupRow(String(localized: "FSR 4 plugin"), detail: pluginDetail) {
+                    if plugin.busy { ProgressView().controlSize(.small) }
+                    Button(plugin.state == .repair ? "Update Plugin" : "Install") { plugin.change() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || !library.launch.ready || plugin.state == .conflict)
+                }
             }
-            if let message = library.notice {
-                Text(message).foregroundStyle(.secondary)
+        case .crossover where model.crossover == nil && !model.checking:
+            setupRow("CrossOver", detail: Text("Runs Windows games without Steam")) {
+                Button("Choose…") { model.chooseCrossOver() }
+                Link("Download", destination: SystemCheck.crossoverSite)
             }
-            if items.isEmpty && !library.scanning && !model.checking {
-                Text("No matches. Add a game or bottle, or show all candidates.")
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(items) { item in
-                libraryRow(item)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 4, bottom: 2, trailing: 4))
-            }
-        } header: {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Games and bottles")
-                Text("In the game’s graphics settings, select **MetalFX Temporal** for native Mac games or **DLSS Super Resolution** for Windows games. Your compatibility tool must translate DLSS to MetalFX.")
-                    .font(.callout).fontWeight(.regular).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        case .mac, .crossover:
+            EmptyView()
+        }
+    }
+
+    // Mac games in Steam work without NotProton, so it comes after them.
+    @ViewBuilder private var notProtonOffer: some View {
+        if section == .steam && !plugin.supported {
+            setupRow("NotProton", detail: Text("Runs Windows games from Steam")) {
+                Link("Download", destination: NotProtonSection.downloads)
             }
         }
     }
 
-    private func libraryRow(_ item: LibraryItem) -> some View {
-        HStack(spacing: 12) {
-            itemLabel(item)
-                .help(item.id)
-            primaryAction(item)
-                .disabled(model.busy || library.scanning || plugin.busy)
+    private var pluginDetail: Text {
+        switch plugin.state {
+        case .conflict: Text("Existing plugin files are unmanaged. No files were changed.")
+        case .repair: Text("FSR 4 plugin needs an update")
+        case .absent, .installed: Text("Adds FSR 4 to NotProton games")
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
+    }
+
+    private func setupRow<Actions: View>(_ title: String, detail: Text, @ViewBuilder actions: () -> Actions) -> some View {
+        LauncherRow(title: title) {
+            RowTile { Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold)) }
+        } detail: { detail } actions: {
+            actions().buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder private var emptyMessage: some View {
+        if library.scanning || model.checking {
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.top, 60)
+        } else {
+            switch section {
+            case .steam where plugin.steamInstalled:
+                message(Text("No supported games in Steam. Choose All in the + menu to see the rest."))
+            case .mac:
+                VStack(spacing: 12) {
+                    message(Text("No Mac games with MetalFX found."))
+                    Button("Add Game…") { library.choose() }
+                }
+            case .crossover where model.crossover != nil:
+                message(Text("No bottles yet. Create one in CrossOver."))
+            case .steam, .crossover:
+                EmptyView()
+            }
+        }
+    }
+
+    private func message(_ text: Text) -> some View {
+        text.foregroundStyle(.secondary).multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity).padding(.horizontal, 40).padding(.top, 60)
+    }
+
+    // Upscaling starts only after this choice, so the reminder stays next to the games.
+    private var graphicsHint: some View {
+        Group {
+            switch section {
+            case .steam: Text("In the game’s graphics settings, select **MetalFX Temporal** (Mac) or **DLSS Super Resolution** (Windows).")
+            case .mac: Text("In the game’s graphics settings, select **MetalFX Temporal**.")
+            case .crossover: Text("In the game’s graphics settings, select **DLSS Super Resolution**.")
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 10).padding(.top, 8)
+    }
+
+    // MARK: Modes
+
+    private var modeBar: some View {
+        HStack(spacing: 0) {
+            UpscalerPicker(library: library) { mode in
+                overrides.perform {
+                    try overrides.provider.setMode(mode)
+                    library.mode = mode
+                    library.notice = nil
+                }
+            }
+            .disabled(model.busy || plugin.busy)
+            Divider().frame(height: 26)
+            FrameGenerationPicker(overrides: overrides, showSetup: $showANRSetup, busy: model.busy || plugin.busy)
+        }
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .padding(10)
+    }
+
+    // MARK: Rows
+
+    private func libraryRow(_ item: LibraryItem) -> some View {
+        LauncherRow(title: item.name) { itemIcon(item) } detail: { itemDetail(item) } actions: {
+            primaryAction(item).disabled(busy)
+        }
+        .help(item.id)
         .accessibilityElement(children: .contain)
         .contextMenu {
             if case .mac(let game) = item, game.steamID != nil, !game.signing.unsupported, library.launch.ready {
-                Button("Steam Launch Options…") { openSetup(item) }
-                    .disabled(model.busy || library.scanning || plugin.busy)
+                Button("Steam Launch Options…") { openSetup(item) }.disabled(busy)
             } else if case .notProton = item {
-                Button("Steam Compatibility Settings…") { openSetup(item) }
-                    .disabled(model.busy || library.scanning || plugin.busy)
+                Button("Steam Compatibility Settings…") { openSetup(item) }.disabled(busy)
             }
         }
     }
 
-    private var fieldSeparator: some View {
-        Text(verbatim: "·").accessibilityHidden(true)
+    @ViewBuilder private func itemIcon(_ item: LibraryItem) -> some View {
+        switch item {
+        case .mac(let game):
+            Image(nsImage: NSWorkspace.shared.icon(forFile: game.id)).resizable()
+        case .notProton(let game):
+            RowTile { Text(verbatim: String(game.name.prefix(1)).uppercased()).font(.system(size: 16, weight: .semibold)) }
+        case .bottle:
+            if let app = model.crossover {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable()
+            } else {
+                RowTile { Image(systemName: "shippingbox") }
+            }
+        }
     }
 
     private func warningField(_ title: LocalizedStringKey) -> some View {
@@ -236,49 +326,25 @@ struct ContentView: View {
         }
     }
 
-    private func itemLabel(_ item: LibraryItem) -> some View {
-        HStack(spacing: 12) {
-            switch item {
-            case .mac(let game):
-                Image(nsImage: NSWorkspace.shared.icon(forFile: game.id))
-                    .resizable().frame(width: 36, height: 36)
-            case .notProton:
-                Image(systemName: "gamecontroller.fill").font(.title2).frame(width: 36)
-            case .bottle:
-                Image(systemName: "shippingbox.fill").font(.title2).frame(width: 36)
+    @ViewBuilder private func itemDetail(_ item: LibraryItem) -> some View {
+        switch item {
+        case .mac(let game):
+            switch game.signing {
+            case .blocked(let hardened, _): warningField(hardened ? "Hardened Runtime" : "Library Validation")
+            case .unknown: Text("Signing unknown")
+            case .ordinary, .hardenedWithExceptions:
+                if !game.temporal { Text("MetalFX Temporal unconfirmed") }
+                else if game.steamID != nil { Text("Mac") }
+                else { Text("MetalFX Temporal detected") }
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.name).fontWeight(.medium).lineLimit(1)
-                HStack(spacing: 6) {
-                    switch item {
-                    case .mac(let game):
-                        Text(game.steamID == nil ? "Mac" : "Mac · Steam")
-                        fieldSeparator
-                        Text(game.temporal ? "MetalFX Temporal detected" : "MetalFX Temporal unconfirmed")
-                        if game.signing.unsupported || game.signing == .unknown {
-                            fieldSeparator
-                            switch game.signing {
-                            case .blocked(let hardened, _):
-                                warningField(hardened ? "Hardened Runtime" : "Library Validation")
-                            case .unknown: Text("Signing unknown")
-                            case .ordinary, .hardenedWithExceptions: EmptyView()
-                            }
-                        }
-                    case .notProton(let game):
-                        Text("NotProton · Steam")
-                        fieldSeparator
-                        if game.dlssDetected { Text("DLSS detected") }
-                        else { warningField("No upscaler detected") }
-                    case .bottle(let bottle):
-                        Text("CrossOver bottle")
-                        fieldSeparator
-                        Text(status(of: bottle))
-                            .foregroundStyle(bottle.installed ? (model.ownsInstall(bottle) ? Color.green : .orange) : .secondary)
-                    }
-                }
-                .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
+        case .notProton(let game):
+            if game.dlssDetected { Text("Windows · NotProton") }
+            else { warningField("No upscaler detected") }
+        case .bottle(let bottle):
+            if !bottle.installed { Text("FSR 4 not installed") }
+            else if !model.ownsInstall(bottle) { warningField("Installed from another folder") }
+            else if model.outdated.contains(bottle.id) { warningField("FSR 4 needs an update") }
+            else { Text("FSR 4 installed") }
         }
     }
 
@@ -287,28 +353,38 @@ struct ContentView: View {
         switch item.action(runtimeReady: library.launch.ready, supportsPlugins: plugin.supported,
                            plugin: plugin.state, steamConfirmed: library.confirmedGames.contains(item.id)) {
         case .setup:
-            Button("Setup") {
+            Button(needsUpdate(item) ? "Update" : "Setup") {
                 if case .notProton(let game) = item, plugin.supported, plugin.state == .installed {
                     plugin.error = nil
                     launchGuide = game
                 } else { openSetup(item) }
             }.buttonStyle(.bordered)
+            // CrossOver starts the games of a bottle, so offer the way there.
+            if case .bottle(let bottle) = item, bottle.installed, let app = model.crossover {
+                Button("Open") { NSWorkspace.shared.open(app) }.buttonStyle(.borderedProminent)
+            }
         case .install:
             Button("Install") { openSetup(item) }.buttonStyle(.borderedProminent)
         case .launch:
-            Button("Launch") {
-                switch item {
-                case .mac(let game):
-                    if game.steamID != nil { library.playInSteam(game) }
-                    else { library.play(game) }
-                case .notProton(let game):
-                    if !plugin.play(game) && (!plugin.supported || plugin.state != .installed) {
-                        openSetup(item)
-                    }
-                case .bottle: break
-                }
+            Button("Launch") { launch(item) }.buttonStyle(.borderedProminent)
+        }
+    }
+
+    private func needsUpdate(_ item: LibraryItem) -> Bool {
+        guard case .bottle(let bottle) = item else { return false }
+        return model.outdated.contains(bottle.id)
+    }
+
+    private func launch(_ item: LibraryItem) {
+        switch item {
+        case .mac(let game):
+            if game.steamID != nil { library.playInSteam(game) }
+            else { library.play(game) }
+        case .notProton(let game):
+            if !plugin.play(game) && (!plugin.supported || plugin.state != .installed) {
+                openSetup(item)
             }
-            .buttonStyle(.borderedProminent)
+        case .bottle: break
         }
     }
 
@@ -351,6 +427,7 @@ struct ContentView: View {
                         if let banner = model.banner { BannerView(banner: banner) { model.banner = nil } }
                         if !model.requirements.isEmpty && !model.requirementsMet { requirementsSection }
                         Section {
+                            Text(status(of: bottle)).fixedSize(horizontal: false, vertical: true)
                             if let detail = model.frameworkDetail {
                                 Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                             }
@@ -382,7 +459,7 @@ struct ContentView: View {
                 }
             }.padding()
         }
-        .frame(width: 560, height: setupHeight(item))
+        .frame(width: 440, height: setupHeight(item))
         .interactiveDismissDisabled(model.busy || plugin.busy)
         .alert("A CrossOver bottle is running", isPresented: Binding(get: { confirmRunning != nil }, set: { if !$0 { confirmRunning = nil } }), presenting: confirmRunning) { bottle in
             Button("Install Anyway") {
@@ -556,8 +633,6 @@ struct ContentView: View {
                 .disabled(!FileManager.default.fileExists(atPath: model.logURL.path))
             Button("Show Files") { model.revealFolder() }
                 .disabled(!FileManager.default.fileExists(atPath: model.root.path))
-            Spacer()
-            Link("Guide", destination: Self.guideURL)
         }
         .controlSize(.small)
     }
@@ -571,6 +646,10 @@ private struct StatusIcon: View {
             .foregroundStyle(ok ? .green : .orange)
             .accessibilityLabel(ok ? Text("Ready") : Text("Needs attention"))
     }
+}
+
+@MainActor private func openAppManagement() {
+    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!)
 }
 
 private struct BannerView: View {
@@ -591,9 +670,7 @@ private struct BannerView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                 if banner.showAppManagement {
-                    Button("Open App Management") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!)
-                    }
+                    Button("Open App Management") { openAppManagement() }
                     .padding(.top, 5)
                 }
             }
@@ -626,40 +703,105 @@ private struct BannerView: View {
     }
 }
 
-private struct HookActivitySection: View {
-    let activity: ActivityMonitor
+/// A game that is running with FSR 4 right now.
+private struct ActivityRow: View {
+    let host: HookActivity
+    let titles: [String: String]
 
     var body: some View {
-        Section {
-            ForEach(activity.hosts) { host in
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Group {
-                        switch host.indicator {
-                        case .active: Circle().fill(Color.green)
-                        case .recent: Circle().strokeBorder(Color.green, lineWidth: 1.5)
-                        case .loaded: Circle().fill(Color.yellow)
-                        }
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Group {
+                switch host.indicator {
+                case .active: Circle().fill(Color.green)
+                case .recent: Circle().strokeBorder(Color.green, lineWidth: 1.5)
+                case .loaded: Circle().fill(Color.yellow)
+                }
+            }
+            .frame(width: 9, height: 9)
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: host.displayName(titles: titles))
+                    .fontWeight(.medium).lineLimit(1).help(host.name)
+                Group {
+                    if host.secondsSinceFrame != nil || host.frameGeneration == nil {
+                        Text(verbatim: host.message)
                     }
-                        .frame(width: 9, height: 9)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: host.displayName(titles: activity.titles))
-                            .fontWeight(.medium).lineLimit(1).help(host.name)
-                        Group {
-                            if host.secondsSinceFrame != nil || host.frameGeneration == nil {
-                                Text(verbatim: host.message)
-                            }
-                            if let fg = host.frameGeneration {
-                                Text(verbatim: fg.message)
-                            }
-                        }
-                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let generation = host.frameGeneration {
+                        Text(verbatim: generation.message)
                     }
                 }
-                .accessibilityElement(children: .combine)
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// One line of the launcher: icon, name, a short note and its buttons.
+private struct LauncherRow<Icon: View, Detail: View, Actions: View>: View {
+    let title: String
+    @ViewBuilder let icon: Icon
+    @ViewBuilder let detail: Detail
+    @ViewBuilder let actions: Actions
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            icon.frame(width: 36, height: 36).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: title).fontWeight(.medium)
+                detail.font(.caption).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            HStack(spacing: 6) { actions }.buttonBorderShape(.capsule).fixedSize()
+        }
+        .padding(.horizontal, 10).frame(minHeight: 54)
+        .background(.primary.opacity(hovered ? 0.05 : 0), in: .rect(cornerRadius: 14))
+        .contentShape(.rect)
+        .onHover { hovered = $0 }
+    }
+}
+
+/// Stands in for an icon where the game or tool has none on this Mac.
+private struct RowTile<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content.foregroundStyle(.secondary)
+            .frame(width: 32, height: 32)
+            .background(.quaternary, in: .rect(cornerRadius: 9))
+    }
+}
+
+/// Half of the bottom bar: a caption and the current choice.
+struct ModeButton: View {
+    let caption: Text
+    let value: Text
+    var opensMenu = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    caption.font(.caption).foregroundStyle(.secondary)
+                    value.fontWeight(.medium)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 0)
+                if opensMenu {
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 50)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(caption)
+        .accessibilityValue(value)
     }
 }
 
@@ -729,7 +871,7 @@ private struct SteamSetup: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24).frame(width: 540).fixedSize(horizontal: false, vertical: true)
+        .padding(20).frame(width: 440).fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -748,7 +890,7 @@ private struct SigningHelp: View {
             keys,
             String(localized: "2. A separate test copy may be possible without source code. If the game requires the publisher’s signature or restricted entitlements you cannot retain, request a compatible build from the publisher."),
             String(localized: "3. If authorized, prepare a separately signed test copy. Keep Hardened Runtime enabled and limit any exceptions to those listed above. These exceptions allow external code to load."),
-            String(localized: "4. Verify the copy’s signature and entitlements. Choose Add → Add Game… in FSR4Mac, select the copy, then launch it. Enable MetalFX Temporal in the game and check the log for an FSR 4 frame.")
+            String(localized: "4. Verify the copy’s signature and entitlements. Choose + → Add Game… in FSR4Mac, select the copy, then launch it. Enable MetalFX Temporal in the game and check the log for an FSR 4 frame.")
         ].joined(separator: "\n\n")
     }
 
@@ -809,8 +951,8 @@ private struct SigningHelp: View {
             }
         }
         .onExitCommand { dismiss() }
-        .padding(22)
-        .frame(width: 590, height: 540)
+        .padding(20)
+        .frame(width: 440, height: 520)
     }
 }
 
@@ -822,6 +964,11 @@ private struct UpscalerPicker: View {
     @FocusState private var keyboardActive: Bool
 
     private let groups: [[NativeMode]] = [[.lite, .full, .system], [.liteRG, .fullRG], [.v3, .v4, .bbr]]
+
+    private var caption: Text {
+        if available(library.mode) { return Text("Upscaler") }
+        return Text(library.probing ? "Checking GPU…" : "Unavailable · Using system MetalFX")
+    }
 
     private func available(_ mode: NativeMode) -> Bool {
         mode.profile != nil || mode == .system || library.variants.contains(mode)
@@ -886,29 +1033,8 @@ private struct UpscalerPicker: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Upscaler").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-            Button { expanded.toggle() } label: {
-                HStack {
-                    title(library.mode).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption.bold())
-                }
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .accessibilityLabel("Upscaler")
-            .accessibilityValue(title(library.mode))
-            if !available(library.mode) {
-                Text(library.probing ? "Checking GPU…" : "Unavailable · Using system MetalFX")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .frame(width: 212)
-        .popover(isPresented: $expanded, attachmentAnchor: .point(UnitPoint(x: 0.04, y: 1)), arrowEdge: .bottom) {
-            choices
-        }
+        ModeButton(caption: caption, value: title(library.mode)) { expanded.toggle() }
+            .popover(isPresented: $expanded, arrowEdge: .top) { choices }
     }
 
     private var choices: some View {

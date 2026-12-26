@@ -1,4 +1,5 @@
 // Tests for the installer app's non-UI code: make test-installer
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -372,6 +373,77 @@ do {
     check(NativeGames.notProtonGames(steam, scanForDLSS: false).first?.dlssDetected == false, "launch validation skips DLL scan")
     check(versioned.count == 1 && versioned.first?.launchURL?.absoluteString == "steam://rungameid/789",
           "recognize versioned NotProton without matching unrelated tools")
+    func vdfString(_ key: String, _ value: String) -> Data {
+        Data([0x01]) + Data(key.utf8) + Data([0]) + Data(value.utf8) + Data([0])
+    }
+    func vdfInt32(_ key: String, _ value: Int32) -> Data {
+        var le = value.littleEndian
+        return Data([0x02]) + Data(key.utf8) + Data([0]) + withUnsafeBytes(of: &le) { Data($0) }
+    }
+    func vdfMap(_ key: String, _ body: Data) -> Data {
+        Data([0x00]) + Data(key.utf8) + Data([0]) + body + Data([0x08])
+    }
+    let shortcutGame = scratch.appendingPathComponent("Shortcuts/Black Myth - Wukong")
+    let shortcutExe = shortcutGame.appendingPathComponent("b1.exe")
+    let shortcutNamed = scratch.appendingPathComponent("Shortcuts/Named/Custom Game.exe")
+    write("pe", shortcutExe)
+    write("pe", shortcutNamed)
+    write("SR", shortcutGame.appendingPathComponent("Engine/Plugins/DLSS/nvngx_dlss.dll"))
+    let shortcutsFile = scratch.appendingPathComponent("client/userdata/635386469/config/shortcuts.vdf")
+    try FileManager.default.createDirectory(at: shortcutsFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let entry0 = vdfInt32("appid", -761378354) +
+        vdfString("AppName", "") +
+        vdfString("Exe", "\"\(shortcutExe.path)\"") +
+        vdfString("StartDir", shortcutGame.path) +
+        vdfString("LaunchOptions", "%command% -dx12") +
+        vdfMap("tags", vdfString("0", "favorite"))
+    let entry1 = vdfInt32("appid", 100) +
+        vdfString("AppName", "Unmapped Game") +
+        vdfString("Exe", "\"\(shortcutExe.path)\"") +
+        vdfString("StartDir", shortcutGame.path)
+    let entry2 = vdfInt32("appid", -1000) +
+        vdfString("AppName", "Custom Game") +
+        vdfString("Exe", "\"\(shortcutNamed.path)\" -dx12") +
+        vdfString("StartDir", shortcutGame.path)
+    let entryMissing = vdfInt32("appid", -2000) +
+        vdfString("AppName", "Missing Exe") +
+        vdfString("Exe", "\"\(shortcutGame.appendingPathComponent("missing.exe").path)\"") +
+        vdfString("StartDir", shortcutGame.path)
+    let shortcutBlob = vdfMap("shortcuts",
+                              vdfMap("0", entry0) + vdfMap("1", entry1) + vdfMap("2", entry2) + vdfMap("3", entryMissing))
+    try shortcutBlob.write(to: shortcutsFile)
+    let shortcutID = String(UInt32(bitPattern: -761378354))
+    let namedID = String(UInt32(bitPattern: -1000))
+    write(#""CompatToolMapping" { "\#(shortcutID)" { "name" "notproton-26.3" } "\#(namedID)" { "name" "notproton-26.3" } "100" { "name" "other" } }"#, config)
+    let secondAccount = scratch.appendingPathComponent("client/userdata/123/config/shortcuts.vdf")
+    try FileManager.default.createDirectory(at: secondAccount.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try shortcutBlob.write(to: secondAccount)
+    let foundShortcuts = NativeGames.notProtonGames(steam)
+    check(foundShortcuts.map(\.id) == [shortcutID, namedID], "discover non-Steam shortcuts mapped to NotProton: \(foundShortcuts)")
+    check(foundShortcuts.first?.name == "b1" && foundShortcuts.first?.isShortcut == true &&
+          foundShortcuts.first?.dlssDetected == true &&
+          foundShortcuts.first?.launchURL?.absoluteString == "steam://rungameid/\((UInt64(UInt32(bitPattern: -761378354)) << 32) | 0x0200_0000)",
+          "shortcut metadata, DLSS scan, and 64-bit launch URL")
+    check(foundShortcuts.last?.name == "Custom Game" &&
+          foundShortcuts.last?.installation.path == shortcutNamed.deletingLastPathComponent().standardizedFileURL.path &&
+          foundShortcuts.last?.dlssDetected == false,
+          "unquote executable args and ignore an unrelated working directory")
+    check(NativeGames.notProtonGames(steam, scanForDLSS: false).first?.dlssDetected == false,
+          "shortcut launch check skips DLSS scan")
+    try FileManager.default.removeItem(at: secondAccount)
+    try Data([0x00, 0x73, 0x68]).write(to: shortcutsFile)
+    check(NativeGames.notProtonGames(steam).isEmpty, "ignore incomplete shortcut records")
+    write(#""CompatToolMapping" { "789" { "name" "notproton-26.3" } }"#, config)
+    check(NativeGames.notProtonGames(steam).map(\.id) == ["789"], "ignore truncated shortcuts.vdf safely")
+    try FileManager.default.removeItem(at: shortcutsFile)
+
+    write(#""CompatToolMapping" { "0" { "name" "notproton" } "123" { "name" "other" } "789" { "name" "other" } "1178830" { "name" "other" } }"#, config)
+    try shortcutBlob.write(to: shortcutsFile)
+    check(NativeGames.notProtonGames(steam).isEmpty, "a default tool alone does not list hand-added programs")
+    write(#""CompatToolMapping" { "\#(namedID)" { "name" "notproton" } }"#, config)
+    check(NativeGames.notProtonGames(steam, scanForDLSS: false, onlyID: namedID).count == 1 &&
+          NativeGames.notProtonGames(steam, scanForDLSS: false, onlyID: "789").isEmpty, "validate one shortcut at launch")
+    try FileManager.default.removeItem(at: shortcutsFile)
     write(#""CompatToolMapping" { "123" { "name" "notproton" } }"#, config)
     check(NativeGames.compatibilityIDs(steam) == ["123"], "detect per-game tool override after scan")
     check(NativeGames.scan(roots: [apps], steamRoot: steam, added: [game.path], folders: [apps.path]).isEmpty,
@@ -480,6 +552,14 @@ do {
     let blocked = NativeGame(app: mac.app, executable: scratch, steamID: nil,
                              signing: .blocked(hardened: true, missing: []), temporal: true, suggested: false)
     check(action(.mac(blocked)) == .setup, "unsupported game needs setup")
+    check(LibraryItem.mac(mac).section == .steam && LibraryItem.notProton(windows).section == .steam,
+          "Steam tab holds Mac and NotProton games")
+    check(LibraryItem.mac(standalone).section == .mac && LibraryItem.bottle(bottle).section == .crossover,
+          "standalone games and bottles have their own tabs")
+    check(LauncherSection.initial(saved: "", items: [.bottle(bottle)]) == .crossover, "first run opens the tab with content")
+    check(LauncherSection.initial(saved: "", items: [.bottle(bottle), .mac(mac)]) == .steam, "Steam comes first when both have content")
+    check(LauncherSection.initial(saved: "mac", items: [.bottle(bottle)]) == .mac, "remember the chosen tab")
+    check(LauncherSection.initial(saved: "removed", items: []) == .steam, "ignore an unknown saved tab")
     check(action(.bottle(bottle)) == .install, "new bottle needs install")
     check(action(.notProton(windows)) == .launch, "ready plugin launches")
     check(action(.notProton(windows), supported: false) == .setup, "old NotProton needs setup")
@@ -521,6 +601,14 @@ do {
     for path in [outside.path, folder.appendingPathComponent("escape.exe").path, "C:/windows/system32/other.exe"] {
         check(!GameActivityScanner.contains(path, in: folder, appID: 1903340), "reject unrelated paths and symlink escapes")
     }
+    let customFolder = scratch.appendingPathComponent("Downloads/External Game")
+    write("exe", customFolder.appendingPathComponent("Bin/Game.exe"))
+    let zDrive = scratch.appendingPathComponent("Steam/steamapps/compatdata/3533588942/pfx/dosdevices/z:")
+    try FileManager.default.createDirectory(at: zDrive.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: zDrive, withDestinationURL: scratch)
+    check(GameActivityScanner.contains(#"Z:\Downloads\External Game\Bin\Game.exe"#, in: customFolder,
+                                     appID: 3533588942, steamRoot: scratch.appendingPathComponent("Steam/steamapps")),
+          "resolve Wine drive letters for non-Steam shortcuts outside steamapps")
     let impostor = process("Other-Shipping.exe", 13)
     let crashpad = process("crashpad_handler.exe", 14)
     func filtered(_ records: [HookActivity]) -> [HookActivity] {
@@ -551,7 +639,7 @@ do {
     func host(_ now: UInt64) -> HookActivity { HookActivity.snapshot(in: dir, now: now)[0] }
     record(0)
     let idle = host(1)
-    check(idle.secondsSinceFrame == nil && HookActivity.indicator(for: [idle]) == .loaded, "never active is yellow")
+    check(idle.secondsSinceFrame == nil && idle.indicator == .loaded, "never active is yellow")
     check(state(1) == false, "hook loaded before any frames")
     record(1)
     check(state(1_000_000_000) == true, "recent FSR frame")
@@ -560,11 +648,8 @@ do {
     check(paused.secondsSinceFrame == 1 && paused.recent && paused.message != idle.message, "paused shows last activity")
     let active = host(1_000_000_000)
     check(active.indicator == .active && paused.indicator == .recent, "solid green becomes a ring at one second")
-    check(HookActivity.indicator(for: [idle, paused, active]) == .active, "solid green takes priority over the ring")
     check(host(10_000_000_000).indicator == .recent && host(10_000_000_001).indicator == .loaded, "ring turns yellow at ten seconds")
-    check(HookActivity.indicator(for: [idle, paused]) == .recent, "recent host takes priority")
     check(!host(60_000_000_001).recent && host(60_000_000_001).secondsSinceFrame == 60, "yellow after a minute with history")
-    check(HookActivity.indicator(for: []) == nil, "no menu dot without a host")
     check(host(1).metrics == nil, "timestamp-only hooks still work")
     let dimensions = UInt64(1280) | (UInt64(720) << 16) | (UInt64(1920) << 32) | (UInt64(1080) << 48)
     func metrics(_ fps: UInt64) {
@@ -877,6 +962,152 @@ do {
     check(false, "D3DMetal layout: \(error)")
 }
 
+// MARK: updates
+
+do {
+    func version(_ text: String) -> AppVersion { AppVersion(text)! }
+    check(version("5.10") > version("5.9") && version("5.3.1") > version("5.3") && version("6") > version("5.99"), "numeric version order")
+    check(version("5.3") == version("5.3.0") && !(version("5.3") < version("5.3.0")), "missing parts are zero")
+    check(AppVersion("dev") == nil && AppVersion("") == nil && AppVersion("5.") == nil && AppVersion("5.-1") == nil, "reject other version text")
+
+    let root = scratch.appendingPathComponent("updates")
+    let bundleID = "org.fsr4mac.update-test"
+    /// A tiny signed app that stands in for FSR4Mac.
+    func makeApp(_ folder: String, version: String, identifier: String = bundleID) -> URL {
+        let app = root.appendingPathComponent(folder + "/Test App.app")
+        let executable = app.appendingPathComponent("Contents/MacOS/Test")
+        try! FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: executable.path)
+        let info: NSDictionary = ["CFBundleIdentifier": identifier, "CFBundleShortVersionString": version,
+                                  "CFBundleExecutable": "Test", "CFBundlePackageType": "APPL"]
+        try! info.write(to: app.appendingPathComponent("Contents/Info.plist"))
+        write("version " + version, app.appendingPathComponent("Contents/Resources/data.txt"))
+        check(runCommand("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app.path]).ok, "sign the test app")
+        return app
+    }
+    func zip(_ app: URL) -> URL {
+        let archive = app.deletingLastPathComponent().appendingPathComponent("update.zip")
+        check(runCommand("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, archive.path]).ok, "zip the test app")
+        return archive
+    }
+    func describe(_ archive: URL, version: String, sha256: String? = nil, system: String = "26.0", identifier: String = bundleID) -> AppRelease {
+        let data = try! Data(contentsOf: archive)
+        return AppRelease(bundleID: identifier, version: version, minimumSystem: system, archive: archive, size: data.count,
+                          sha256: sha256 ?? SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+                          notes: URL(string: "https://example.com")!)
+    }
+    func result(_ operation: @escaping @Sendable () async throws -> Void) -> UpdateError? {
+        nonisolated(unsafe) var finished = false
+        nonisolated(unsafe) var failure: UpdateError?
+        Task.detached {
+            do { try await operation() } catch { failure = error as? UpdateError ?? .failed(String(describing: error)) }
+            finished = true
+        }
+        wait(60) { finished }
+        check(finished, "update finished")
+        return failure
+    }
+    func installedVersion(_ app: URL) -> String? {
+        try? String(contentsOf: app.appendingPathComponent("Contents/Resources/data.txt"), encoding: .utf8)
+    }
+
+    let archive = zip(makeApp("new", version: "5.4"))
+    let release = describe(archive, version: "5.4")
+
+    // The feed
+    let key = Curve25519.Signing.PrivateKey()
+    func feed(_ release: AppRelease, signedBy signer: Curve25519.Signing.PrivateKey = key, tamper: Bool = false) -> Data {
+        var payload = try! JSONEncoder().encode(release)
+        let signature = try! signer.signature(for: payload)
+        if tamper { payload = Data(String(decoding: payload, as: UTF8.self).replacingOccurrences(of: "5.4", with: "5.5").utf8) }
+        return try! JSONEncoder().encode(["payload": payload, "signature": signature])
+    }
+    func source(_ current: String) -> UpdateSource {
+        UpdateSource(feed: root.appendingPathComponent("feed.json"), key: key.publicKey.rawRepresentation, bundleID: bundleID, current: AppVersion(current)!)
+    }
+    func rejected(_ data: Data) -> Bool {
+        do { _ = try source("5.3").newest(in: data); return false } catch { return error as? UpdateError == .untrusted }
+    }
+    check((try? source("5.3").newest(in: feed(release))) == .some(release), "accept a signed newer version")
+    check((try? source("5.4").newest(in: feed(release))) == .some(nil), "the same version is not an update")
+    check((try? source("5.10").newest(in: feed(release))) == .some(nil), "never downgrade")
+    check((try? source("5.3").newest(in: feed(describe(archive, version: "5.4", system: "99.0")))) == .some(nil), "skip versions for a newer macOS")
+    check(rejected(feed(release, signedBy: .init())), "reject another key")
+    check(rejected(feed(release, tamper: true)), "reject a changed feed")
+    check(rejected(feed(describe(archive, version: "5.4", identifier: "org.example.other"))), "reject another app")
+    check(rejected(Data("{}".utf8)) && rejected(Data("<html>".utf8)), "reject other content")
+    check(UpdateSource.bundled() == nil, "a build without a feed never checks")
+
+    let feedURL = root.appendingPathComponent("feed.json")
+    let live = source("5.3")
+    check(result { _ = try await live.newest() } == .unavailable, "missing feed")
+    try! feed(release).write(to: feedURL)
+    check(result { if try await live.newest() != release { throw UpdateError.untrusted } } == nil, "load the feed")
+
+    // Installation
+    let app = makeApp("installed", version: "5.3")
+    let installer = UpdateInstaller(app: app)
+    for (bad, message) in [(describe(archive, version: "5.4", sha256: String(repeating: "0", count: 64)), "wrong checksum"),
+                           (describe(archive, version: "5.5"), "version differs from the feed"),
+                           (describe(archive, version: "5.4", identifier: "org.example.other"), "another bundle ID")] {
+        check(result { try await installer.install(bad) { _ in } } == .damaged && installedVersion(app) == "version 5.3", message)
+    }
+    let broken = makeApp("broken", version: "5.4")
+    write("changed after signing", broken.appendingPathComponent("Contents/Resources/data.txt"))
+    let brokenRelease = describe(zip(broken), version: "5.4")
+    check(result { try await installer.install(brokenRelease) { _ in } } == .damaged && installedVersion(app) == "version 5.3", "broken code signature")
+    let missing = AppRelease(bundleID: bundleID, version: "5.4", minimumSystem: "26.0", archive: root.appendingPathComponent("missing.zip"),
+                             size: 1, sha256: "", notes: release.notes)
+    check(result { try await installer.install(missing) { _ in } } == .unavailable, "missing archive")
+    let translocated = UpdateInstaller(app: URL(fileURLWithPath: "/private/var/folders/x/AppTranslocation/1/d/FSR4Mac.app"))
+    check(result { try await translocated.install(release) { _ in } } == .notInstalled, "a quarantined copy cannot update itself")
+
+    check(result { try await installer.install(release) { _ in } } == nil && installedVersion(app) == "version 5.4", "install the update")
+    check(runCommand("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]).ok, "installed update keeps its signature")
+    let leftovers = try! FileManager.default.contentsOfDirectory(atPath: app.deletingLastPathComponent().path)
+    check(leftovers == ["Test App.app"], "no files left behind: \(leftovers)")
+    if geteuid() != 0 {
+        let locked = app.deletingLastPathComponent()
+        try! FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        check(result { try await installer.install(release) { _ in } } == .denied, "a folder without write access")
+        try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+    }
+}
+
+// MARK: outdated bottles
+
+do {
+    let root = scratch.appendingPathComponent("outdated")
+    let resources = root.appendingPathComponent("Resources"), support = root.appendingPathComponent("Support")
+    let framework = root.appendingPathComponent("CrossOver/D3DMetal")
+    let panel = "FSR4 Panel.app/Contents/MacOS/FSR4 Panel"
+    write("hook 2", resources.appendingPathComponent("NativeRuntime/libfsr4hook.dylib"))
+    write("shader", resources.appendingPathComponent("NativeRuntime/build/a/x.metallib"))
+    write("panel 2", resources.appendingPathComponent("CrossOver/" + panel))
+    write("hook 2", root.appendingPathComponent("CrossOver/libfsr4hook.dylib"))
+    write("shader", support.appendingPathComponent("BottleRuntime/build/a/x.metallib"))
+    write("panel 2", support.appendingPathComponent("dist/crossover/" + panel))
+    let previousRoot = ProcessInfo.processInfo.environment["FSR4_INSTALLER_ROOT"]
+    setenv("FSR4_INSTALLER_ROOT", support.path, 1)
+    defer { if let previousRoot { setenv("FSR4_INSTALLER_ROOT", previousRoot, 1) } else { unsetenv("FSR4_INSTALLER_ROOT") } }
+    func outdated(installed: Bool = true) -> Bool {
+        let bottle = Bottle(name: "Games", conf: root.appendingPathComponent("cxbottle.conf"), installed: installed, root: support.path,
+                            profile: nil, panel: true, framework: framework.path)
+        return BottleInstaller(tools: resources.appendingPathComponent("CrossOver"), intelAvailable: false) { _ in }.isOutdated(bottle)
+    }
+    check(!outdated(), "a current bottle")
+    for (path, old, current) in [("CrossOver/libfsr4hook.dylib", "hook 1", "hook 2"),
+                                 ("Support/dist/crossover/" + panel, "panel 1", "panel 2"),
+                                 ("Support/BottleRuntime/build/a/x.metallib", "older shader", "shader")] {
+        write(old, root.appendingPathComponent(path))
+        check(outdated(), "outdated \(path)")
+        check(!outdated(installed: false), "a bottle without FSR 4 needs no update")
+        write(current, root.appendingPathComponent(path))
+    }
+    write("new", resources.appendingPathComponent("NativeRuntime/build/b.metallib"))
+    check(outdated(), "a new shader file")
+}
+
 // MARK: End to end (opt-in, a few minutes)
 //   FSR4_E2E="build/.../FSR4Mac.app/Contents/Resources/CrossOver" \
 //   FSR4_INSTALLER_CROSSOVER="/path/to/a/CrossOver copy.app" build/tests/installer_test
@@ -926,6 +1157,7 @@ if let tool = ProcessInfo.processInfo.environment["FSR4_E2E"] {
             check(installedValues["D3DMETAL_FRAMEWORK_PATH"] == nil, "no redirect key on CrossOver 26")
         }
         if let installed {
+            check(!BottleInstaller(tools: URL(fileURLWithPath: tool)) { _ in }.isOutdated(installed), "a fresh install is current")
             model.restore(installed)
             wait(120) { !model.busy }
             check(model.banner?.style == .success, "restore: \(String(describing: model.banner))")

@@ -6,6 +6,7 @@ final class NotProtonController {
     let library: NativeLibrary
     init(library: NativeLibrary) { self.library = library }
     var supported = false
+    var steamInstalled = false
     var state = NotProtonPlugin.State.absent
     var busy = false
     var error: String?
@@ -24,6 +25,8 @@ final class NotProtonController {
         let tools = NativeGames.steam.deletingLastPathComponent().appendingPathComponent("compatibilitytools.d")
         let entries = (try? FileManager.default.contentsOfDirectory(at: tools, includingPropertiesForKeys: nil)) ?? []
         let runners = entries.filter { NativeGames.isNotProtonTool($0.lastPathComponent) }
+        steamInstalled = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.valvesoftware.steam") != nil ||
+            FileManager.default.fileExists(atPath: NativeGames.steam.path)
         supported = version.map(NotProtonPlugin.supportsPlugins) == true || runners.contains { tool in
             let runner = try? String(contentsOf: tool.appendingPathComponent("run"), encoding: .utf8)
             return runner?.contains("NOTPROTON_PLUGIN_LIBS") == true
@@ -71,12 +74,14 @@ final class NotProtonController {
     }
 }
 
+/// Setup steps for one NotProton game. The launcher installs the plugin itself.
 struct NotProtonSection: View {
+    static let downloads = URL(string: "https://github.com/NotProtonNot/NotProton/releases")!
     let plugin: NotProtonController
-    var game: NotProtonGame? = nil
+    let game: NotProtonGame
 
     var body: some View {
-        if let game {
+        Group {
             if !game.dlssDetected {
                 Section {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -104,12 +109,6 @@ struct NotProtonSection: View {
             if plugin.state == .installed && plugin.supported, let error = plugin.error {
                 Text(error).foregroundStyle(.red)
             }
-        } else if plugin.supported && plugin.state.needsInstallation {
-            Section("NotProton") {
-                installationControls
-            }
-        } else if let error = plugin.error {
-            Text(error).foregroundStyle(.red)
         }
     }
 
@@ -124,7 +123,7 @@ struct NotProtonSection: View {
     private var installationControls: some View {
         if !plugin.supported {
             Text("Install NotProton 1.3 or later to use the plugin.")
-            Link("Get NotProton", destination: URL(string: "https://github.com/NotProtonNot/NotProton/releases")!)
+            Link("Get NotProton", destination: Self.downloads)
         }
         if plugin.state == .conflict {
             Text("Existing plugin files are unmanaged. No files were changed.")

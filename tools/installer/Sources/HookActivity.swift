@@ -113,12 +113,6 @@ struct HookActivity: Identifiable, Equatable, Sendable {
     enum Indicator { case loaded, recent, active }
     var indicator: Indicator { active ? .active : (recent ? .recent : .loaded) }
 
-    static func indicator(for hosts: [Self]) -> Indicator? {
-        guard !hosts.isEmpty else { return nil }
-        if hosts.contains(where: \.active) { return .active }
-        return hosts.contains(where: \.recent) ? .recent : .loaded
-    }
-
     var message: String {
         guard let secondsSinceFrame else {
             if steamRoute == .notProton {
@@ -229,7 +223,8 @@ actor GameActivityScanner {
         return first.isEmpty ? nil : String(bytes: first, encoding: .utf8)
     }
 
-    static func contains(_ executable: String, in installation: URL, appID: UInt32) -> Bool {
+    static func contains(_ executable: String, in installation: URL, appID: UInt32,
+                         steamRoot: URL = NativeGames.steam) -> Bool {
         let path = executable.replacingOccurrences(of: "\\", with: "/")
         guard path.lowercased().hasSuffix(".exe") else { return false }
         let file: URL
@@ -238,8 +233,15 @@ actor GameActivityScanner {
         } else {
             guard let drive = path.first, drive.isASCII, drive.isLetter,
                   path.dropFirst().hasPrefix(":/") else { return false }
-            let steamApps = installation.deletingLastPathComponent().deletingLastPathComponent()
-            let mapping = steamApps.appendingPathComponent("compatdata/\(appID)/pfx/dosdevices/\(drive.lowercased()):")
+            // A Steam game keeps its Wine prefix in its own library. Shortcuts can
+            // live anywhere, and their prefixes stay in Steam's main library.
+            let common = installation.deletingLastPathComponent()
+            let library = common.deletingLastPathComponent()
+            let drivePath = "compatdata/\(appID)/pfx/dosdevices/\(drive.lowercased()):"
+            let localDrive = library.appendingPathComponent(drivePath)
+            let isInLibrary = common.lastPathComponent == "common" && library.lastPathComponent == "steamapps" &&
+                FileManager.default.fileExists(atPath: localDrive.path)
+            let mapping = isInLibrary ? localDrive : steamRoot.appendingPathComponent(drivePath)
             file = mapping.resolvingSymlinksInPath().appendingPathComponent(String(path.dropFirst(3)))
         }
         let root = installation.resolvingSymlinksInPath().standardizedFileURL.path

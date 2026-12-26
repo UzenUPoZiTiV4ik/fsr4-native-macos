@@ -6,7 +6,7 @@ python3 tests/installer/mfxswitch/ios.py "$app"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 home="$(cd "$scratch" && pwd -P)"
-xcrun swiftc -swift-version 6 tools/installer/Sources/{NativeLaunch,MFXSwitch,HookActivity}.swift \
+xcrun swiftc -swift-version 6 tools/installer/Sources/{NativeLaunch,MFXSwitch,HookActivity,NativeGames,NotProton,GameSigning}.swift \
     tests/installer/mfxswitch/main.swift -o "$home/check"
 for route in plugin native; do
     env -i HOME="$home" CFFIXED_USER_HOME="$home" TEST_STEAM_ROUTE="$route" "$home/check" "$home" \

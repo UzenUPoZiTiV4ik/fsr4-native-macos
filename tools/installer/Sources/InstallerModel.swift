@@ -16,7 +16,11 @@ final class InstallerModel {
     private(set) var requirements: [Requirement] = []
     private(set) var frameworkDetail: String?
     private(set) var hasMultipleApps = false
+    /// The CrossOver app that opens the bottles.
+    private(set) var crossover: URL?
     private(set) var bottles: [Bottle] = []
+    /// Bottles that still run the files of another FSR4Mac version.
+    private(set) var outdated: Set<Bottle.ID> = []
     private(set) var checking = false
     var selectedID: String? = nil
     var panel = false
@@ -58,11 +62,13 @@ final class InstallerModel {
             let requirements = recheck ? checkBottle() : []
             let apps = SystemCheck.crossoverApps
             let detail = SystemCheck.installCandidates(apps).lazy.compactMap(SystemCheck.frameworkDetail).first
+            let crossover = SystemCheck.installCandidates(apps).first
             let bottles = Bottles.list(apps: apps)
             await MainActor.run {
                 self.requirements = requirements
                 self.frameworkDetail = detail
                 self.hasMultipleApps = apps.count > 1
+                self.crossover = crossover
                 self.apply(bottles)
                 self.checking = false
             }
@@ -70,6 +76,16 @@ final class InstallerModel {
     }
 
     private func reloadBottles() { apply(Bottles.list()) }
+
+    private func findOutdated() {
+        guard let payload else { return }
+        let own = bottles.filter(ownsInstall)
+        Task.detached(priority: .utility) {
+            let installer = BottleInstaller(tools: payload.tools, intelAvailable: false) { _ in }
+            let outdated = Set(own.filter(installer.isOutdated).map(\.id))
+            await MainActor.run { self.outdated = outdated }
+        }
+    }
 
     private func apply(_ list: [Bottle]) {
         let previous = selectedID
@@ -80,6 +96,7 @@ final class InstallerModel {
             selectedID = (bottles.first(where: \.installed) ?? bottles.first)?.id
         }
         if selectedID != previous { syncOptions() }
+        findOutdated()
     }
 
     /// Shows the selected bottle's panel setting.

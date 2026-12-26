@@ -12,6 +12,7 @@ import tempfile
 import zipfile
 
 import build_app as installer
+import updates
 
 ROOT = installer.ROOT
 
@@ -82,10 +83,16 @@ def check_provider_zip(archive, expected):
                                  f"{installer.provider_help(expected)} Rebuild before publishing.")
 
 
+def release_tag(version):
+    return "crossover-v" + version.lstrip("v")
+
+
 def release(version, out):
     expected = installer.provider_id(release=True)
     print("Release provider:", expected, flush=True)
     commit = revision()
+    # A fork builds without an update feed, so it needs no key.
+    key = updates.signing_key() if installer.update_keys(release=True) else None
     # Fail before compiling if the local Lite import is missing or stale.
     try:
         installer.package_release.model_payload()
@@ -117,7 +124,15 @@ def release(version, out):
         sums = stage / "SHA256SUMS"
         sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
                                 for p in artifacts))
-        for path in [*artifacts, sums]:
+        if key:
+            feed = stage / updates.FEED_NAME
+            feed.write_text(updates.signed_feed(
+                key, repository=updates.config()["repository"], tag=release_tag(version), version=version,
+                bundle_id=installer.BUNDLE_ID, minimum_system=installer.MIN_MACOS, archive=launcher))
+            sums = [sums, feed]
+        else:
+            sums = [sums]
+        for path in [*artifacts, *sums]:
             path.replace(out / path.name)
     print(f"Verified {version} from {commit} in {out}")
 

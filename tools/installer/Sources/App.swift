@@ -10,12 +10,13 @@ struct FSR4MacApp: App {
     @State private var model = InstallerModel()
     @State private var plugin = NotProtonController(library: NativeLibrary())
     @State private var confirmUninstall = false
+    private var updater: AppUpdater { delegate.updater }
     private var overrides: MFXSwitchController { delegate.overrides }
 
     var body: some Scene {
         let _ = delegate.openLauncher = openWindow
         Window("FSR4Mac", id: "main") {
-            ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup, plugin: plugin)
+            ContentView(model: model, activity: delegate.activity, overrides: overrides, showANRSetup: $showANRSetup, plugin: plugin, updater: updater)
                 .onChange(of: delegate.activity.hosts.map(\.session), initial: true) {
                     plugin.library.refreshConfirmations()
                 }
@@ -28,7 +29,8 @@ struct FSR4MacApp: App {
                 } message: {
                     Text("This removes the FSR 4 plugin for all NotProton games. Your games and NotProton will stay installed.")
                 }
-                .frame(minWidth: 600, minHeight: 560)
+                // A launcher should stay small. This also shrinks windows saved by older versions.
+                .frame(minWidth: 440, maxWidth: 560, minHeight: 340, maxHeight: 720)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     // Pick up CrossOver or bottles installed meanwhile.
                     if !model.busy { model.refresh() }
@@ -36,11 +38,20 @@ struct FSR4MacApp: App {
         }
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
-        .defaultSize(width: 640, height: 720)
-        .windowResizability(.contentMinSize)
+        .defaultSize(width: 440, height: 420)
+        .windowResizability(.contentSize)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    delegate.openLauncher?(id: "main")
+                    Task { await updater.check(quietly: false) }
+                }
+                .disabled(!updater.canCheck)
+            }
             CommandGroup(after: .appSettings) {
+                Toggle("Check for Updates Automatically", isOn: Bindable(updater).automatic)
                 Toggle("Launch at Login", isOn: Binding(
                     get: { delegate.login.enabled },
                     set: { delegate.login.setEnabled($0) }
@@ -128,16 +139,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let login = LoginItem()
     let overrides = MFXSwitchController()
     let activity = ActivityMonitor()
+    let updater = AppUpdater()
     private var installations: [UInt32: URL] = [:]
     private let scanner = GameActivityScanner()
-    private var statusItem: NSStatusItem?
-    private final class StatusDot: NSView {
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-    private var statusDot: StatusDot?
 
     private func monitorActivity() {
-        // Keep polling when the launcher window closes and only the menu item remains.
+        // Keep polling when the launcher window closes. A game may confirm its Steam setup later.
         Task { [weak self] in
             while !Task.isCancelled {
                 guard let scanner = self?.scanner, let folders = self?.installations else { return }
@@ -151,7 +158,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         host.rememberSteamSetup(options: launch.steamOptions)
                     }
                     activity.hosts = hosts
-                    updateIndicator()
                 }
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -163,25 +169,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             UInt32(game.id).map { ($0, game.installation) }
         })
         activity.titles = Dictionary(uniqueKeysWithValues: games.map { ($0.id, $0.name) })
-        updateIndicator()
-    }
-
-    private func updateIndicator() {
-        guard let button = statusItem?.button, let dot = statusDot else { return }
-        let state = HookActivity.indicator(for: activity.hosts)
-        dot.isHidden = state == nil
-        let ring = state == .recent
-        let color = state == .loaded ? NSColor.systemYellow : NSColor.systemGreen
-        dot.layer?.backgroundColor = ring ? nil : color.cgColor
-        dot.layer?.borderWidth = ring ? 1.5 : 0.5
-        dot.layer?.borderColor = (ring ? color : NSColor.black.withAlphaComponent(0.35)).cgColor
-        let summary = activity.hosts.map { host in
-            let upscaling = host.secondsSinceFrame != nil || host.frameGeneration == nil ? host.message : nil
-            return [host.displayName(titles: activity.titles), upscaling, host.frameGeneration?.message]
-                .compactMap { $0 }.joined(separator: " · ")
-        }.joined(separator: "\n")
-        button.toolTip = summary.isEmpty ? "FSR4Mac" : summary
-        button.setAccessibilityLabel(summary.isEmpty ? "FSR4Mac" : "FSR4Mac. " + summary)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -194,62 +181,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showLauncher()
-        return false
-    }
-
-    private func installStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = Self.menuBarIcon()
-        if let button = item.button {
-            // Keep the glyph a template so the system can adapt it to the wallpaper.
-            let dot = StatusDot()
-            dot.wantsLayer = true
-            dot.layer?.cornerRadius = 3
-            dot.translatesAutoresizingMaskIntoConstraints = false
-            button.addSubview(dot)
-            NSLayoutConstraint.activate([
-                dot.widthAnchor.constraint(equalToConstant: 6),
-                dot.heightAnchor.constraint(equalToConstant: 6),
-                dot.centerXAnchor.constraint(equalTo: button.centerXAnchor, constant: 8),
-                dot.centerYAnchor.constraint(equalTo: button.centerYAnchor, constant: button.isFlipped ? 5 : -5)
-            ])
-            statusDot = dot
-        }
-        item.button?.target = self
-        item.button?.action = #selector(showLauncher)
-        statusItem = item
-        updateIndicator()
-    }
-
-    private static func menuBarIcon() -> NSImage {
-        // Center the visible glyphs, excluding the font's ascent and descent padding.
-        let size = NSSize(width: 20, height: 20)
-        let image = NSImage(size: size, flipped: false) { _ in
-            NSColor.black.setFill()
-            for (text, bottom, height) in [("FSR", 11.0, 8.0), ("4", 0.0, 10.0)] {
-                let font = NSFont.systemFont(ofSize: 32, weight: .heavy)
-                let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
-                let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-                let scale = min(size.width / bounds.width, height / bounds.height)
-                guard let context = NSGraphicsContext.current?.cgContext else { return false }
-                context.saveGState()
-                context.translateBy(x: size.width / 2, y: bottom + height / 2)
-                context.scaleBy(x: scale, y: scale)
-                context.textMatrix = .identity
-                context.textPosition = CGPoint(x: -bounds.midX, y: -bounds.midY)
-                CTLineDraw(line, context)
-                context.restoreGState()
-            }
-            return true
-        }
-        image.isTemplate = true
-        return image
-    }
-
-    @objc private func showLauncher() {
-        NSApp.activate()
         openLauncher?(id: "main")
+        return false
     }
 
     /// `--snapshot <png>`: render the window once the checks finish, then quit
@@ -261,8 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         overrides.start()
         if !arguments.contains("--snapshot") {
-            installStatusItem()
             monitorActivity()
+            updater.watch()
         }
         if atLogin {
             // The window normally supplies Steam metadata. Avoid scanning for DLSS at login.

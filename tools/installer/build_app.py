@@ -16,8 +16,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT / "tools" / "crossover"))
+sys.path[:0] = [str(HERE), str(ROOT / "tools" / "crossover")]
 import package_release  # noqa: E402
+import updates  # noqa: E402
 
 APP_NAME = "FSR4Mac"
 BUNDLE_ID = "org.fsr4mac.installer"
@@ -77,7 +78,16 @@ def write_icon(iconset: Path, output: Path):
     output.write_bytes(chunk(b"icns", b"".join(images)))
 
 
-def info_plist(version: str) -> str:
+def update_keys(*, release: bool) -> str:
+    """Only the project's own releases follow its update feed. Forks and local builds do not."""
+    source = updates.config()
+    if not release or provider_id(release=True) != repository_id(source["repository"]):
+        return ""
+    return (f"\n  <key>FSR4UpdateFeed</key><string>{updates.feed_url(source['repository'])}</string>"
+            f"\n  <key>FSR4UpdateKey</key><string>{source['publicKey']}</string>")
+
+
+def info_plist(version: str, *, release: bool = False) -> str:
     short = version.lstrip("v")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -102,7 +112,7 @@ def info_plist(version: str) -> str:
     <key>Profiles</key><array><string>exact-fast</string><string>int8-lite</string></array>
   </dict>
   <key>CFBundleShortVersionString</key><string>{short}</string>
-  <key>CFBundleVersion</key><string>{short}</string>
+  <key>CFBundleVersion</key><string>{short}</string>{update_keys(release=release)}
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
@@ -320,7 +330,7 @@ def build_app(version: str, rev: str, out: Path, *, release: bool = False) -> Pa
     resources.mkdir(parents=True)
     run(["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "6",
          *macro_plugin_args(), "-target", f"arm64-apple-macos{MIN_MACOS}", *SOURCES, "-o", macos / APP_NAME])
-    (app / "Contents" / "Info.plist").write_text(info_plist(version))
+    (app / "Contents" / "Info.plist").write_text(info_plist(version, release=release))
     for lproj in sorted(HERE.glob("Resources/*.lproj")):
         shutil.copytree(lproj, resources / lproj.name)
     build_native(app / "Contents", version)

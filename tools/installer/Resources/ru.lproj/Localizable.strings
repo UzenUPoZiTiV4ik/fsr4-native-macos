@@ -1,7 +1,6 @@
 /* Russian localization. */
 "%@ has no CrossOver inside. Choose CrossOver.app or its renamed copy." = "Внутри %@ нет CrossOver. Выберите CrossOver.app или его переименованную копию.";
 "A CrossOver bottle is running" = "Бутылка CrossOver запущена";
-"AMD FSR 4 upscaling on Apple Silicon" = "Масштабирование AMD FSR 4 на Apple Silicon";
 "Cancel" = "Отменить";
 "Change…" = "Сменить…";
 "Choose" = "Выбрать";
@@ -11,14 +10,12 @@
 "Choose…" = "Выбрать…";
 "Copy Log" = "Скопировать лог";
 "CrossOver 24+" = "CrossOver 24+";
-"CrossOver bottle" = "Бутылка CrossOver";
 "Dismiss" = "Закрыть";
 "Download" = "Скачать";
 "FSR4Mac Guide" = "Инструкция FSR4Mac";
 "FSR 4 is removed from “%@”" = "FSR 4 удалён из «%@»";
 "FSR 4 not installed" = "FSR 4 не установлен";
 "Game Log" = "Лог игры";
-"Guide" = "Инструкция";
 "Install" = "Установить";
 "Install Anyway" = "Всё равно установить";
 "Install in “%@”" = "Установить в «%@»";
@@ -58,8 +55,6 @@
 "The selected folder has no readable cxbottle.conf." = "В выбранной папке нет доступного для чтения файла cxbottle.conf.";
 "This CrossOver has no D3DMetal. Update to version 24 or newer, or choose another copy." = "В этом CrossOver нет D3DMetal. Обновите до версии 24 или новее либо выберите другую копию.";
 "This build has no FSR files. Build it with tools/installer/build_app.py." = "В этой сборке нет файлов FSR. Соберите её через tools/installer/build_app.py.";
-"half-matrix INT8 backend" = "INT8 через half-матрицы";
-"native INT8 on the neural accelerators" = "нативный INT8 на нейроускорителях";
 "Bottle installation" = "Установка в бутылку";
 "Choose CrossOver…" = "Выбрать CrossOver…";
 "Add Game…" = "Добавить игру…";
@@ -100,15 +95,9 @@
 "The default path is occupied by a file or folder. It will be left alone." = "Путь по умолчанию занят файлом или папкой. Изменения не внесены.";
 "Unregister from MFXSwitch" = "Отменить регистрацию в MFXSwitch";
 "Add" = "Добавить";
-"Games and bottles" = "Игры и бутылки";
-"In the game’s graphics settings, select **MetalFX Temporal** for native Mac games or **DLSS Super Resolution** for Windows games. Your compatibility tool must translate DLSS to MetalFX." = "В настройках графики игры выберите **MetalFX Temporal** для игр под macOS или **DLSS Super Resolution** для игр под Windows. Средство совместимости должно преобразовывать вызовы DLSS в MetalFX.";
 "Mac" = "Mac";
-"Mac · Steam" = "Mac · Steam";
-"No matches. Add a game or bottle, or show all candidates." = "Ничего не найдено. Добавьте игру или бутылку либо покажите все варианты.";
-"DLSS detected" = "Обнаружен DLSS";
 "FSR4Mac didn’t detect DLSS Super Resolution. You can continue setup, but upscaling requires a DLSS option in the game’s graphics settings." = "FSR4Mac не обнаружил DLSS Super Resolution. Вы можете продолжить настройку, но для масштабирования нужно выбрать DLSS в настройках графики игры.";
 "No upscaler detected" = "Апскейлер не обнаружен";
-"NotProton · Steam" = "NotProton · Steam";
 "All" = "Все";
 "Checking GPU…" = "Проверка GPU…";
 "Filter" = "Фильтр";
@@ -117,11 +106,11 @@
 "Refresh List" = "Обновить список";
 "Supported Games" = "Поддерживаемые игры";
 "Unavailable · Using system MetalFX" = "Недоступно · Системный MetalFX";
-"Upscaler" = "Масштабирование";
+"Upscaler" = "Апскейлер";
 "Reduced Grid" = "Уменьшенная сетка";
 "Experimental MetalFX" = "Экспериментальные варианты MetalFX";
 "Unavailable" = "Недоступно";
-"FSR 4 may run slowly on this Mac without GPU tensor acceleration. Try “Use system default” for better performance." = "Без тензорного ускорения на GPU этого Mac FSR 4 может работать медленно. Для повышения производительности попробуйте режим «Системные настройки».";
+"FSR 4 may run slowly on this Mac without GPU tensor acceleration. Try “Use system default” for better performance." = "Без тензорного ускорения на GPU этого Mac FSR 4 может работать медленно. Для повышения производительности попробуйте режим «Системный MetalFX».";
 "Full neural model" = "Полная нейросетевая модель";
 "Compact neural model" = "Компактная нейросетевая модель";
 "Full model on a smaller grid" = "Полная модель на уменьшенной сетке";
@@ -130,7 +119,7 @@
 "Current system default" = "Текущий системный режим";
 "Neural reconstruction" = "Нейросетевая реконструкция";
 "Temporal reconstruction · %@" = "Временная реконструкция · %@";
-"Use system default" = "Системные настройки";
+"Use system default" = "Системный MetalFX";
 "Performance" = "Скорость";
 "Quality" = "Качество";
 "Low" = "Низк.";
@@ -146,7 +135,7 @@
 "1. Check whether you have permission to modify a local test copy. Inspect the app’s signature and entitlements. FSR4Mac found these missing exceptions:" = "1. Убедитесь, что у вас есть разрешение на изменение локальной тестовой копии. Проверьте подпись и права приложения. Не хватает следующих исключений:";
 "2. A separate test copy may be possible without source code. If the game requires the publisher’s signature or restricted entitlements you cannot retain, request a compatible build from the publisher." = "2. Иногда тестовую копию можно подготовить без исходного кода. Если игре нужна подпись издателя или права, которые невозможно сохранить, запросите совместимую сборку у издателя.";
 "3. If authorized, prepare a separately signed test copy. Keep Hardened Runtime enabled and limit any exceptions to those listed above. These exceptions allow external code to load." = "3. Если у вас есть разрешение, подготовьте отдельно подписанную тестовую копию. Оставьте Hardened Runtime включённым и ограничьтесь указанными выше исключениями. Они позволяют загружать внешний код.";
-"4. Verify the copy’s signature and entitlements. Choose Add → Add Game… in FSR4Mac, select the copy, then launch it. Enable MetalFX Temporal in the game and check the log for an FSR 4 frame." = "4. Проверьте подпись и права копии. В FSR4Mac выберите «Добавить → Добавить игру…», укажите копию и запустите её. Включите MetalFX Temporal в игре и проверьте в журнале, что FSR 4 обработал кадр.";
+"4. Verify the copy’s signature and entitlements. Choose + → Add Game… in FSR4Mac, select the copy, then launch it. Enable MetalFX Temporal in the game and check the log for an FSR 4 frame." = "4. Проверьте подпись и права копии. В FSR4Mac выберите «+ → Добавить игру…», укажите копию и запустите её. Включите MetalFX Temporal в игре и проверьте в журнале, что FSR 4 обработал кадр.";
 "Frame Generation" = "Генерация кадров";
 "ANR 3× (Experimental)" = "ANR 3× (экспериментально)";
 "Set Up ANR…" = "Настроить ANR…";
@@ -188,3 +177,38 @@
 "Can’t update CrossOver" = "Не удалось изменить CrossOver";
 "Open App Management" = "Открыть управление приложениями";
 "Quit CrossOver. In System Settings → Privacy & Security → App Management, allow FSR4Mac to update apps. Reopen FSR4Mac and try again. If it’s already allowed, check that you can write to the selected CrossOver app." = "Закройте CrossOver. В разделе «Системные настройки → Конфиденциальность и безопасность → Управление приложениями» разрешите FSR4Mac изменять приложения. Перезапустите FSR4Mac и повторите попытку. Если разрешение уже есть, проверьте права записи в выбранное приложение CrossOver.";
+
+"Section" = "Раздел";
+"Open" = "Открыть";
+"FSR 4 installed" = "FSR 4 установлен";
+"Installed from another folder" = "Установлен отдельно";
+"Windows · NotProton" = "Windows · NotProton";
+"Library for Mac and Windows games" = "Библиотека игр для Mac и Windows";
+"Runs Windows games from Steam" = "Запускает Windows-игры из Steam";
+"Runs Windows games without Steam" = "Запускает Windows-игры без Steam";
+"Adds FSR 4 to NotProton games" = "Добавляет FSR 4 в игры NotProton";
+"No Mac games with MetalFX found." = "Игр для Mac с MetalFX пока не нашлось.";
+"No bottles yet. Create one in CrossOver." = "Бутылок пока нет. Создайте первую в CrossOver.";
+"No supported games in Steam. Choose All in the + menu to see the rest." = "В Steam нет подходящих игр. Чтобы увидеть остальные, выберите «Все» в меню «+».";
+"In the game’s graphics settings, select **MetalFX Temporal** (Mac) or **DLSS Super Resolution** (Windows)." = "В настройках графики игры выберите **MetalFX Temporal** (Mac) или **DLSS Super Resolution** (Windows).";
+"In the game’s graphics settings, select **MetalFX Temporal**." = "В настройках графики игры выберите **MetalFX Temporal**.";
+"In the game’s graphics settings, select **DLSS Super Resolution**." = "В настройках графики игры выберите **DLSS Super Resolution**.";
+
+/* Updates */
+"Check for Updates Automatically" = "Проверять обновления автоматически";
+"Check for Updates…" = "Проверить обновления…";
+"Checking for updates…" = "Ищу обновления…";
+"Could not check for updates. Check your internet connection." = "Не удалось проверить обновления. Проверьте подключение к интернету.";
+"Could not install the update: %@" = "Не удалось установить обновление: %@";
+"Downloading…" = "Загрузка…";
+"FSR 4 needs an update" = "Нужно обновить FSR 4";
+"Installing…" = "Установка…";
+"Move FSR4Mac to Applications to update it." = "Чтобы обновлять FSR4Mac, переместите его в «Программы».";
+"Quit the game to update" = "Закройте игру, чтобы обновить";
+"The update has no valid signature, so it was not installed." = "У обновления неверная подпись, поэтому оно не установлено.";
+"The update was damaged during download. Try again." = "Обновление повредилось при загрузке. Попробуйте ещё раз.";
+"Try Again" = "Повторить";
+"Update" = "Обновить";
+"What’s new" = "Что нового";
+"You have the latest version of FSR4Mac." = "У вас последняя версия FSR4Mac.";
+"macOS did not let FSR4Mac replace itself. Allow it in App Management or download the new version." = "macOS не разрешила FSR4Mac обновить себя. Разрешите это в разделе «Управление приложениями» или скачайте новую версию.";

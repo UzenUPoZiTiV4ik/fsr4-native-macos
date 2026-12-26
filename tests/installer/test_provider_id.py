@@ -1,6 +1,8 @@
+import base64
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -101,6 +103,17 @@ class ProviderIDTests(unittest.TestCase):
             os.environ["MFXSWITCH_PROVIDER_ID"] = value
             with self.assertRaises(ValueError):
                 self.identifier()
+
+    def test_update_feed_only_in_project_releases(self):
+        project = build_app.updates.config()["repository"]
+        os.environ["GH_REPO"] = project
+        plist = plistlib.loads(build_app.info_plist("v5.3", release=True).encode())
+        self.assertEqual(plist["FSR4UpdateFeed"], f"https://github.com/{project}/releases/latest/download/FSR4Mac-update.json")
+        self.assertEqual(len(base64.b64decode(plist["FSR4UpdateKey"], validate=True)), 32)
+        self.assertEqual(plist["CFBundleShortVersionString"], "5.3")
+        self.assertNotIn("FSR4UpdateFeed", build_app.info_plist("v5.3"))
+        os.environ["GH_REPO"] = "Fork/Project"
+        self.assertNotIn("FSR4UpdateFeed", build_app.info_plist("v5.3", release=True))
 
     def test_zip_checks_both_providers(self):
         archive = self.root / "app.zip"
