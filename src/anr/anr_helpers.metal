@@ -566,6 +566,12 @@ vertex PresentVert anr_present_vs(uint vid [[vertex_id]]) {
     out.pos = float4(uv * 2.0f - 1.0f, 0.0f, 1.0f);
     return out;
 }
+// Copies the finished frame into an output that shaders cannot write to.
+// Texel fetch keeps every pixel exact; there is no filtering or scaling here.
+fragment float4 anr_output_fs(PresentVert in [[stage_in]], constant uint2 &origin [[buffer(0)]],
+                              texture2d<float, access::read> frame [[texture(0)]]) {
+    return frame.read(uint2(in.pos.xy) - origin);
+}
 fragment float4 anr_present_fs(PresentVert in [[stage_in]],
                                texture2d<float, access::sample> src [[texture(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);

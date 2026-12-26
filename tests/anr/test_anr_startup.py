@@ -68,6 +68,20 @@ class AnrStartupTest(unittest.TestCase):
     def test_anr3x_selected_at_dlopen_before_any_frame(self):
         self.startup("anr3x",status_io=True)
 
+    def test_per_game_status_waits_for_the_first_frame(self):
+        # Outside a bottle Steam and Wine services load the hook as well. They
+        # must neither create a game's status file nor touch the shared one.
+        with tempfile.TemporaryDirectory(prefix="fsr4-anr-status-") as folder:
+            status=Path(folder)/"anr-status/game.conf"
+            root=Path(folder)/"root";(root/"dist/crossover").mkdir(parents=True)
+            env={k:v for k,v in os.environ.items() if not k.startswith("FSR4_")}
+            env.update(FSR4_ROOT=str(root),FSR4_FG="anr",FSR4_FG_SETTINGS="none",FSR4_ANR_STATUS=str(status))
+            result=subprocess.run([str(self.build/"probe"),str(self.hook),"anr"],env=env,
+                                  capture_output=True,text=True,timeout=15)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertFalse(status.exists())
+            self.assertFalse((root/"dist/crossover/fg-status.conf").exists())
+
     def test_metalfx_selected_at_dlopen(self):
         self.startup("metalfx")
 

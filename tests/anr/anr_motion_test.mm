@@ -18,6 +18,8 @@ static void need(bool v,const char *why){if(!v)throw std::runtime_error(why);}
 static id<MTLTexture> texture(id<MTLDevice> device,unsigned w,unsigned h,MTLPixelFormat f,bool privateMode=false){
     auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
     d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget;
+    // Outputs of some games allow rendering only; ANR has to draw into them.
+    if(privateMode&&getenv("ANR_TEST_RENDER_ONLY"))d.usage=MTLTextureUsageRenderTarget;
     d.storageMode=privateMode?MTLStorageModePrivate:MTLStorageModeShared;
     auto t=[device newTextureWithDescriptor:d];need(t!=nil,"texture allocation failed");return t;
 }
@@ -127,19 +129,19 @@ int main(int argc,char **argv){@autoreleasepool{try{
                 need(best<2.5,"ANR synthetic moving-frame quality regressed");
             }
             if(is3x){
-                void *extraRaw=nullptr;double stepSec=0;uint64_t ticket=0;
-                const int ev=fsr4_anr_on_present_event((__bridge void*)device,&extraRaw,&stepSec,&ticket);
-                need(ev==1&&extraRaw!=nullptr,"ANR 3x did not produce t=2/3 extra frame");
-                id<MTLTexture> extraTex=(__bridge_transfer id<MTLTexture>)extraRaw;
+                Fsr4AnrPresent plan={};
+                const int ev=fsr4_anr_on_present_event((__bridge void*)device,&plan);
+                need(ev==1&&plan.extraTexture!=nullptr,"ANR 3x did not produce t=2/3 extra frame");
+                id<MTLTexture> extraTex=(__bridge_transfer id<MTLTexture>)plan.extraTexture;
                 readTex(extraTex,readback2);
                 const float exp2=dx*(n-1.f/3.f);
                 double best2=0;float pos2=findPos((const uint32_t*)readback2.contents,exp2,best2);
                 printf("%s anr3x(t=2/3) render=%ux%u dx=%.0f frame=%u expected=%.2f best=%.2f rmse=%.3f\n",m4?"Metal4":"Metal3",rw,rh,dx,n,exp2,pos2,best2);
                 need(fabsf(pos2-exp2)<.5f,"ANR 3x t=2/3 temporal position mismatch");
                 need(best2<2.5,"ANR 3x t=2/3 moving-frame quality regressed");
-                fsr4_anr_release_extra_ticket(ticket,1);
+                fsr4_anr_release_extra_ticket(plan.ticket,1);
                 // Drain the paired OutputReal pacing event.
-                const int ev2=fsr4_anr_on_present_event((__bridge void*)device,nullptr,&stepSec,nullptr);
+                const int ev2=fsr4_anr_on_present_event((__bridge void*)device,nullptr);
                 need(ev2==2,"ANR 3x did not emit OutputReal pacing event");
             }
         }

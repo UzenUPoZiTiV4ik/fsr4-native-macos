@@ -59,6 +59,9 @@ typedef struct Fsr4AnrStatus {
     int mppActive;
     char release[24];
     char encodingName[16];
+    // ANR 3x as measured on the display, not as requested.
+    double pacingErrorMs, displayIntervalMs;
+    uint64_t skipped3x;
 } Fsr4AnrStatus;
 // 1 generated and consumed, 2 history primed (run original without invalidating),
 // 0 rejected (run original and invalidate ANR history).
@@ -73,18 +76,27 @@ void fsr4_anr_publish_passthrough(void);
 // 3x extra-frame presentation handoff (only active when ANR 3x is selected).
 // Returns:
 //   0 = no 3x pacing action needed
-//   1 = first interpolated frame (t=1/3) is being presented; caller presents it with
-//       *outStepSeconds, then immediately presents *outExtraTexture (CF-retained MTLTexture)
-//       with *outStepSeconds and calls fsr4_anr_release_extra_ticket(*outTicket, presented).
-//   2 = real frame following an inserted t=2/3 frame; caller paces it with *outStepSeconds.
-int fsr4_anr_on_present_event(void *device, void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket);
+//   1 = first interpolated frame (t=1/3) is being presented; caller presents it at
+//       displayTime, then immediately queues extraTexture (CF-retained MTLTexture)
+//       for extraDisplayTime and calls fsr4_anr_release_extra_ticket(ticket, presented).
+//   2 = real frame following an inserted t=2/3 frame; caller presents it at displayTime.
+// Times use the CACurrentMediaTime clock.
+typedef struct Fsr4AnrPresent {
+    void *extraTexture;
+    double displayTime, extraDisplayTime;
+    uint64_t ticket;
+} Fsr4AnrPresent;
+int fsr4_anr_on_present_event(void *device, Fsr4AnrPresent *out);
 // Live hooks must supply the actual drawable. The device-only entry above
 // is for offscreen consumers that explicitly drain the next generated pair.
-int fsr4_anr_on_drawable_present(void *layer, void *texture, int metal4,
-                                 void **outExtraTexture, double *outStepSeconds, uint64_t *outTicket);
+int fsr4_anr_on_drawable_present(void *layer, void *texture, int metal4, Fsr4AnrPresent *out);
 int fsr4_anr_is_3x_layer(void *layer);
 void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented);
-void fsr4_anr_report_present_stall(uint64_t ticket, double stallSeconds);
+// The GPU finished both generated frames of this ticket.
+void fsr4_anr_report_ready(uint64_t ticket, double finishedTime);
+// phase: 0 and 1 are the generated frames, 2 the rendered one. displayedTime is
+// the drawable's presentedTime, 0 when the display skipped the frame.
+void fsr4_anr_report_displayed(uint64_t ticket, int phase, double displayedTime);
 
 static inline const char *fsr4_anr_frame_reason(const Fsr4AnrFrame *f) {
     if(!f || f->abiVersion!=FSR4_ANR_FG_ABI || f->structSize<sizeof(*f))return "ANR: incompatible FG ABI";

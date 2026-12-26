@@ -19,7 +19,8 @@ Game DLSS FG -> D3DMetal -> MetalFX FG encode -> our ANR runtime -> game output
   generated from a single shared pair-encoder pass. `t=1/3` writes to MetalFX's
   output texture; `t=2/3` writes to a per-slot texture and is inserted right after
   `t=1/3` via a lazy `CAMetalDrawable` / `MTL4CommandQueue` (Metal 4) or
-  `MTLCommandBuffer` (Metal 3) presentation hook with adaptive 1/3 pacing.
+  `MTLCommandBuffer` (Metal 3) presentation hook with
+  [absolute display times](#anr-3x-display-times).
 - **Dynamic resolution & native encodings (V.B20 `fsr4_anr_runtime_v2`)**: serves
   any resolution from `640x360` to `7680x4320` (e.g., `1710x1073`, `1920x1080`,
   `2560x1440`, `3840x2160`) directly in native `srgb8`, `pq10`, or `scrgb16`
@@ -282,6 +283,60 @@ These are medians across six runs per build with alternating run order,
 using the same benchmark harness on battery power. The test excludes
 display work and GPU waits. It does not measure game FPS.
 
+### ANR 3x display times
+
+`src/anr/anr_pacing.h` gives each of the three frames an absolute display time:
+the moment it represents in the game plus one shared delay. The hook presents
+with `presentAtTime:` (Metal 4) or `presentDrawable:atTime:` (Metal 3).
+
+Earlier builds used `presentAfterMinimumDuration:`. It counts from the previous
+frame and rounds every gap up to a display refresh, so one late frame pushed
+back all following ones. The compensation shortened the gap whenever
+`nextDrawable` waited more than 1.5 ms, which is normal on a busy GPU, and that
+showed up as judder.
+
+The delay follows the GPU: it covers the 75th percentile of the last nine
+completion times plus 1 ms, and at most one rendered frame. A longer delay
+would hold all three drawables of the layer and stall the game. A pause or a
+gap above 2.5 times the usual one restarts at the usual spacing.
+
+`tools/bench/present_pacing.mm` measures when frames reach the screen. It opens a
+64x36 pt window, or uses a temporary virtual display for other refresh rates:
+
+```sh
+make build/anr_tools/present_pacing
+build/anr_tools/present_pacing "$PWD" "$runtime" --mode anr3x --fps 15 --jitter 0.25 --gpu 15
+```
+
+Animation error is the difference between a gap on screen and the same gap in
+the game. RMS in ms on an Apple M5, synthetic load. Each value is the median of
+three to five runs, and ranges cover repeated sessions:
+
+| Rendered FPS and load | Display | Before | After |
+| --- | --- | ---: | ---: |
+| 12 FPS, 30 ms GPU | 60 Hz | 14.5-15.0 | 11.0-11.9 |
+| 15 FPS with 25% jitter, 15 ms GPU | 60 Hz | 10.8-11.4 | 8.5-9.8 |
+| 18 FPS, 20 ms GPU, Metal 3 | 60 Hz | 5.46 | 5.47 |
+| 24 FPS, 15 ms GPU | 120 Hz virtual | 7.9 | 5.8-5.9 |
+| 30 FPS, 20 ms GPU | 120 Hz virtual | 3.93 | 4.26 |
+| 60 FPS, 20 ms GPU | 120 Hz virtual | 3.09 | 2.92 |
+
+Displayed FPS did not drop. Latency grew by 5-6 ms at 24 FPS and by 12 ms at
+18 FPS. A fixed refresh rate sets a floor: 90 FPS on a 120 Hz display cannot be
+even, because its frames last one or two refreshes (about 3.9 ms RMS). Prefer a
+base rate whose triple matches the display, such as 40 FPS on 120 Hz.
+
+These are synthetic loads. Real games, ProMotion and variable refresh were not
+measured.
+
+### Outputs that only allow rendering
+
+Some games create the interpolation output without `ShaderWrite` usage. ANR used
+to refuse those with `FG texture shader usage flags unavailable`. It now writes a
+private texture and copies it into the game's output with one draw call. The
+motion test gives identical errors on both paths in all 140 cases. Set
+`ANR_TEST_RENDER_ONLY=1` to run the live and motion tests this way.
+
 ## Test the real MetalFX seam
 
 ```sh
@@ -408,6 +463,12 @@ mode/counts and input pixel formats are recorded separately. The panel
 shows `HUD recomposited` or `UI overlay` for the active mode. `hook.log`
 includes `[anr-fg]` diagnostics. Synthetic checks disable receipt publishing
 so they cannot impersonate a running game in the panel.
+
+Mac games and NotProton share one runtime directory, so each game has its own
+file there: `~/Library/Caches/fsr4-native-macos/anr-status/<process>.conf`. It
+appears with the first ANR frame and stays after the game quits.
+`pacing_error_ms`, `displayed_fps` and `skipped_3x` describe what reached the
+screen in 3x mode.
 
 ## UI recomposition
 

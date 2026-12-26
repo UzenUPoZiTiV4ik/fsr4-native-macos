@@ -20,13 +20,18 @@ static void need(bool value,const char *why){if(!value)throw std::runtime_error(
 static id<MTLTexture> texture(id<MTLDevice> device,unsigned w,unsigned h,MTLPixelFormat format,bool privateMode=false){
     auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
     d.storageMode=privateMode?MTLStorageModePrivate:MTLStorageModeShared;d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget;
+    // Outputs of some games allow rendering only; ANR has to draw into them.
+    if(privateMode&&getenv("ANR_TEST_RENDER_ONLY"))d.usage=MTLTextureUsageRenderTarget;
     return [device newTextureWithDescriptor:d];
 }
 int main(int argc,char **argv){@autoreleasepool{try{
     need(argc>=3,"usage: anr_live_test <root> <runtime> [metal4|classic] [--bench-cpu|--bench-3x]");
     const bool bench3x = argc == 5 && !strcmp(argv[4], "--bench-3x");
     setenv("FSR4_ROOT",argv[1],1);setenv("FSR4_ANR_RUNTIME",argv[2],1);setenv("FSR4_FG","anr",1);
-    setenv("FSR4_ANR_STATUS_DISABLED","1",1);setenv("FSR4_FG_SETTINGS","none",1);
+    // Per-game status, in a folder that the first write has to create.
+    char statusRoot[]="/tmp/anr-live-status-XXXXXX";need(mkdtemp(statusRoot)!=nullptr,"status directory failed");
+    const std::string statusFolder=std::string(statusRoot)+"/anr-status",statusPath=statusFolder+"/game.conf";
+    setenv("FSR4_ANR_STATUS",statusPath.c_str(),1);setenv("FSR4_FG_SETTINGS","none",1);
     const bool metal4=argc>3&&!strcmp(argv[3],"metal4");
     setenv("FSR4_ANR_COLOR","pq10",1);
     id<MTLDevice> device=MTLCreateSystemDefaultDevice();need(device!=nil,"no device");
@@ -130,13 +135,15 @@ int main(int argc,char **argv){@autoreleasepool{try{
     // Exercise the same handoff as a presenter while controlling when the
     // extra texture becomes available again. No drawable or display wait.
     auto takeExtra = [&](uint64_t &ticket) {
-        void *raw = nullptr;
-        const int eventKind = fsr4_anr_on_present_event((__bridge void *)device, &raw, nullptr, &ticket);
-        need(eventKind == 1 && raw && ticket, "missing extra frame or ticket");
-        return (__bridge_transfer id<MTLTexture>)raw;
+        Fsr4AnrPresent plan = {};
+        const int eventKind = fsr4_anr_on_present_event((__bridge void *)device, &plan);
+        need(eventKind == 1 && plan.extraTexture && plan.ticket, "missing extra frame or ticket");
+        need(plan.displayTime > 0 && plan.extraDisplayTime > plan.displayTime, "generated frames are out of order");
+        ticket = plan.ticket;
+        return (__bridge_transfer id<MTLTexture>)plan.extraTexture;
     };
     auto finishReal = [&] {
-        const int eventKind = fsr4_anr_on_present_event((__bridge void *)device, nullptr, nullptr, nullptr);
+        const int eventKind = fsr4_anr_on_present_event((__bridge void *)device, nullptr);
         need(eventKind == 2, "missing real-frame pacing event");
     };
     if (bench3x || (argc == 5 && !strcmp(argv[4], "--bench-cpu"))) {
@@ -213,21 +220,22 @@ int main(int argc,char **argv){@autoreleasepool{try{
     }
     fsr4_anr_get_status(&s);need(s.generated==8,"pipelined frames fell back or overwrote a slot");
     auto readback=[device newBufferWithLength:size_t(w)*h*bpp options:MTLResourceStorageModeShared];
-    auto readOutput=[&]{
+    auto readTexture=[&](id<MTLTexture> source,unsigned left,unsigned top){
     if(metal4){auto cb=[device newCommandBuffer];[allocator reset];[cb beginCommandBufferWithAllocator:allocator];
         MTLResidencySetDescriptor *rd=[MTLResidencySetDescriptor new];rd.initialCapacity=2;
         auto residency=[device newResidencySetWithDescriptor:rd error:&error];need(residency!=nil,"readback residency missing");
-        [residency addAllocation:out];[residency addAllocation:readback];[residency commit];[cb useResidencySet:residency];
+        [residency addAllocation:source];[residency addAllocation:readback];[residency commit];[cb useResidencySet:residency];
         auto enc=[cb computeCommandEncoder];[enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-        [enc copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1)
+        [enc copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(left,top,0) sourceSize:MTLSizeMake(w,h,1)
             toBuffer:readback destinationOffset:0 destinationBytesPerRow:w*bpp destinationBytesPerImage:size_t(w)*h*bpp];
         [enc endEncoding];[cb endCommandBuffer];id<MTL4CommandBuffer> buffers[]={cb};[q4 commit:buffers count:1];
         [q4 signalEvent:event value:++token];need([event waitUntilSignaledValue:token timeoutMS:20000],"readback timeout");
     }else{auto cb=[q commandBuffer];auto enc=[cb blitCommandEncoder];
-        [enc copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1)
+        [enc copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(left,top,0) sourceSize:MTLSizeMake(w,h,1)
             toBuffer:readback destinationOffset:0 destinationBytesPerRow:w*bpp destinationBytesPerImage:size_t(w)*h*bpp];
         [enc endEncoding];[cb commit];[cb waitUntilCompleted];need(cb.status==MTLCommandBufferStatusCompleted,"readback failed");}
     };
+    auto readOutput=[&]{readTexture(out,0,0);};
     readOutput();
     const auto *actual=(const uint32_t*)readback.contents;double errorSum=0;unsigned maxDiff=0;
     if(colorFormat==MTLPixelFormatRGBA16Float){const auto *a=(const _Float16*)readback.contents,*b=(const _Float16*)hdr.data();
@@ -406,8 +414,16 @@ int main(int argc,char **argv){@autoreleasepool{try{
             present(sibling);
             present(game, step == 0);
         }
-        encode(); // Retire completed Metal 4 slots.
-        fsr4_anr_get_status(&s);
+        auto waitForExtras = [&](uint64_t count) {
+            // The presenter thread returns extra frames after their display slot.
+            for (unsigned i = 0; i < 200; ++i) {
+                fsr4_anr_get_status(&s);
+                if (s.generatedExtra3x >= count) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        encode();
+        waitForExtras(2);
         extra3xCount = s.generatedExtra3x;
         need(extra3xCount == 2, "wrong number of inserted t=2/3 frames");
 
@@ -427,13 +443,11 @@ int main(int argc,char **argv){@autoreleasepool{try{
 
             // Simulate direct presentation in reverse order of encoding.
             auto bindOutput = [&](CAMetalLayer *layer, id<MTLTexture> output) {
-                void *raw = nullptr;
-                uint64_t directTicket = 0;
-                int phase = fsr4_anr_on_drawable_present((__bridge void *)layer, (__bridge void *)output,
-                                                          metal4, &raw, nullptr, &directTicket);
-                id<MTLTexture> direct = (__bridge_transfer id<MTLTexture>)raw;
-                need(phase == 1 && direct && directTicket, "direct output handoff failed");
-                fsr4_anr_release_extra_ticket(directTicket, 0);
+                Fsr4AnrPresent plan = {};
+                int phase = fsr4_anr_on_drawable_present((__bridge void *)layer, (__bridge void *)output, metal4, &plan);
+                id<MTLTexture> direct = (__bridge_transfer id<MTLTexture>)plan.extraTexture;
+                need(phase == 1 && direct && plan.ticket, "direct output handoff failed");
+                fsr4_anr_release_extra_ticket(plan.ticket, 0);
                 present(layer);
             };
             bindOutput(sibling, otherOutput);
@@ -458,7 +472,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
             present(game);
             present(sibling);
             encode();
-            fsr4_anr_get_status(&s);
+            waitForExtras(extra3xCount + 2);
             need(s.generatedExtra3x == extra3xCount + 2, "lost an insertion on a shared queue");
             extra3xCount = s.generatedExtra3x;
             encodeInterpolator(other);
@@ -495,7 +509,7 @@ int main(int argc,char **argv){@autoreleasepool{try{
     need(fsr4_anr_encode_frame(&check)==0,"UI extent mismatch was accepted");
     fsr4_anr_get_status(&s);need(strstr(s.reason,"UI texture extent/device mismatch"),"UI extent diagnostic missing");
     check.ui=(__bridge void*)out;need(fsr4_anr_encode_frame(&check)==0,"read/write UI alias was accepted");
-    fsr4_anr_get_status(&s);need(strstr(s.reason,"UI aliases FG output"),"UI alias diagnostic missing");
+    fsr4_anr_get_status(&s);need(strstr(s.reason,getenv("ANR_TEST_RENDER_ONLY")?"UI texture must be shader-readable":"UI aliases FG output"),"UI alias diagnostic missing");
     auto wrongUI=texture(device,w,h,testSdr?MTLPixelFormatRGB10A2Unorm:MTLPixelFormatBGRA8Unorm);check.ui=(__bridge void*)wrongUI;
     need(fsr4_anr_encode_frame(&check)==0,"UI color format mismatch was accepted");
     fsr4_anr_get_status(&s);need(strstr(s.reason,"UI and scene color formats differ"),"UI format diagnostic missing");
@@ -567,6 +581,17 @@ int main(int argc,char **argv){@autoreleasepool{try{
             const auto *stored = (const uint8_t *)readback.contents;
             for (size_t i = 0; i < sceneBytes.size(); ++i) need(abs(int(stored[i]) - sceneBytes[i]) <= 1, "cut sRGB write was double encoded");
         }
+        // The same cut, written into the middle of a larger game texture.
+        auto padded = texture(device, w + 16, h + 16, colorFormat, true);
+        check.output = (__bridge void *)padded;
+        check.outputOffsetX = 5;
+        check.outputOffsetY = 7;
+        scene(false);
+        need(submit() == 1, "offset output rejected");
+        readTexture(padded, 5, 7);
+        if (!testSrgbView) need(!memcmp(readback.contents, sceneBytes.data(), sceneBytes.size()), "offset output is misplaced");
+        check.output = (__bridge void *)out;
+        check.outputOffsetX = check.outputOffsetY = 0;
         MTLPixelFormat depthFormat = MTLPixelFormatDepth16Unorm;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -591,6 +616,9 @@ int main(int argc,char **argv){@autoreleasepool{try{
     }
     fprintf(stdout,"ANR live MetalFX %s hook passed (%ux%u, generated=%llu primed=%llu extra3x=%llu, %u exact HUD pixels, 3 changing UI modes in flight, unsafe UI rejected)\n",
             metal4?"Metal4":"Metal3",w,h,(unsigned long long)s.generated,(unsigned long long)s.primed,(unsigned long long)extra3xCount,hudPixels);
+    NSString *published=[NSString stringWithContentsOfFile:@(statusPath.c_str()) encoding:NSUTF8StringEncoding error:nil];
+    need([published containsString:@"\ngenerated="]&&![published containsString:@"\ngenerated=0\n"],"per-game status missing");
+    unlink(statusPath.c_str());rmdir(statusFolder.c_str());rmdir(statusRoot);
     unlink(preference.c_str());rmdir(preferenceDirectory);
     return 0;
 }catch(const std::exception &e){fprintf(stderr,"ANR live test: %s\n",e.what());return 1;}}}

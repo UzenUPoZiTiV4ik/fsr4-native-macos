@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 extern id<MTLLibrary> fsr4_anr_helpers(id<MTLDevice>, NSString *, NSError **);
 #ifdef FSR4_NATIVE_OVERRIDE
@@ -152,6 +153,8 @@ struct PresentResources {
     std::map<MTLPixelFormat, id<MTLRenderPipelineState>> renderPSOs;
     bool queueHookReady = false;
     Metal4PresentSlot m4Slots[kPresentSlots];
+    id<MTLSharedEvent> readyEvent = nil;
+    uint64_t readyValue = 0;
 };
 
 static std::map<uintptr_t, PresentResources> g_presentRes;
@@ -165,7 +168,7 @@ static char pendingPresentKey;
 @public
     id drawable;
     id<MTLTexture> extraTexture;
-    double stepSeconds;
+    double displayTime;
     uint64_t ticket;
     AnrPendingPresent *next;
 }
@@ -254,8 +257,7 @@ static void retireCompletedM4SlotsForDevice(id<MTLDevice> device) {
     for (unsigned i = 0; i < retiredCount; ++i) fsr4_anr_release_extra_ticket(retired[i], 1);
 }
 
-static id acquireExtraDrawable(id drawable1, id<MTLDevice> device, uint64_t ticket, double *outWaitSec) {
-    if (outWaitSec) *outWaitSec = 0.0;
+static id acquireExtraDrawable(id drawable1, id<MTLDevice> device) {
     SEL layerSel = @selector(layer);
     if (!drawable1 || ![drawable1 respondsToSelector:layerSel]) return nil;
     id layer = ((id(*)(id, SEL))objc_msgSend)(drawable1, layerSel);
@@ -272,18 +274,40 @@ static id acquireExtraDrawable(id drawable1, id<MTLDevice> device, uint64_t tick
     }
     SEL nextSel = @selector(nextDrawable);
     if (![layer respondsToSelector:nextSel]) return nil;
-    const auto t0 = std::chrono::steady_clock::now();
     id d2 = ((id(*)(id, SEL))objc_msgSend)(layer, nextSel);
-    const double waitSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (outWaitSec) *outWaitSec = waitSec;
-    if (waitSec > 0.0015) {
-        fsr4_anr_report_present_stall(ticket, waitSec);
-    }
     if (!d2) return nil;
     SEL texSel = @selector(texture);
     id<MTLTexture> dst = [d2 respondsToSelector:texSel] ? ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(d2, texSel) : nil;
     if (!dst || dst.device != device || dst.width < 64 || dst.height < 64) return nil;
     return d2;
+}
+
+// Metal 4 queues report completion through events. Signal right after the
+// game's first generated frame, before our copy waits for a drawable.
+static void reportWhenReady(id<MTL4CommandQueue> queue, uint64_t ticket) {
+    static MTLSharedEventListener *listener = [MTLSharedEventListener new];
+    id<MTLSharedEvent> event = nil;
+    uint64_t value = 0;
+    {
+        std::lock_guard<std::mutex> lock(presentMutex);
+        auto &res = g_presentRes[(uintptr_t)(__bridge void *)queue.device];
+        if (!res.readyEvent) res.readyEvent = [queue.device newSharedEvent];
+        event = res.readyEvent;
+        value = ++res.readyValue;
+    }
+    if (!event) return;
+    [event notifyListener:listener atValue:value block:^(id<MTLSharedEvent>, uint64_t) {
+        // Same clock as GPUEndTime and drawable presentation times.
+        fsr4_anr_report_ready(ticket, double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9);
+    }];
+    [queue signalEvent:event value:value];
+}
+
+// For the status file: when each frame really appeared.
+static void reportWhenDisplayed(id<MTLDrawable> drawable, uint64_t ticket, int phase) {
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        fsr4_anr_report_displayed(ticket, phase, shown.presentedTime);
+    }];
 }
 
 static bool layerFramebufferOnly(id drawable) {
@@ -298,20 +322,17 @@ static bool layerFramebufferOnly(id drawable) {
 }
 
 static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4, id drawable1,
-                              id<MTLTexture> extraTex, double stepSec, uint64_t ticket) {
+                              id<MTLTexture> extraTex, double displayTime, uint64_t ticket) {
     if (!device || !queue4 || !drawable1 || !extraTex) {
         fsr4_anr_release_extra_ticket(ticket, 0);
         return;
     }
     ScopedExtraPresentGuard guard;
-    double waitSec = 0.0;
-    id d2 = acquireExtraDrawable(drawable1, device, ticket, &waitSec);
+    id d2 = acquireExtraDrawable(drawable1, device);
     if (!d2) {
         fsr4_anr_release_extra_ticket(ticket, 0);
         return;
     }
-    // If nextDrawable already blocked heavily, present immediately to drain backlog.
-    if (waitSec > 0.012) stepSec = 0.0;
     id<MTLTexture> dst = ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(d2, @selector(texture));
 
     uint64_t retired[kPresentSlots] = {};
@@ -402,28 +423,23 @@ static void submitExtraMetal4(id<MTLDevice> device, id<MTL4CommandQueue> queue4,
     [queue4 commit:cbs count:1];
     [queue4 signalEvent:ev value:sigVal];
     [queue4 signalDrawable:d2];
-    if (stepSec > 0.0 && [d2 respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
-        ((void(*)(id, SEL, CFTimeInterval))objc_msgSend)(d2, @selector(presentAfterMinimumDuration:), stepSec);
-    } else {
-        ((void(*)(id, SEL))objc_msgSend)(d2, @selector(present));
-    }
+    reportWhenDisplayed(d2, ticket, 1);
+    [(id<MTLDrawable>)d2 presentAtTime:displayTime];
 }
 
 static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
-                              id<MTLTexture> extraTex, double stepSec, uint64_t ticket) {
+                              id<MTLTexture> extraTex, double displayTime, uint64_t ticket) {
     if (!queue3 || !drawable1 || !extraTex) {
         fsr4_anr_release_extra_ticket(ticket, 0);
         return;
     }
     ScopedExtraPresentGuard guard;
     id<MTLDevice> device = queue3.device;
-    double waitSec = 0.0;
-    id d2 = acquireExtraDrawable(drawable1, device, ticket, &waitSec);
+    id d2 = acquireExtraDrawable(drawable1, device);
     if (!d2) {
         fsr4_anr_release_extra_ticket(ticket, 0);
         return;
     }
-    if (waitSec > 0.012) stepSec = 0.0;
     id<MTLTexture> dst = ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(d2, @selector(texture));
     const bool fbOnly = layerFramebufferOnly(d2);
     const bool exactCopy = !fbOnly && extraTex.pixelFormat == dst.pixelFormat
@@ -477,11 +493,8 @@ static void submitExtraMetal3(id<MTLCommandQueue> queue3, id drawable1,
         (void)keepSrc;
         fsr4_anr_release_extra_ticket(ticket, done.status == MTLCommandBufferStatusCompleted ? 1 : 0);
     }];
-    if (stepSec > 0.0) {
-        [cb2 presentDrawable:d2 afterMinimumDuration:stepSec];
-    } else {
-        [cb2 presentDrawable:d2];
-    }
+    reportWhenDisplayed(d2, ticket, 1);
+    [cb2 presentDrawable:d2 atTime:displayTime];
     [cb2 commit];
 }
 
@@ -501,16 +514,14 @@ static void hookedQueue4SignalDrawable(id self, SEL sel, id drawable) {
     if (orig) ((void(*)(id, SEL, id))orig)(self, sel, drawable);
 }
 
-static int routePresent(id drawable, id<MTLDevice> device, bool metal4,
-                        void **extra, double *step, uint64_t *ticket) {
+static int routePresent(id drawable, id<MTLDevice> device, bool metal4, Fsr4AnrPresent *event) {
     if (![drawable respondsToSelector:@selector(layer)] || ![drawable respondsToSelector:@selector(texture)]) {
         return 0;
     }
     id layer = ((id(*)(id, SEL))objc_msgSend)(drawable, @selector(layer));
     id<MTLTexture> texture = ((id<MTLTexture>(*)(id, SEL))objc_msgSend)(drawable, @selector(texture));
     if (!layer || !texture || texture.device != device) return 0;
-    return fsr4_anr_on_drawable_present((__bridge void *)layer, (__bridge void *)texture,
-                                        metal4, extra, step, ticket);
+    return fsr4_anr_on_drawable_present((__bridge void *)layer, (__bridge void *)texture, metal4, event);
 }
 
 static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval duration) {
@@ -539,21 +550,21 @@ static void handleDrawablePresent(id self, SEL, bool hasDuration, CFTimeInterval
         return;
     }
 
-    void *extraRaw = nullptr;
-    double stepSec = 0.0;
-    uint64_t ticket = 0;
-    const int event = routePresent(self, q4.device, true, &extraRaw, &stepSec, &ticket);
-    if (event == 1 && extraRaw) {
-        id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)extraRaw;
-        // Present I_{1/3} with 1/3 pacing, then immediately submit & present I_{2/3}.
-        const double pace = stepSec > 0.0 ? stepSec : duration;
-        callOriginal(pace > 0.0, pace);
-        submitExtraMetal4(q4.device, q4, self, extraTex, stepSec, ticket);
+    Fsr4AnrPresent plan = {};
+    const int event = routePresent(self, q4.device, true, &plan);
+    if (event == 1 && plan.extraTexture) {
+        id<MTLTexture> extraTex = (__bridge_transfer id<MTLTexture>)plan.extraTexture;
+        // Queue I_{1/3}, then I_{2/3} right behind it. The display times keep them apart.
+        reportWhenReady(q4, plan.ticket);
+        reportWhenDisplayed(self, plan.ticket, 0);
+        [(id<MTLDrawable>)self presentAtTime:plan.displayTime];
+        submitExtraMetal4(q4.device, q4, self, extraTex, plan.extraDisplayTime, plan.ticket);
         return;
     }
-    if (event == 2 && stepSec > 0.0) {
-        // OutputReal (R_n) following inserted I_{2/3}: pace with stepSec.
-        callOriginal(true, stepSec);
+    if (event == 2) {
+        // OutputReal (R_n) following inserted I_{2/3}.
+        reportWhenDisplayed(self, plan.ticket, 2);
+        [(id<MTLDrawable>)self presentAtTime:plan.displayTime];
         return;
     }
     callOriginal(hasDuration, duration);
@@ -598,18 +609,18 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
 
     id<MTLCommandBuffer> cb = self;
     id<MTLDevice> dev = cb.device;
-    void *extraRaw = nullptr;
-    double stepSec = 0.0;
-    uint64_t ticket = 0;
-    const int event = routePresent(drawable, dev, false, &extraRaw, &stepSec, &ticket);
-    if (event == 1 && extraRaw) {
+    Fsr4AnrPresent plan = {};
+    const int event = routePresent(drawable, dev, false, &plan);
+    if (event == 1 && plan.extraTexture) {
         AnrPendingPresent *pending = [AnrPendingPresent new];
         pending->drawable = drawable;
-        pending->extraTexture = (__bridge_transfer id<MTLTexture>)extraRaw;
-        pending->stepSeconds = stepSec;
-        pending->ticket = ticket;
-        const double pace = stepSec > 0.0 ? stepSec : duration;
-        callOriginal(pace > 0.0, pace);
+        pending->extraTexture = (__bridge_transfer id<MTLTexture>)plan.extraTexture;
+        pending->displayTime = plan.extraDisplayTime;
+        pending->ticket = plan.ticket;
+        const uint64_t ticket = plan.ticket;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { fsr4_anr_report_ready(ticket, done.GPUEndTime); }];
+        reportWhenDisplayed(drawable, ticket, 0);
+        [cb presentDrawable:drawable atTime:plan.displayTime];
         AnrPendingPresent *tail = objc_getAssociatedObject(self, &pendingPresentKey);
         if (tail) {
             while (tail->next) tail = tail->next;
@@ -619,8 +630,9 @@ static void handleCB3Present(id self, SEL, id drawable, bool hasDuration, CFTime
         }
         return;
     }
-    if (event == 2 && stepSec > 0.0) {
-        callOriginal(true, stepSec);
+    if (event == 2) {
+        reportWhenDisplayed(drawable, plan.ticket, 2);
+        [cb presentDrawable:drawable atTime:plan.displayTime];
         return;
     }
     callOriginal(hasDuration, duration);
@@ -646,7 +658,7 @@ static void hookedCB3Commit(id self, SEL sel) {
     id<MTLCommandBuffer> cb = self;
     while (pending) {
         submitExtraMetal3(cb.commandQueue, pending->drawable, pending->extraTexture,
-                          pending->stepSeconds, pending->ticket);
+                          pending->displayTime, pending->ticket);
         pending->ticket = 0; // submitExtraMetal3 owns completion or cancellation now.
         pending = pending->next;
     }
@@ -1060,7 +1072,13 @@ __attribute__((constructor)) static void initializeFG() {
 #ifdef FSR4_NATIVE_OVERRIDE
         if (!getenv("FSR4_ROOT")) fsr4_configure_provider();
         if (!getenv("FSR4_GLOBAL_MODE")) return;
-        if (!getenv("FSR4_BOTTLE_ASSETS")) setenv("FSR4_ANR_STATUS_DISABLED", "1", 1);
+        if (!getenv("FSR4_BOTTLE_ASSETS")) {
+            // Always overwrite: Wine passes the parent's path on to every child process.
+            NSString *game = [NSProcessInfo.processInfo.processName stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+            NSString *status = [NSHomeDirectory() stringByAppendingFormat:
+                @"/Library/Caches/fsr4-native-macos/anr-status/%@.conf", game];
+            setenv("FSR4_ANR_STATUS", status.fileSystemRepresentation, 1);
+        }
 #endif
         if (getenv("FSR4_GLOBAL_MODE")) {
             NSString *support = [NSHomeDirectory() stringByAppendingPathComponent:

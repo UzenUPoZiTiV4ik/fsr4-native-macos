@@ -3,6 +3,7 @@
 // Supports ANR FG-V.B20 (dynamic resolution 640x360..7680x4320, native srgb8/pq10/scrgb16,
 // 2x and 3x dual-phase interpolation) as well as legacy FG-V.B14 (fixed 1080p/1440p/2160p 2x).
 #include "anr_live.h"
+#include "anr_pacing.h"
 #include "anr_runtime.h"
 #include "fsr4_fg_settings.h"
 #import <Foundation/Foundation.h>
@@ -13,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -40,8 +42,6 @@ namespace {
 constexpr uint32_t kNativeEncodingBit = 8u;
 constexpr uint32_t kRenderDmBit = 16u;
 constexpr unsigned kFrameSlots = 8u;
-constexpr unsigned kPacingWindow = 9u;
-constexpr double kPacingHeadroom = 0.90;
 constexpr auto kPresentTimeout = std::chrono::milliseconds(250);
 
 using Convert = Fsr4AnrConvert;
@@ -55,14 +55,16 @@ constexpr size_t kHelpers = static_cast<size_t>(Helper::Count);
 constexpr size_t kStatsOffset = 16;
 constexpr size_t kVoteOffset = 48;
 constexpr size_t kCutOffset = 64;
+constexpr size_t kDrawOriginOffset = 384; // in FrameSlot::constants, after both Convert copies
 constexpr size_t kLumaBytes = 2 * 320 * 180 * sizeof(uint16_t);
 
 struct FrameSlot {
     id<MTLBuffer> constants = nil, completion = nil;
     id<MTL4ArgumentTable> args[kHelpers] = {};
     id<MTLResidencySet> residency = nil;
-    std::array<uintptr_t, 17> residencyKey = {};
+    std::array<uintptr_t, 18> residencyKey = {};
     id<MTLTexture> extraOutput = nil;
+    id<MTL4ArgumentTable> drawArgs = nil;
     NSArray *resources = nil;
     id<MTLFence> fence = nil;
     bool busy = false;
@@ -81,7 +83,8 @@ struct PendingExtra {
     uint64_t ticket;
     id<MTLTexture> texture;
     uint64_t outputId;
-    double stepSeconds;
+    double arrival;
+    anr::PresentPacer::Targets displayTimes;
     std::chrono::steady_clock::time_point created;
     // After handoff only the presenter can release the ticket.
     bool waitingReal = false;
@@ -93,7 +96,10 @@ struct View {
     id<MTLDevice> device = nil;
     std::unique_ptr<anr::Runtime> runtime;
     id<MTLTexture> color = nil, depth = nil, motion = nil, generated = nil;
+    // Stands in for a game output without shader-write usage.
+    id<MTLTexture> writableOutput = nil;
     id<MTLComputePipelineState> pipelines[kHelpers] = {};
+    id<MTLRenderPipelineState> drawOutput = nil;
     id<MTLBuffer> fits = nil, uiHistory = nil, slopes = nil, luma = nil, cutCells = nil;
     FrameSlot slots[kFrameSlots];
     unsigned activeSlot = 0, nextSlot = 0;
@@ -109,10 +115,7 @@ struct View {
     MTLPixelFormat outputFormat = MTLPixelFormatInvalid;
     bool history = false, swapPending = false, failed = false;
     std::chrono::steady_clock::time_point lastFrame, nextUIStats;
-    std::array<double, kPacingWindow> frameDeltas = {};
-    unsigned frameDeltaCount = 0, frameDeltaCursor = 0;
-    double pacedDeltaSec = 1.0 / 60.0;
-    double stallScale = 1.0;
+    anr::PresentPacer pacer;
     std::deque<PendingExtra> pendingExtras;
     __weak id presentLayer = nil;
     bool presentMetal4 = false;
@@ -169,12 +172,23 @@ struct RuntimePathCache {
     std::map<std::pair<uint32_t, uint32_t>, std::string> resolutions;
 };
 
+// One 3x cycle handed to the display, until all its frames were shown.
+struct ShownCycle {
+    uint64_t ticket;
+    std::weak_ptr<View> view;
+    double arrival;
+    anr::PresentPacer::Targets targets, shown;
+    unsigned reported = 0;
+};
+
 struct LiveState {
     std::mutex mutex;
     std::map<Key, std::shared_ptr<View>> views;
     std::vector<std::shared_ptr<View>> retired;
     std::map<Key, Failure> failures;
     std::map<uint64_t, std::pair<std::weak_ptr<View>, unsigned>> inFlightExtraTickets;
+    std::deque<ShownCycle> shownCycles;
+    double lastShown = 0.0, lastShownTarget = 0.0;
     uint64_t nextExtraTicket = 1;
     int selectedMode = 0;
     Fsr4AnrStatus status = {};
@@ -265,6 +279,12 @@ void prune_stale_extras_locked(LiveState &state, View &view, std::chrono::steady
 void write_status_file(const std::string &path, const std::string &payload) {
     const std::string temporary = path + ".tmp";
     FILE *f = fopen(temporary.c_str(), "w");
+    if (!f && errno == ENOENT) {
+        NSString *folder = [@(path.c_str()) stringByDeletingLastPathComponent];
+        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES
+                                                 attributes:nil error:nil];
+        f = fopen(temporary.c_str(), "w");
+    }
     if (!f) return;
     fwrite(payload.data(), 1, payload.size(), f);
     fclose(f);
@@ -279,13 +299,18 @@ void publish(bool sync = false) {
     if (const char *disabled = getenv("FSR4_ANR_STATUS_DISABLED")) {
         if (!strcmp(disabled, "1")) return;
     }
+    // Games outside a CrossOver bottle share one runtime, so each has its own file.
+    const char *gameStatus = getenv("FSR4_ANR_STATUS");
+    const bool perGame = gameStatus && *gameStatus;
+    // Launchers and Wine services load the hook too, but never generate frames.
+    if (perGame && !status.encodes) return;
     const char *root = getenv("FSR4_ROOT");
-    if (!root || !*root) return;
+    if (!perGame && (!root || !*root)) return;
     const auto now = std::chrono::steady_clock::now();
     if (!sync && lastPublish.time_since_epoch().count() && now - lastPublish < std::chrono::milliseconds(500)) return;
     if (!sync && state.statusWriteInFlight.exchange(true, std::memory_order_acq_rel)) return;
     lastPublish = now;
-    const std::string path = std::string(root) + "/dist/crossover/fg-status.conf";
+    const std::string path = perGame ? gameStatus : std::string(root) + "/dist/crossover/fg-status.conf";
     const char *uiMode = status.uiMode == FSR4_ANR_UI_PRECOMPOSITED ? "precomposited-adaptive" :
         status.uiMode == FSR4_ANR_UI_OVERLAY ? "premultiplied-overlay" : "none";
     const int selMode = state.selectedMode;
@@ -298,7 +323,8 @@ void publish(bool sync = false) {
         "ui_policy=temporal-tile-fit-vb20\nui_samples=%u\nui_raw_changed=%u\nui_soft=%u\nui_opaque=%u\nui_opacity_mean=%.6f\n"
         "motion_scale_x=%.6f\nmotion_scale_y=%.6f\nanr_motion_scale_x=%.6f\nanr_motion_scale_y=%.6f\n"
         "selected_mode=%s\nnative_passthrough=%d\nanr_configured=%d\nmultiplier=%u\ngenerated_extra_3x=%llu\n"
-        "release=%s\nencoding=%s\nmpp_active=%d\n",
+        "release=%s\nencoding=%s\nmpp_active=%d\n"
+        "pacing_error_ms=%.2f\ndisplayed_fps=%.1f\nskipped_3x=%llu\n",
         (long)time(nullptr), (int)getpid(), status.active, status.reason, status.width, status.height,
         (unsigned long long)status.encodes, (unsigned long long)status.generated,
         (unsigned long long)status.primed, (unsigned long long)status.fallbacks,
@@ -314,7 +340,9 @@ void publish(bool sync = false) {
         (unsigned long long)status.generatedExtra3x,
         status.release[0] ? status.release : "",
         status.encodingName[0] ? status.encodingName : "",
-        status.mppActive);
+        status.mppActive,
+        status.pacingErrorMs, status.displayIntervalMs > 0 ? 1000.0 / status.displayIntervalMs : 0.0,
+        (unsigned long long)status.skipped3x);
     if (len <= 0) {
         if (!sync) state.statusWriteInFlight.store(false, std::memory_order_release);
         return;
@@ -331,23 +359,32 @@ void publish(bool sync = false) {
     }
 }
 
-void update_pacing_delta(View &v, double wallDt) {
-    if (!(wallDt >= 1.0 / 360.0 && wallDt <= 0.25)) return;
-    v.frameDeltas[v.frameDeltaCursor] = wallDt;
-    v.frameDeltaCursor = (v.frameDeltaCursor + 1u) % kPacingWindow;
-    if (v.frameDeltaCount < kPacingWindow) ++v.frameDeltaCount;
-    std::array<double, kPacingWindow> sorted = v.frameDeltas;
-    std::sort(sorted.begin(), sorted.begin() + v.frameDeltaCount);
-    // Lower-trimmed median (~40th percentile) ignores hitch spikes and reacts
-    // quickly when scene load drops so 3x pacing cannot trap FPS at half-refresh.
-    const double trimmed = sorted[(v.frameDeltaCount * 2u) / 5u];
-    if (trimmed < v.pacedDeltaSec * 0.85) {
-        v.pacedDeltaSec = v.pacedDeltaSec * 0.25 + trimmed * 0.75;
-    } else {
-        v.pacedDeltaSec = v.pacedDeltaSec * 0.50 + trimmed * 0.50;
+// How far the time between two frames on screen is from the time that passed
+// in the game. Shown to the user, because FPS alone hides uneven pacing.
+void record_display_error(LiveState &state, const ShownCycle &cycle) {
+    for (unsigned i = 0; i < anr::PresentPacer::kFrames; ++i) {
+        const double shown = cycle.shown[i], target = cycle.targets[i];
+        if (!(shown > 0.0)) {
+            ++state.status.skipped3x;
+            state.lastShown = 0.0;
+            continue;
+        }
+        const double gap = shown - state.lastShown;
+        if (state.lastShown > 0.0 && gap > 0.0 && gap < 0.25) {
+            const double error = std::fabs(gap - (target - state.lastShownTarget)) * 1e3;
+            auto &status = state.status;
+            status.pacingErrorMs += (error - status.pacingErrorMs) * 0.02;
+            status.displayIntervalMs += (gap * 1e3 - status.displayIntervalMs) * (status.displayIntervalMs > 0 ? 0.02 : 1.0);
+        }
+        state.lastShown = shown;
+        state.lastShownTarget = target;
     }
-    // Gently relax closed-loop nextDrawable backpressure back toward 1.0.
-    v.stallScale = std::min(1.0, v.stallScale + 0.03);
+}
+
+// The clock of CACurrentMediaTime and drawable presentation times. Unlike
+// steady_clock it stops while the Mac sleeps.
+double display_clock() {
+    return double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9;
 }
 
 int reject(const char *why) {
@@ -553,6 +590,15 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
             return {};
         }
     }
+    // Optional: only needed for outputs without shader-write usage.
+    MTLRenderPipelineDescriptor *drawDescriptor = [MTLRenderPipelineDescriptor new];
+    drawDescriptor.vertexFunction = [library newFunctionWithName:@"anr_present_vs"];
+    drawDescriptor.fragmentFunction = [library newFunctionWithName:@"anr_output_fs"];
+    drawDescriptor.colorAttachments[0].pixelFormat = outputFmt;
+    if (drawDescriptor.vertexFunction && drawDescriptor.fragmentFunction) {
+        v->drawOutput = [v->device newRenderPipelineStateWithDescriptor:drawDescriptor error:&metalError];
+    }
+
     const char *cuts = getenv("FSR4_ANR_SCENE_CUT");
     v->sceneCut = v->runtime->is_v2() && (!cuts || strcmp(cuts, "0") != 0);
     if (v->sceneCut) {
@@ -585,7 +631,9 @@ std::shared_ptr<View> create(const Fsr4AnrFrame &f, MTLPixelFormat outputFmt,
                 return {};
             }
         }
-        if (!slot.residency) {
+        td.maxBufferBindCount = td.maxTextureBindCount = 1;
+        slot.drawArgs = [v->device newArgumentTableWithDescriptor:td error:&metalError];
+        if (!slot.residency || !slot.drawArgs) {
             error = "ANR argument/residency allocation failed";
             return {};
         }
@@ -769,10 +817,57 @@ void encode_helper(View &v, id encoder, bool metal4, Helper pass,
     }
 }
 
+// Draw the finished frame into an output that only allows rendering.
+bool draw_output(View &v, id command, bool metal4, id<MTLTexture> output, uint32_t x, uint32_t y, id<MTLFence> fence) {
+    auto &slot = v.slots[v.activeSlot];
+    const uint32_t origin[2] = {x, y};
+    memcpy((uint8_t *)slot.constants.contents + kDrawOriginOffset, origin, sizeof origin);
+    const bool coversTexture = !x && !y && output.width == v.width && output.height == v.height;
+    const MTLScissorRect area = {x, y, v.width, v.height};
+    auto attach = [&](MTLRenderPassColorAttachmentDescriptor *attachment) {
+        attachment.texture = output;
+        attachment.loadAction = coversTexture ? MTLLoadActionDontCare : MTLLoadActionLoad;
+        attachment.storeAction = MTLStoreActionStore;
+    };
+    if (metal4) {
+        MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+        attach(pass.colorAttachments[0]);
+        id<MTL4RenderCommandEncoder> encoder = [(id<MTL4CommandBuffer>)command renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) return false;
+        [encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        [slot.drawArgs setAddress:slot.constants.gpuAddress + kDrawOriginOffset atIndex:0];
+        [slot.drawArgs setTexture:v.writableOutput.gpuResourceID atIndex:0];
+        [encoder setArgumentTable:slot.drawArgs atStages:MTLRenderStageFragment];
+        [encoder setRenderPipelineState:v.drawOutput];
+        [encoder setScissorRect:area];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        // The game expects the result from a compute pass, so its own barrier may skip fragment work.
+        [encoder barrierAfterStages:MTLStageFragment beforeQueueStages:MTLStageAll
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+        if (fence) [encoder updateFence:fence afterEncoderStages:MTLStageFragment];
+        [encoder endEncoding];
+        return true;
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    attach(pass.colorAttachments[0]);
+    id<MTLRenderCommandEncoder> encoder = [(id<MTLCommandBuffer>)command renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return false;
+    if (fence) [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
+    [encoder setFragmentBuffer:slot.constants offset:kDrawOriginOffset atIndex:0];
+    [encoder setFragmentTexture:v.writableOutput atIndex:0];
+    [encoder setRenderPipelineState:v.drawOutput];
+    [encoder setScissorRect:area];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (fence) [encoder updateFence:fence afterStages:MTLRenderStageFragment];
+    [encoder endEncoding];
+    return true;
+}
+
 void update_slot_residency(FrameSlot &slot, id<MTLTexture> c, id<MTLTexture> d, id<MTLTexture> m,
                            id<MTLTexture> o, id<MTLTexture> ui, View &v) {
     id objs[] = {c, d, m, o, v.color, v.depth, v.motion, v.generated, slot.constants, slot.completion,
-                 ui, slot.extraOutput, v.fits, v.uiHistory, v.slopes, v.luma, v.cutCells};
+                 ui, slot.extraOutput, v.fits, v.uiHistory, v.slopes, v.luma, v.cutCells, v.writableOutput};
     decltype(slot.residencyKey) next = {};
     static_assert(sizeof(objs) / sizeof(objs[0]) == std::tuple_size<decltype(next)>::value);
     for (size_t i = 0; i < next.size(); ++i) next[i] = (uintptr_t)(__bridge void *)objs[i];
@@ -874,9 +969,14 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         if (motion.pixelFormat != MTLPixelFormatRG16Float && motion.pixelFormat != MTLPixelFormatRG32Float) {
             return reject("ANR: motion format unsupported");
         }
-        if (!(output.usage & MTLTextureUsageShaderWrite) || !(color.usage & MTLTextureUsageShaderRead)
-            || !(depth.usage & MTLTextureUsageShaderRead) || !(motion.usage & MTLTextureUsageShaderRead)) {
-            return reject("ANR: FG texture shader usage flags unavailable");
+        if (!(color.usage & MTLTextureUsageShaderRead)) return reject("ANR: FG color is not shader-readable");
+        if (!(depth.usage & MTLTextureUsageShaderRead)) return reject("ANR: FG depth is not shader-readable");
+        if (!(motion.usage & MTLTextureUsageShaderRead)) return reject("ANR: FG motion is not shader-readable");
+        // Some games let only the render pipeline touch the output. ANR then
+        // writes its own texture and draws the finished frame into the game's.
+        const bool renderOnlyOutput = !(output.usage & MTLTextureUsageShaderWrite);
+        if (renderOnlyOutput && !(output.usage & MTLTextureUsageRenderTarget)) {
+            return reject("ANR: FG output allows neither shader writes nor rendering");
         }
 
         const std::string directory = runtime_path(f.uw, f.uh);
@@ -926,6 +1026,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         }
 
         View &v = *view;
+        if (renderOnlyOutput && !v.drawOutput) return reject("ANR: output draw pipeline unavailable");
         v.rw = f.rw;
         v.rh = f.rh;
         read_ui_stats(v);
@@ -961,18 +1062,9 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         snprintf(status.release, sizeof status.release, "%s", v.runtime->release_name().c_str());
         snprintf(status.encodingName, sizeof status.encodingName, "%s", encoding_string(v.runtime->encoding()));
 
-        // Update trimmed-median real-frame interval for 3x presentation pacing.
-        if (priming) {
-            v.frameDeltaCount = 0;
-            v.frameDeltaCursor = 0;
-            v.stallScale = 1.0;
-            if (std::isfinite(f.deltaTime) && f.deltaTime >= 1.0f / 360.0f && f.deltaTime <= 0.25f) {
-                v.pacedDeltaSec = (double)f.deltaTime;
-            }
-        } else if (v.lastFrame.time_since_epoch().count()) {
-            const double wallDt = std::chrono::duration<double>(now - v.lastFrame).count();
-            update_pacing_delta(v, wallDt);
-        }
+        if (priming) v.pacer.reset();
+        const double arrival = display_clock();
+        const auto displayTimes = v.pacer.next(arrival);
         v.lastFrame = now;
         if (v.swapPending) {
             v.runtime->swap_history();
@@ -986,6 +1078,16 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
                 return reject("ANR: 3x extra output texture allocation failed");
             }
         }
+
+        const bool drawsOutput = renderOnlyOutput && !priming;
+        if (drawsOutput && !v.writableOutput) {
+            v.writableOutput = tex(v.device, output.pixelFormat, f.uw, f.uh);
+            if (!v.writableOutput) return reject("ANR: writable output allocation failed");
+        }
+        // Every compute pass below writes here instead of the game's texture.
+        id<MTLTexture> target = drawsOutput ? v.writableOutput : output;
+        const uint32_t targetX = drawsOutput ? 0 : f.outputOffsetX;
+        const uint32_t targetY = drawsOutput ? 0 : f.outputOffsetY;
 
         const bool uiStats = !priming && status.uiMode == FSR4_ANR_UI_PRECOMPOSITED && now >= v.nextUIStats;
         if (uiStats) v.nextUIStats = now + std::chrono::milliseconds(500);
@@ -1006,14 +1108,16 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             && motion.pixelFormat == MTLPixelFormatRG16Float && (fullDm || (renderDm && v.nativeRenderDm));
         const bool importColor = !directColor && !precomposited;
         const bool importDM = !directDM || importColor;
-        const bool directNativeTarget = !ui && colorNative && !f.outputIsSrgbView
-            && !f.outputOffsetX && !f.outputOffsetY && output.width == f.uw && output.height == f.uh
-            && format_matches_v2_native(output.pixelFormat, v.runtime->encoding());
+        // V.B20 reads its half-finished target back to fill holes.
+        const bool targetReadable = !isV2 || (target.usage & MTLTextureUsageShaderRead);
+        const bool directNativeTarget = targetReadable && !ui && colorNative && !f.outputIsSrgbView
+            && !targetX && !targetY && target.width == f.uw && target.height == f.uh
+            && format_matches_v2_native(target.pixelFormat, v.runtime->encoding());
         const bool directExport = directNativeTarget && !v.sceneCut;
-        const bool directCutExport = directNativeTarget && v.sceneCut && color != output
+        const bool directCutExport = directNativeTarget && v.sceneCut && color != target
             && v.pipelines[(unsigned)Helper::CutCopy] != nil;
         const bool directTarget = directExport || directCutExport;
-        if (!directExport && color == output) return reject("ANR: scene aliases export target");
+        if (!directExport && color == target) return reject("ANR: scene aliases export target");
 
         // Native input and output are independent. Keep any conversion textures
         // once allocated so switching HUD modes does not churn GPU allocations.
@@ -1043,7 +1147,7 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             (uint32_t)status.uiMode | (uiStats ? 256u : 0u), ui_noise_floor(ui ? ui.pixelFormat : color.pixelFormat),
             (uint32_t)f.colorIsSrgbView, (uint32_t)f.outputIsSrgbView, (uint32_t)f.uiIsSrgbView,
             f.colorOffsetX, f.colorOffsetY, f.depthOffsetX, f.depthOffsetY, f.motionOffsetX, f.motionOffsetY,
-            f.outputOffsetX, f.outputOffsetY, (priming ? 0u : (2u | (uint32_t)v.uiHistoryValid)), v.lumaParity,
+            targetX, targetY, (priming ? 0u : (2u | (uint32_t)v.uiHistoryValid)), v.lumaParity,
             f.motionScaleX, f.motionScaleY, ui_format_matches(output.pixelFormat, MTLPixelFormatRGBA8Unorm) ? 255.f :
                 (output.pixelFormat == MTLPixelFormatRGB10A2Unorm ? 1023.f : 0.f)
         };
@@ -1081,19 +1185,19 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         bool ok = !priming || v.runtime->reset_history(command, metal4, error);
         const unsigned phaseCount = priming ? 0 : (want3x ? 2 : 1);
         const double phases[] = {want3x ? 1.0 / 3.0 : 0.5, 2.0 / 3.0};
-        id<MTLTexture> targets[] = {directTarget ? output : v.generated,
+        id<MTLTexture> targets[] = {directTarget ? target : v.generated,
                                     directTarget ? slot.extraOutput : v.generated};
         anr::FrameExtras extras;
         extras.fence = fence;
         if (importDM) {
             extras.import = ^(id enc) {
-                encode_helper(v, enc, metal4, importColor ? Helper::Import : Helper::ImportDM, color, depth, motion, output);
+                encode_helper(v, enc, metal4, importColor ? Helper::Import : Helper::ImportDM, color, depth, motion, target);
             };
         }
         if (v.sceneCut || precomposited) {
             extras.beforePair = ^(id enc, id<MTLBuffer> gpuFrame) {
                 auto run = [&](Helper pass) {
-                    encode_helper(v, enc, metal4, pass, color, depth, motion, output, ui, gpuFrame);
+                    encode_helper(v, enc, metal4, pass, color, depth, motion, target, ui, gpuFrame);
                 };
                 if (precomposited) {
                     run(Helper::Match);
@@ -1122,17 +1226,17 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
         if (directCutExport) {
             extras.exportPhase = ^(id enc, unsigned phase) {
                 encode_helper(v, enc, metal4, phase ? Helper::CutCopyExtra : Helper::CutCopy, color, depth, motion,
-                              phase ? slot.extraOutput : output, ui);
+                              phase ? slot.extraOutput : target, ui);
             };
         } else if (!directExport) {
             extras.exportPhase = ^(id enc, unsigned phase) {
                 encode_helper(v, enc, metal4, phase ? Helper::Extra : Helper::Export, color, depth, motion,
-                              phase ? slot.extraOutput : output, ui);
+                              phase ? slot.extraOutput : target, ui);
             };
         }
-        if (metal4) {
-            extras.retire = ^(id enc) { encode_helper(v, enc, true, Helper::Retire, nil, nil, nil, nil); };
-        }
+        void (^retireSlot)(id) = ^(id enc) { encode_helper(v, enc, true, Helper::Retire, nil, nil, nil, nil); };
+        // The draw below still reads this slot, so it retires after the draw.
+        if (metal4 && !drawsOutput) extras.retire = retireSlot;
         if (ok) {
             id<MTLTexture> pairColor = directColor ? color : v.color;
             id<MTLTexture> pairDepth = importDM ? v.depth : depth;
@@ -1143,16 +1247,20 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
                 : v.runtime->encode_frame_classic(command, pairColor, pairDepth, pairMotion, hardFrame, sizeof hardFrame,
                                                   phases, targets, phaseCount, error, extras);
         }
+        if (ok && drawsOutput) {
+            ok = draw_output(v, command, metal4, output, f.outputOffsetX, f.outputOffsetY, fence);
+            if (!ok) error = "ANR: output draw encoder unavailable";
+        }
         const bool encodedExtra = ok && phaseCount == 2;
-        if (metal4 && !ok) {
-            // A partial frame still owns its slot until any submitted work retires.
+        if (metal4 && (!ok || drawsOutput)) {
+            // A partial or drawn frame still owns its slot until its last submitted work retires.
             auto enc = [(id<MTL4CommandBuffer>)command computeCommandEncoder];
             if (!enc) {
                 v.failed = true;
                 return reject("ANR: completion encoder unavailable; resources retained");
             }
             [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-            extras.retire(enc);
+            retireSlot(enc);
             [enc endEncoding];
         } else if (!metal4) {
             const auto retained = view;
@@ -1183,12 +1291,10 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
             slot.extraInUse = true;
             slot.extraTicket = ticket;
             state.inFlightExtraTickets[ticket] = {view, v.activeSlot};
-            const double stepSec = std::clamp((v.pacedDeltaSec / 3.0) * kPacingHeadroom * v.stallScale,
-                                              1.0 / 360.0, 1.0 / 30.0);
             while (v.pendingExtras.size() >= kFrameSlots - 1u) {
                 drop_extra_locked(state, v);
             }
-            v.pendingExtras.push_back({ticket, slot.extraOutput, output.gpuResourceID._impl, stepSec, now});
+            v.pendingExtras.push_back({ticket, slot.extraOutput, output.gpuResourceID._impl, arrival, displayTimes, now});
         }
 
         if (priming) {
@@ -1217,50 +1323,52 @@ int fsr4_anr_encode_frame(const Fsr4AnrFrame *frame) {
 
 // A layer can present through a different command buffer from the one
 // used for interpolation. Keep both halves of a cycle with the same view.
-static int consume_present_locked(View &view, void **extra, double *step, uint64_t *ticket) {
-    auto &entry = view.pendingExtras.front();
+static int consume_present_locked(LiveState &state, const std::shared_ptr<View> &view, Fsr4AnrPresent *out) {
+    auto &entry = view->pendingExtras.front();
     if (entry.waitingReal) {
-        if (step) *step = entry.stepSeconds;
-        view.pendingExtras.pop_front();
+        if (out) {
+            out->ticket = entry.ticket;
+            out->displayTime = entry.displayTimes[2];
+        }
+        view->pendingExtras.pop_front();
         return 2;
     }
-    if (!extra || !ticket) return 0;
-    *extra = (__bridge_retained void *)entry.texture;
-    *ticket = entry.ticket;
-    if (step) *step = entry.stepSeconds;
+    if (!out) return 0;
+    out->extraTexture = (__bridge_retained void *)entry.texture;
+    out->ticket = entry.ticket;
+    out->displayTime = entry.displayTimes[0];
+    out->extraDisplayTime = entry.displayTimes[1];
+    // Cycles whose callbacks never came must not accumulate.
+    while (state.shownCycles.size() >= kFrameSlots) state.shownCycles.pop_front();
+    state.shownCycles.push_back({entry.ticket, view, entry.arrival, entry.displayTimes, {}});
     entry.texture = nil;
     entry.waitingReal = true;
     return 1;
 }
 
-int fsr4_anr_on_present_event(void *device, void **extra, double *step, uint64_t *ticket) {
-    if (extra) *extra = nullptr;
-    if (step) *step = 0.0;
-    if (ticket) *ticket = 0;
+int fsr4_anr_on_present_event(void *device, Fsr4AnrPresent *out) {
+    if (out) *out = {};
     if (fsr4_anr_selected_mode() != 2) return 0;
 
     // Offscreen tests and replay tools have no layer. Preserve device FIFO.
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     const auto now = std::chrono::steady_clock::now();
-    View *oldest = nullptr;
+    std::shared_ptr<View> oldest;
     for (auto &[key, view] : state.views) {
         if (!view || (device && key.first != (uintptr_t)device)) continue;
         prune_stale_extras_locked(state, *view, now);
         if (view->pendingExtras.empty()) continue;
         if (!oldest || view->pendingExtras.front().ticket < oldest->pendingExtras.front().ticket) {
-            oldest = view.get();
+            oldest = view;
         }
     }
-    return oldest ? consume_present_locked(*oldest, extra, step, ticket) : 0;
+    return oldest ? consume_present_locked(state, oldest, out) : 0;
 }
 
-int fsr4_anr_on_drawable_present(void *layerPtr, void *texturePtr, int metal4,
-                                 void **extra, double *step, uint64_t *ticket) {
-    if (extra) *extra = nullptr;
-    if (step) *step = 0.0;
-    if (ticket) *ticket = 0;
-    if (!layerPtr || !texturePtr || !extra || !ticket || fsr4_anr_selected_mode() != 2) return 0;
+int fsr4_anr_on_drawable_present(void *layerPtr, void *texturePtr, int metal4, Fsr4AnrPresent *out) {
+    if (out) *out = {};
+    if (!layerPtr || !texturePtr || !out || fsr4_anr_selected_mode() != 2) return 0;
 
     id layer = (__bridge id)layerPtr;
     id<MTLTexture> texture = (__bridge id<MTLTexture>)texturePtr;
@@ -1284,13 +1392,13 @@ int fsr4_anr_on_drawable_present(void *layerPtr, void *texturePtr, int metal4,
         if (bound) {
             if (view->pendingExtras.empty()) return 0;
             view->lastPresent = now;
-            return consume_present_locked(*view, extra, step, ticket);
+            return consume_present_locked(state, view, out);
         }
         if (view->pendingExtras.empty() || view->pendingExtras.front().waitingReal) continue;
         auto &entry = view->pendingExtras.front();
         if (textureId && textureId == entry.outputId) {
             bind_layer_locked(*view, layer, now);
-            return consume_present_locked(*view, extra, step, ticket);
+            return consume_present_locked(state, view, out);
         }
         if (candidate) ambiguous = true;
         candidate = view.get();
@@ -1327,16 +1435,28 @@ void fsr4_anr_release_extra_ticket(uint64_t ticket, int presented) {
     }
 }
 
-void fsr4_anr_report_present_stall(uint64_t ticket, double stallSeconds) {
-    if (!ticket || !(stallSeconds > 0.0015)) return;
+void fsr4_anr_report_ready(uint64_t ticket, double finishedTime) {
+    if (!ticket) return;
     auto &state = live_state();
     std::lock_guard<std::mutex> lock(state.mutex);
-    auto it = state.inFlightExtraTickets.find(ticket);
-    if (it == state.inFlightExtraTickets.end()) return;
-    if (auto view = it->second.first.lock()) {
-        const double drop = std::clamp((stallSeconds - 0.0015) * 25.0, 0.04, 0.35);
-        view->stallScale = std::max(0.55, view->stallScale - drop);
+    for (const auto &cycle : state.shownCycles) {
+        if (cycle.ticket != ticket) continue;
+        if (auto view = cycle.view.lock()) view->pacer.ready(cycle.arrival, finishedTime);
+        return;
     }
+}
+
+void fsr4_anr_report_displayed(uint64_t ticket, int phase, double displayedTime) {
+    if (!ticket || phase < 0 || phase >= (int)anr::PresentPacer::kFrames) return;
+    auto &state = live_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const auto cycle = std::find_if(state.shownCycles.begin(), state.shownCycles.end(),
+                                    [&](const ShownCycle &c) { return c.ticket == ticket; });
+    if (cycle == state.shownCycles.end()) return;
+    cycle->shown[phase] = displayedTime;
+    if (++cycle->reported < anr::PresentPacer::kFrames) return;
+    record_display_error(state, *cycle);
+    state.shownCycles.erase(cycle);
 }
 
 void fsr4_anr_invalidate_owner(void *device, void *owner) {
