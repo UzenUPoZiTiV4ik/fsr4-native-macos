@@ -7,7 +7,7 @@
 
 Далее описана отдельная установка из исходников через Python.
 Для неё вариант по умолчанию — **FSR 4.1.2 INT8 Lite**. В панели можно
-переключать **FSR 4.1.2 Exact / FSR 4 (4.0.2) / FSR 4.1.2 Lossy / FSR 4.1.2 Lite / FSR 4.1.2 Lite Lossy**,
+переключать **FSR 4 Full / Lossy / Lite / Lite Lossy** (модель 4.1.2) и **MetalFX V4 / BBR**,
 а для Lossy-режимов дополнительно включать **Fast Beta mode** (Reduced-Grid Beta 3 с `Beta grid`, `Frame skip` и `Skip quality`);
 новая настройка сбрасывает историю на следующем кадре. Краткие команды: [GUIDE.md](GUIDE.md). Преобразование входов:
 [FSR411_INPUT_CONTRACT.md](FSR411_INPUT_CONTRACT.md).
@@ -101,7 +101,7 @@ dist/crossover/backups/Игры.cxbottle.conf
 | `FSR4_ROOT` | оба | корень этого репозитория |
 | `FSR4_REPLACE` | оба | `1` |
 | `FSR4_VERSION` | оба | `4.1.2` по умолчанию |
-| `FSR4_PROFILE` | оба | `int8-lite` по умолчанию, `int8-lite-pixfix`, `int8-lite-lossy`, `lossy2` (FSR 4.1.2 Lossy), `exact-fast` (FSR 4.1.2 Exact), `exact` или `fsr4` (модель 4.0.2) |
+| `FSR4_PROFILE` | оба | `int8-lite` по умолчанию, `int8-lite-pixfix`, `int8-lite-lossy`, `lossy2` (FSR 4.1.2 Lossy), `exact-fast` (FSR 4 Full), `exact`, `metalfx-v4`, `metalfx-bbr` или `fsr4` (модель 4.0.2) |
 
 Они должны остаться внутри `[EnvironmentVariables]`. Установщик дописывает их в конец файла; в бутылке «Игры» эта секция как раз последняя.
 
@@ -203,13 +203,14 @@ native INT8 tensor operations (`i8mpp`), Apple7-9 (M1-M4) — точный `simd
 
 `dist/crossover/FSR4 Panel.app` (`tools/crossover/panel_app.mm`, arm64, собирается установщиком) — отдельное приложение со своей иконкой в Dock. Окно — плавающая неактивирующаяся HUD-панель поверх полноэкранной игры: элементы управления работают мышью и не забирают у игры фокус.
 
-Показывает: активен ли FSR 4 (и если нет — причину), модель и пресет, разрешение вход → выход, счётчики кадров и заглушек, среднее время кадра игры (EMA) и статус генерации кадров (`FG`).
+Панель открывается в компактном виде (ширина 344 pt, высота около 200 pt): FPS, разрешение вход → выход, апскейлер, генерация кадров и резкость. **Все настройки** (`All settings`) раскрывает остальное, выбор хранится в `FSR4PanelExpanded`. Там же видно, активен ли FSR 4 (и если нет — причину), модель и пресет, счётчики кадров и заглушек, статус генерации кадров (`FG`). Язык — русский или английский, как в системе; `FSR4_PANEL_LANG=ru|en` задаёт его явно.
 
-Управление в панели (v4.5):
+Управление в панели (английские подписи):
 - **Frame generation**: `MetalFX | ANR 2x | ANR 3x` (живое переключение, сохраняется в `fg-settings.conf`).
-- **FSR mode** (`Quality → Performance`): выбор режима обработки без смены разрешения, применяется при отпускании ползунка.
-- **Sharpness** и **RCAS (FSR sharpening)**: действуют сразу.
-- Контекстные опции появляются только для подходящего режима: **Pixelization fix** + ползунок силы (для `Lite`), **Preserve fine details** (по умолчанию включена для full-grid `Lite Lossy`), **Fast Beta mode** (Reduced-Grid Beta 3 для `Lossy` / `Lite Lossy`) с переключателями **Lower VRAM (10-bit)**, **Beta grid** (`Quality (/2.5) | Auto | Fast (/3.5) | Max (/5)`), **Frame skip** (`Off | 1 of 4 | 1 of 3 | 1 of 2`) и **Skip quality** (`Auto | High | Fast`, показывается только при активном пропуске кадров).
+- **Upscaler**: список режимов без смены разрешения — `FSR 4 Full`, `Lossy`, `Lite`, `Lite Lossy`, `MetalFX V4`, `MetalFX BBR`. В установке через FSR4Mac список общий с лаунчером. Модели 4.0.2 и Tiled в списке нет: их включает `FSR4_PROFILE`, а сохранённое значение панель показывает неактивным пунктом.
+- **MetalFX V4 / BBR**: хук создаёт закрытую реализацию `_MFXTemporalScalingEffect…` или `_M4FXTemporalScalingEffect…`, смотря какой API использует игра. Доступность проверяет `Contents/Helpers/TemporalProbe`. Классический BBR под Rosetta при первом кадре останавливает GPU на несколько секунд, поэтому хук прогревает его в отдельной очереди, а до готовности работает системный MetalFX.
+- **Sharpness** и **RCAS**: действуют сразу, с MetalFX скрыты.
+- Контекстные опции появляются только для подходящего режима: **Pixelization fix** + ползунок силы (для `Lite`), **Preserve fine details** (по умолчанию включена для full-grid `Lite Lossy`), **Fast Beta mode** (Reduced-Grid Beta 3 для `Lossy` / `Lite Lossy`) с переключателями **Lower VRAM (10-bit)**, **Beta grid** (`Fine (/2.5) | Auto | Fast (/3.5) | Max (/5)`), **Frame skip** (`Off | 1/4 | 1/3 | 1/2`) и **Skip quality** (`Auto | High | Fast`, показывается только при активном пропуске кадров).
 - **Record diagnostics**: записывает 8 диагностических кадров через 1.5 с в `dist/crossover/captures/`.
 
 Связь с хуком — маленькие файлы в `dist/crossover/`: `status.conf` и `fg-status.conf` пишет хук (до 2 раз в секунду через атомарный rename), `panel.conf` (`sharpness`, `rcas`, `profile`, `pixelization_fix`, `pixelization_strength`, `new_look`, `lossy_grid`, `lossy_frame_skip`, `lossy_fast_history`, `lossy_skip_rules`) и `fg-settings.conf` пишет панель, а энкодер перечитывает их по mtime. Значения переживают перезапуск; `FSR4_SETTINGS=none` игнорирует `panel.conf` (так гоняется `live_test`), `FSR4_SETTINGS=<путь>` переносит его.

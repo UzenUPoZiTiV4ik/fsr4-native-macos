@@ -388,7 +388,7 @@ python3 tools/crossover/crossover_fsr4.py restore          # undo the bottle key
 - **Sharpness**: DLSS has no sharpness knob, so RCAS runs by default at FSR sharpness **0.4**
   (`FSR4_SHARPNESS=<0..1>`, `0` or `FSR4_RCAS=0` disables). Same constants as the provider.
 - **Panel**: `dist/crossover/FSR4 Panel.app` — a Dock application (status: FSR 4 active or why not,
-  preset, input -> output resolution, game frame time; live RCAS sharpness slider). Launched by the
+  preset, input -> output resolution, FPS; live RCAS sharpness slider). Launched by the
   hook when `FSR4_PANEL=1` is in the bottle (`install --panel`), or opened by hand. Talks to the hook
   through `dist/crossover/status.conf` / `panel.conf`; the slider setting persists.
 - **Provider fidelity**: constants, dispatch sizes, preset thresholds, `AlignUp(upscaleSize, 8)`,

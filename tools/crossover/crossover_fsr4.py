@@ -36,6 +36,7 @@ from anr.manifest import validate_runtime as validate_anr_runtime
 PANEL_SRC = ROOT / "src" / "live" / "fsr4_panel.mm"  # hook side: status publish + app launch
 PANEL_APP_SRC = ROOT / "tools" / "crossover" / "panel_app.mm"
 PANEL_APP = DIST / "FSR4 Panel.app"
+TEMPORAL_PROBE_SRC = ROOT / "tools" / "installer" / "TemporalProbe.m"
 SMOKE_SRC = ROOT / "tools" / "crossover" / "smoke.m"
 LIVE_TEST_SRC = ROOT / "tools" / "crossover" / "live_test.mm"
 DLOPEN_SRC = ROOT / "tools" / "crossover" / "dlopen_test.c"
@@ -292,11 +293,12 @@ def cmd_frame_generation(args):
 
 def build_panel_app() -> Path:
     """dist/crossover/FSR4 Panel.app: native (arm64) Dock app showing the hook's
-    status and setting the RCAS sharpness (tools/crossover/panel_app.mm)"""
+    status and choosing the upscaler (tools/crossover/panel_app.mm)"""
     macos = PANEL_APP / "Contents" / "MacOS"
     res = PANEL_APP / "Contents" / "Resources"
-    macos.mkdir(parents=True, exist_ok=True)
-    res.mkdir(parents=True, exist_ok=True)
+    helpers = PANEL_APP / "Contents" / "Helpers"
+    for folder in (macos, res, helpers):
+        folder.mkdir(parents=True, exist_ok=True)
     exe = macos / "FSR4 Panel"
     run([
         "clang++", "-O2", "-fobjc-arc", "-std=c++17", "-arch", "arm64",
@@ -304,6 +306,14 @@ def build_panel_app() -> Path:
         str(PANEL_APP_SRC),
         "-framework", "Foundation", "-framework", "AppKit", "-framework", "QuartzCore",
         "-o", str(exe),
+    ])
+    # The panel enables MetalFX V4 and BBR only when this check passes on the Mac.
+    run([
+        "clang", "-O2", "-fobjc-arc", "-arch", "arm64",
+        f"-mmacosx-version-min={MIN_MACOS}", "-isysroot", sdk(),
+        str(TEMPORAL_PROBE_SRC),
+        "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
+        "-o", str(helpers / "TemporalProbe"),
     ])
     (PANEL_APP / "Contents" / "Info.plist").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -112,6 +112,10 @@ void fsr4_live_get_status(Fsr4LiveStatus *out);
 void fsr4_live_set_status(const Fsr4LiveStatus *status);
 // Mark FSR4 inactive with a reason (hook: no textures, FSR4_REPLACE=0).
 void fsr4_live_set_inactive(const char *reason);
+// Report a frame upscaled by MetalFX. variant is the scaler's class name.
+// reason explains why another MetalFX variant runs, or is empty.
+void fsr4_live_report_metalfx(const char *variant, const char *reason,
+                              uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh);
 
 // RCAS sharpness setting: FSR scale 0..1 plus an on/off flag. Defaults come
 // from FSR4_SHARPNESS / FSR4_RCAS, then dist/crossover/panel.conf (written
@@ -135,11 +139,15 @@ void fsr4_live_set_sharpness(float sharpness, int rcas);
 // identity; switching to or from 3 or 5-8 changes the model and resets history.
 // Canonical profile names written to panel.conf and status.conf; the encoder
 // parses the same names (plus aliases) back.
+// 10 and 11 keep the game on Apple's own MetalFX V4 or BBR ("metalfx-v4",
+// "metalfx-bbr"). The hook handles them; the FSR encoder never sees such frames.
+enum { FSR4_PROFILE_METALFX_V4 = 10, FSR4_PROFILE_METALFX_BBR = 11 };
 static inline const char *fsr4_live_profile_name(int profile) {
     return profile == 1 ? "lossy" : profile == 2 ? "exact-fast" : profile == 3 ? "fsr4"
          : profile == 4 ? "lossy2" : profile == 5 ? "int8-lite" : profile == 6 ? "int8-lite-pixfix"
          : profile == 7 ? "int8-lite-lossy" : profile == 8 ? "int8-lite-lossy-tiled"
-         : profile == 9 ? "netal" : "exact";
+         : profile == 9 ? "netal" : profile == FSR4_PROFILE_METALFX_V4 ? "metalfx-v4"
+         : profile == FSR4_PROFILE_METALFX_BBR ? "metalfx-bbr" : "exact";
 }
 
 void fsr4_live_get_profile(int *profile);
@@ -157,7 +165,7 @@ void fsr4_live_get_lossy_grid_params(float *grid_div, float *filter_width, int *
 void fsr4_live_get_lossy_grid_beta2(int *fast_history, int *skip_rules);
 void fsr4_live_set_profile(int profile);
 // Model the live bridge encodes: "4.0.2" when FSR4_VERSION=4.0.2 or the
-// profile is 3, "netal" for mode 9, "4.1.2" for INT8 Lite modes 5-8,
+// profile is 3, "netal" for mode 9, "metalfx" for 10 and 11, "4.1.2" for INT8 Lite modes 5-8,
 // otherwise "4.1.1". A legacy FSR4_VERSION pin still takes precedence.
 const char *fsr4_live_model_version(void);
 

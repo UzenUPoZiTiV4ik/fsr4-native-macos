@@ -37,6 +37,9 @@ def included(path: str) -> bool:
     # Ship the two Markdown reports linked directly from the release README.
     if path in ("docs/benchmarks/m5-pr-integration.md", "docs/benchmarks/lite-direct-color-m5.md"):
         return True
+    # The installer builds this check into the panel.
+    if path == "tools/installer/TemporalProbe.m":
+        return True
     # Keep the source-only optional initialization/seam/UI probes, unlike
     # the development test suites and their recordings.
     if path in ("tests/anr/anr_live_test.mm", "tests/anr/anr_ui_test.mm", "tests/anr/anr_motion_test.mm", "tests/netal/netal_probe.mm"):

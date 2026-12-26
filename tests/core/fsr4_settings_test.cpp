@@ -112,7 +112,7 @@ int main(int argc,char **argv) {try {
             check(!std::strcmp(fsr4_live_model_version(),"4.1.2"),"4.1.1 environment routed Lite Lossy to legacy");
             setenv("FSR4_VERSION","4.1.2",1);
             fsr4_live_set_sharpness(.6f,0);check(profile()==id,"sharpness setter discarded Lite Lossy ID");
-            fsr4_live_set_profile(10);check(profile()==id,"out-of-range profile 10 was accepted");
+            fsr4_live_set_profile(12);check(profile()==id,"out-of-range profile 12 was accepted");
             fsr4_live_set_profile(-1);check(profile()==id,"negative profile was accepted");
         }
         fsr4_live_set_profile(5);
@@ -127,6 +127,15 @@ int main(int argc,char **argv) {try {
         fsr4_live_set_profile(5);check(!std::strcmp(fsr4_live_model_version(),"4.1.2"),"Netal to FSR switch failed");
         fsr4_live_set_profile(9);setenv("FSR4_VERSION","4.0.2",1);
         check(!std::strcmp(fsr4_live_model_version(),"4.0.2"),"legacy pin not honoured");
+    } else if(!std::strcmp(argv[1],"metalfx")) {
+        for(int id : {FSR4_PROFILE_METALFX_V4,FSR4_PROFILE_METALFX_BBR}) {
+            fsr4_live_set_profile(id);check(profile()==id,"MetalFX profile rejected");
+            check(!std::strcmp(fsr4_live_model_version(),"metalfx"),"MetalFX routed to FSR");
+            fsr4_live_set_sharpness(.6f,0);check(profile()==id,"sharpness discarded MetalFX");
+        }
+        fsr4_live_set_profile(5);check(!std::strcmp(fsr4_live_model_version(),"4.1.2"),"MetalFX to FSR switch failed");
+    } else if(!std::strcmp(argv[1],"environment-metalfx")) {
+        setenv("FSR4_PROFILE","metalfx-bbr",1);check(profile()==FSR4_PROFILE_METALFX_BBR,"environment MetalFX BBR preference was ignored");
     } else if(!std::strcmp(argv[1],"legacy-default")) {
         setenv("FSR4_VERSION","4.1.1",1);check(profile()==1,"explicit 4.1.1 default is not Lossy");
         check(!std::strcmp(fsr4_live_model_version(),"4.1.1"),"explicit 4.1.1 default did not select 4.1.1");
@@ -200,6 +209,15 @@ int main(int argc,char **argv) {try {
             std::memset(text,0,sizeof text);std::fread(text,1,sizeof text-1,saved);std::fclose(saved);
             const std::string setting=std::string("profile=")+name+"\n";
             check(std::strstr(text,setting.c_str())!=nullptr,"Lite Lossy profile was not saved by canonical name");
+        }
+        for(int id : {FSR4_PROFILE_METALFX_V4,FSR4_PROFILE_METALFX_BBR}) {
+            const std::string setting=std::string("profile=")+(id==FSR4_PROFILE_METALFX_V4?"metalfx-v4":"metalfx-bbr")+"\n";
+            write(path,setting.c_str());poll();
+            check(profile()==id,"saved MetalFX profile was not loaded");
+            fsr4_live_set_sharpness(.7f,0);
+            std::ifstream savedMetalFX(path);
+            const std::string metalfx(std::istreambuf_iterator<char>(savedMetalFX), {});
+            check(metalfx.find(setting)!=std::string::npos,"MetalFX profile was not saved by name");
         }
         write(path,"sharpness=0.300\nrcas=1\nprofile=int8-lite-lossy\nnew_look=0\n");poll();
         check(profile() == 7 && new_look() == 0, "new-look opt-out not loaded");

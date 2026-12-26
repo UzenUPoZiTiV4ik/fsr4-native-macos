@@ -15,7 +15,7 @@ int main(int argc, const char **argv) {
         d.motionTextureFormat = MTLPixelFormatRG16Float;
         d.requiresSynchronousInitialization = YES;
         id scaler = !strcmp(argv[1], "system") ? [d newTemporalScalerWithDevice:device]
-                                               : fsr4_temporal(@(argv[1]), device, d);
+                                               : fsr4_temporal(@(argv[1]), device, d, nil);
         if (!scaler) return 1;
         puts(object_getClassName(scaler));
         return 0;

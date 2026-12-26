@@ -150,24 +150,22 @@ mode, and supports any resolution from `640x360` to `7680x4320`.
 The upstream ANR addon/kit must first be prepared locally; it is not bundled here.
 
 Start the game and select **DLSS** in its graphics settings. The **FSR 4**
-panel opens next to the game. Use its discrete **Quality -> Performance**
-slider to switch between FSR processing modes; the selected mode is applied
-when you release it. **Render and output resolution stay unchanged.**
+panel opens next to the game. Pick a mode from its **Upscaler** list; it applies
+at once. **Render and output resolution stay unchanged.**
 Switching may cause stutters or pauses while shaders are prepared and history
 resets. Try different modes and choose the best image-quality/performance
-balance for your game. The axis is guidance, not a measured quality score or
-a guarantee that each next mode is faster.
+balance for your game. All listed FSR 4 modes use the 4.1.2 model.
 
-- **FSR 4.1.2 Exact**: the full network every frame, quality-oriented.
-- **FSR 4.1.2 Lite**: AMD's compact INT8 architecture, evaluated every frame; the default.
-- **Pixelization fix** (shown with FSR 4.1.2 Lite): a wider current-frame
+- **FSR 4 Full** (formerly Exact): the full network every frame, quality-oriented.
+- **FSR 4 Lite**: AMD's compact INT8 architecture, evaluated every frame; the default.
+- **Pixelization fix** (shown with FSR 4 Lite): a wider current-frame
   filter where the network rejects history, so moving hair and thin detail
   are less blocky. Off by default. Its slider sets the strength (0 = as
   without the fix, 0.5 default, 1 = widest and softest) and applies at once.
-- **FSR 4.1.2 Lossy**: six retrained layers with Nov 22 spark and depth-edge
+- **FSR 4 Lossy**: six retrained layers with Nov 22 spark and depth-edge
   rules, shown once `make lossy2-weights` has fetched its weights (or whenever
   **Fast Beta mode** is enabled).
-- **FSR 4.1.2 Lite Lossy**: retrained compact INT8 network with inference
+- **FSR 4 Lite Lossy**: retrained compact INT8 network with inference
   reuse; shown with its pinned weights/receipt after `make lite-lossy-weights`
   (or whenever **Fast Beta mode** is enabled).
 - **Preserve fine details** (full-grid Lite Lossy, on by default): particle,
@@ -183,11 +181,17 @@ a guarantee that each next mode is faster.
   (`Quality (/2.5) | Auto | Fast (/3.5) | Max (/5)`), **Frame skip**
   (`Off | 1 of 4 | 1 of 3 | 1 of 2`), and **Skip quality** (`Auto | High | Fast`,
   shown when Frame skip is active).
-- **FSR 4**: optional older 4.0.2 model, only with its separately installed weights.
-- **Sharpness** and **RCAS** apply immediately.
+- **MetalFX V4**: Apple's regular upscaler, the fastest mode.
+- **MetalFX BBR**: Apple's neural upscaler, with a GPU load close to FSR 4 Full.
+  V4 and BBR are private macOS implementations. The panel greys out the ones your
+  Mac lacks. If one does not start in a game, system MetalFX keeps running and the
+  panel says so.
+- **Sharpness** and **RCAS** apply immediately. They are part of FSR, so the panel
+  hides them with MetalFX.
 
-**Lossy Tiled is no longer selectable in the panel.** Its experimental
-`int8-lite-lossy-tiled` CLI profile remains available. An old saved mode is
+**The older FSR 4.0.2 model and Lossy Tiled are not in the panel's list.** Use
+`FSR4_PROFILE=fsr4` (needs its separately installed weights) or
+`FSR4_PROFILE=int8-lite-lossy-tiled`. An old saved mode is
 kept until you explicitly select another one, even if its data is unavailable.
 The old Lite mode has been removed. Status "FSR 4.1.2 active" means the
 game goes through the new FSR model. If it says
@@ -195,7 +199,7 @@ inactive, the reason is shown in the panel and in `dist/crossover/hook.log`.
 The panel can be reopened with `open "dist/crossover/FSR4 Panel.app"`.
 
 Without the panel: drop `--panel`. The default is `--fsr-version 4.1.2
---profile int8-lite`. For FSR 4.1.2 Exact use `--fsr-version 4.1.1 --profile exact-fast`,
+--profile int8-lite`. For FSR 4 Full use `--fsr-version 4.1.1 --profile exact-fast`,
 or `--fsr-version 4.1.1 --profile lossy2` for FSR 4.1.2 Lossy after `make lossy2-weights`.
 
 ### Update or remove the source build

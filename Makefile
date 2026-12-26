@@ -85,7 +85,7 @@ test-anr-input: build/tests/anr_input_test
 	$<
 
 test-settings: build/tests/fsr4_settings_test
-	@set -e; for mode in default environment environment-fast environment-lossy2 environment-int8-lite environment-int8-lite-lossy environment-lite-lossy environment-7 environment-int8-lite-lossy-tiled environment-lite-lossy-tiled environment-8 legacy-default environment-fsr4 model netal file; do \
+	@set -e; for mode in default environment environment-fast environment-lossy2 environment-int8-lite environment-int8-lite-lossy environment-lite-lossy environment-7 environment-int8-lite-lossy-tiled environment-lite-lossy-tiled environment-8 legacy-default environment-fsr4 environment-metalfx model metalfx netal file; do \
 	  build/tests/fsr4_settings_test $$mode; \
 	done
 
@@ -242,6 +242,14 @@ dist/crossover/libfsr4hook.dylib: src/common/fsr4_fg_settings.h src/common/fsr4_
 
 dist/crossover/fsr411_live_regions_test: tests/fsr411/fsr411_live_regions_test.mm src/live/fsr4_live.h src/common/fsr4_input.h dist/crossover/libfsr4hook.dylib Makefile
 	$(CXX) $(CXXFLAGS) -fobjc-arc -arch x86_64 $< dist/crossover/libfsr4hook.dylib $(FRAMEWORKS) -framework MetalFX -Wl,-rpath,"$(CURDIR)/dist/crossover" -o $@
+
+build/tests/panel_modes_test: tests/crossover/panel_modes_test.mm Makefile
+	mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -fobjc-arc -arch x86_64 $< $(FRAMEWORKS) -framework MetalFX -o $@
+
+# Switches FSR, MetalFX V4 and BBR through the panel file. Needs a GPU and the 4.1.2 model.
+test-panel-modes: build/tests/panel_modes_test dist/crossover/libfsr4hook.dylib
+	arch -x86_64 $< "$(CURDIR)" "$(CURDIR)/dist/crossover/libfsr4hook.dylib"
 
 test-fsr411-live: dist/crossover/fsr411_live_regions_test
 	FSR4_COMPILE=1 arch -x86_64 $< "$(CURDIR)" i8mpp classic switch

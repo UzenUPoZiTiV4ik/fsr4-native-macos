@@ -43,14 +43,18 @@ static UpscalerMode current_mode(void);
 @interface Fsr4OwnerLifetime : NSObject {
 @public int flags[4]; SEL offsets[8]; SEL depthReversedSel; BOOL hasFence,replaced; IMP original;
     UpscalerMode mode;
-    BOOL fallback;
+    BOOL fallback, warming;
     uint64_t dimensions;
     FSR4Window window;
     FSR4Sampler *sampler;
 }
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, copy) MTLFXTemporalScalerDescriptor *descriptor;
+// Set only for a Metal 4 scaler. An alternate must use the same compiler.
+@property(nonatomic, strong) id compiler;
 @property(nonatomic, strong) id<MTLFXTemporalScaler> alternate;
+// The result of a background warm-up: a scaler, or NSNull after a failure.
+@property(atomic, strong) id warmed;
 @property(nonatomic, assign) void *owner;
 @end
 
@@ -64,6 +68,8 @@ static UpscalerMode current_mode(void);
 static IMP g_orig_new = NULL;
 static IMP g_orig_new4 = NULL;
 static BOOL g_replace_enabled = YES;
+// FSR4Mac owns the mode when set. Otherwise the bottle's own panel does.
+static BOOL g_global_mode = NO;
 static const void *kLifetimeAssoc = &kLifetimeAssoc;
 
 typedef struct { Class cls; IMP imp; } EncodeSlot;
@@ -249,6 +255,8 @@ static void identify_steam_game(HookActivityRecord *record) {
         const char *value = getenv(keys[i]);
         if (!value || !*value || strspn(value, "0123456789") != strlen(value)) continue;
         unsigned long long appID = strtoull(value, NULL, 10);
+        // A non-Steam shortcut has a 64-bit game ID with its AppID in the upper half.
+        if ((uint32_t)appID == 0x02000000u && appID > UINT32_MAX) appID >>= 32;
         if (!appID || appID > UINT32_MAX) continue;
         record->steamID = (uint32_t)appID;
         return;
@@ -361,8 +369,67 @@ __attribute__((destructor)) static void stop_activity(void) {
     close(activity_fd);
 }
 
-// Keep the object the game created. Only a classic scaler can switch to a
-// private variant. Metal 4 must keep its compiler and command buffer contract.
+static NSString *variant_name(UpscalerMode mode) {
+    if (mode == ModeV3) return @"V3";
+    return mode == ModeV4 ? @"V4" : @"BBR";
+}
+
+static void variant_unavailable(Fsr4OwnerLifetime *owner) {
+    owner->fallback = YES;
+    hook_log("MetalFX %s unavailable for this scaler, using system MetalFX", variant_name(owner->mode).UTF8String);
+}
+
+#if defined(__x86_64__)
+static id<MTLTexture> warm_up_texture(id<MTLDevice> device, MTLPixelFormat format, NSUInteger width,
+                                      NSUInteger height, MTLTextureUsage usage) {
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                 width:width height:height mipmapped:NO];
+    t.storageMode = MTLStorageModePrivate;
+    t.usage = usage;
+    return [device newTextureWithDescriptor:t];
+}
+
+// Under Rosetta the first frame of every classic BBR scaler blocks the GPU
+// queue for four seconds. Spend that frame on a separate queue with scratch
+// textures. The game keeps rendering with system MetalFX until it is done.
+static void warm_up_bbr(Fsr4OwnerLifetime *owner) {
+    owner->fallback = YES;
+    if (owner->warming) return;
+    owner->warming = YES;
+    hook_log("MetalFX BBR: warming up in the background");
+    id<MTLDevice> device = owner.device;
+    MTLFXTemporalScalerDescriptor *descriptor = owner.descriptor;
+    const BOOL outputSizeMotion = owner->flags[1] == 1;
+    __weak Fsr4OwnerLifetime *weakOwner = owner;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
+        id<MTLFXTemporalScaler> scaler = fsr4_temporal(@"BBR", device, descriptor, nil);
+        BOOL ready = NO;
+        @try {
+            const NSUInteger w = descriptor.inputWidth, h = descriptor.inputHeight;
+            const NSUInteger outputWidth = descriptor.outputWidth, outputHeight = descriptor.outputHeight;
+            scaler.inputContentWidth = w;
+            scaler.inputContentHeight = h;
+            scaler.colorTexture = warm_up_texture(device, descriptor.colorTextureFormat, w, h, scaler.colorTextureUsage);
+            scaler.depthTexture = warm_up_texture(device, descriptor.depthTextureFormat, w, h, scaler.depthTextureUsage);
+            scaler.motionTexture = warm_up_texture(device, descriptor.motionTextureFormat, outputSizeMotion ? outputWidth : w,
+                                                   outputSizeMotion ? outputHeight : h, scaler.motionTextureUsage);
+            scaler.outputTexture = warm_up_texture(device, descriptor.outputTextureFormat,
+                                                   outputWidth, outputHeight, scaler.outputTextureUsage);
+            scaler.reset = YES;
+            id<MTLCommandBuffer> command = [[device newCommandQueue] commandBuffer];
+            [scaler encodeToCommandBuffer:command];
+            [command commit];
+            [command waitUntilCompleted];
+            ready = scaler && command.status == MTLCommandBufferStatusCompleted;
+        } @catch (NSException *error) {
+            hook_log("MetalFX BBR warm-up failed: %s", error.reason.UTF8String);
+        }
+        weakOwner.warmed = ready ? (id)scaler : NSNull.null;
+    } });
+}
+#endif
+
+// Keep the object the game created and encode with a private variant instead.
 static void switch_mode(id scaler, Fsr4OwnerLifetime *owner, UpscalerMode mode) {
     owner->mode = mode;
     memset(&owner->window, 0, sizeof(owner->window));
@@ -370,15 +437,26 @@ static void switch_mode(id scaler, Fsr4OwnerLifetime *owner, UpscalerMode mode) 
     owner->fallback = NO;
     owner.alternate = nil;
     if (mode >= ModeSystem) return;
-    NSString *variant = mode == ModeV3 ? @"V3" : mode == ModeV4 ? @"V4" : @"BBR";
-    if (owner.descriptor) {
-        if (object_getClass(scaler) == NSClassFromString([@"_MFXTemporalScalingEffect" stringByAppendingString:variant]))
-            return;
-        owner.alternate = fsr4_temporal(variant, owner.device, owner.descriptor);
-        if (owner.alternate) return;
-    }
-    owner->fallback = YES;
-    hook_log("MetalFX %s unavailable for this scaler, using system MetalFX", variant.UTF8String);
+    NSString *variant = variant_name(mode);
+    if (object_getClass(scaler) == fsr4_temporal_class(variant, owner.compiler != nil)) return;
+#if defined(__x86_64__)
+    if (mode == ModeBBR && !owner.compiler) { warm_up_bbr(owner); return; }
+#endif
+    owner.alternate = fsr4_temporal(variant, owner.device, owner.descriptor, owner.compiler);
+    if (!owner.alternate) variant_unavailable(owner);
+}
+
+// Returns YES when the warmed-up scaler takes over on this frame.
+static BOOL adopt_warmed_scaler(Fsr4OwnerLifetime *owner) {
+    id warmed = owner.warmed;
+    if (!warmed) return NO;
+    owner.warmed = nil;
+    owner->warming = NO;
+    if (owner->mode != ModeBBR) return NO;
+    if (warmed == NSNull.null) { variant_unavailable(owner); return NO; }
+    owner.alternate = warmed;
+    owner->fallback = NO;
+    return YES;
 }
 
 static BOOL prepare_alternate(id<MTLFXTemporalScaler> s, Fsr4OwnerLifetime *owner, BOOL switched) {
@@ -438,6 +516,7 @@ static void hooked_encode(id self, SEL _cmd, id commandBuffer) {
     BOOL changed = lifetime->mode != mode;
     BOOL reset = changed && lifetime->mode != ModeUnmanaged;
     if (changed) switch_mode(self, lifetime, mode);
+    if (adopt_warmed_scaler(lifetime)) changed = YES;
     FSR4TimedCommands *timed = nil;
     if (activity && lifetime.descriptor && [commandBuffer respondsToSelector:@selector(addCompletedHandler:)]) {
         if (!lifetime->sampler) lifetime->sampler = fsr4_sampler(lifetime.device);
@@ -473,10 +552,15 @@ static void hooked_encode(id self, SEL _cmd, id commandBuffer) {
         if (force) s.reset = NO;
     }
     if (timed) fsr4_finish_sample(lifetime->sampler, timed);
+    NSUInteger rw = s.inputContentWidth ?: s.inputWidth, rh = s.inputContentHeight ?: s.inputHeight;
     if (activity) {
-        NSUInteger rw = s.inputContentWidth ?: s.inputWidth, rh = s.inputContentHeight ?: s.inputHeight;
         lifetime->dimensions = rw | (rh << 16) | (s.outputWidth << 32) | (s.outputHeight << 48);
         report_activity(lifetime);
+    }
+    if (mode < 0) {
+        const char *reason = !lifetime->fallback ? "" : lifetime->warming ? "warming up" : "unavailable";
+        fsr4_live_report_metalfx(object_getClassName(lifetime.alternate ?: self), reason,
+                                 (uint32_t)rw, (uint32_t)rh, (uint32_t)s.outputWidth, (uint32_t)s.outputHeight);
     }
 }
 
@@ -512,7 +596,7 @@ static id hooked_new(id self, SEL _cmd, id device) {
         install_encode(object_getClass(scaler));
         Fsr4OwnerLifetime *lifetime=objc_getAssociatedObject(scaler,kLifetimeAssoc);
         lifetime->original=orig_encode(object_getClass(scaler));
-        if (getenv("FSR4_GLOBAL_MODE")) lifetime.descriptor = self;
+        lifetime.descriptor = self;
     }
     return scaler;
 }
@@ -525,6 +609,8 @@ static id hooked_new4(id self, SEL _cmd, id device, id compiler) {
         install_encode(object_getClass(scaler));
         Fsr4OwnerLifetime *lifetime=objc_getAssociatedObject(scaler,kLifetimeAssoc);
         lifetime->original=orig_encode(object_getClass(scaler));
+        lifetime.descriptor = self;
+        lifetime.compiler = compiler;
     }
     return scaler;
 }
@@ -601,7 +687,16 @@ static UpscalerMode parse_mode(NSString *name) {
     return ModeFull;
 }
 
+// The panel of a bottle installed from source saves its mode in panel.conf.
+static UpscalerMode bottle_mode(void) {
+    int profile = 0;
+    fsr4_live_get_profile(&profile);
+    if (profile == FSR4_PROFILE_METALFX_V4) return ModeV4;
+    return profile == FSR4_PROFILE_METALFX_BBR ? ModeBBR : ModeUnmanaged;
+}
+
 static UpscalerMode current_mode(void) {
+    if (!g_global_mode) return bottle_mode();
     UpscalerMode mode = desired_mode();
     if (mode != atomic_load(&appliedMode)) {
         @synchronized([MTLFXTemporalScalerDescriptor class]) {
@@ -674,7 +769,8 @@ static void fsr4_hook_init(void) {
         hook_log("MTLFXTemporalScalerDescriptor missing");
         return;
     }
-    if (getenv("FSR4_GLOBAL_MODE")) start_global_mode();
+    g_global_mode = getenv("FSR4_GLOBAL_MODE") != NULL;
+    if (g_global_mode) start_global_mode();
     swizzle_new(desc, @selector(newTemporalScalerWithDevice:), (IMP)hooked_new, &g_orig_new);
     swizzle_new(desc, @selector(newTemporalScalerWithDevice:compiler:), (IMP)hooked_new4, &g_orig_new4);
     }

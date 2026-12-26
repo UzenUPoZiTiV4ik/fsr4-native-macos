@@ -69,7 +69,8 @@ void fsr4_panel_publish(void) {
     fsr4_live_get_status(&st);
     int profile = 5;
     fsr4_live_get_profile(&profile);
-    const char *version = !strncmp(st.variant, "netal_sr_", 9) ? "netal"
+    const char *version = !strcmp(st.model, "metalfx") ? "metalfx"
+                        : !strncmp(st.variant, "netal_sr_", 9) ? "netal"
                         : !strncmp(st.variant, "fsr412_", 7) ? "4.1.2"
                         : !strncmp(st.variant, "fsr411_", 7) ? "4.1.1" : "4.0.2";
     if (!st.active || !st.variant[0]) version = fsr4_live_model_version();

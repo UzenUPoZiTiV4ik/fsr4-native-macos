@@ -617,7 +617,9 @@ class CrossoverReferenceTest(unittest.TestCase):
         self.assertFalse(package.included("skills/example/SKILL.md"))
         self.assertTrue(package.included("docs/benchmarks/m5-pr-integration.md"))
         self.assertTrue(package.included("docs/benchmarks/lite-direct-color-m5.md"))
+        self.assertFalse(package.included("tools/installer/build_app.py"))
         for path in ("third_party/fsr4/internal/shaders/rcas.hlsl", "third_party/fsr411/initializers.bin",
+                     "tools/installer/TemporalProbe.m",
                      "tools/crossover/crossover_fsr4.py", "src/live/fsr4_live.mm", "tools/bin/dxc", "Makefile"):
             self.assertTrue(package.included(path), path)
 

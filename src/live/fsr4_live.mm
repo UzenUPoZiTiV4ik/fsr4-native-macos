@@ -193,7 +193,8 @@ struct Settings {
     float sharpness = 0.4f;
     bool rcas = true;
     int profile = 5; // 0-4 legacy modes; 5 AMD FSR 4.1.2 INT8 Lite; 6 the same with the pixelization fix;
-                     // 7 Lite Lossy; 8 experimental tiled Lite Lossy; 9 experimental Netal DLSS SR
+                     // 7 Lite Lossy; 8 experimental tiled Lite Lossy; 9 experimental Netal DLSS SR;
+                     // 10 and 11 MetalFX V4 and BBR, handled by the hook
     // Panel state kept across rewrites: the checkbox while another mode is
     // selected, and the fix strength 0..1 (fsr412::pixel_fix_floor).
     bool pixelFix = false;
@@ -226,6 +227,8 @@ static int profile_from_name(const char *name) {
     if (!strcmp(name, "int8-lite-lossy") || !strcmp(name, "lite-lossy") || !strcmp(name, "7")) return 7;
     if (!strcmp(name, "int8-lite-lossy-tiled") || !strcmp(name, "lite-lossy-tiled") || !strcmp(name, "8")) return 8;
     if (!strcmp(name, "netal") || !strcmp(name, "dlss") || !strcmp(name, "9")) return 9;
+    if (!strcmp(name, "metalfx-v4")) return FSR4_PROFILE_METALFX_V4;
+    if (!strcmp(name, "metalfx-bbr")) return FSR4_PROFILE_METALFX_BBR;
     return -1;
 }
 static void select_global_profile_locked(int profile) {
@@ -252,7 +255,7 @@ static void settings_load_locked() {
     if (const char *e = getenv("FSR4_PROFILE")) {
         const int profile = profile_from_name(e);
         if (profile >= 0) g_set.profile = profile;
-        else if (*e) flog("FSR4_PROFILE must be int8-lite, int8-lite-pixfix, int8-lite-lossy, int8-lite-lossy-tiled, netal/dlss, exact, exact-fast, lossy, lossy2 or fsr4; using the version default");
+        else if (*e) flog("FSR4_PROFILE must be int8-lite, int8-lite-pixfix, int8-lite-lossy, int8-lite-lossy-tiled, netal/dlss, exact, exact-fast, lossy, lossy2, fsr4, metalfx-v4 or metalfx-bbr; using the version default");
     }
     g_set.newLookOverride = fsr4_settings::environment_flag("FSR4_NEW_LOOK");
     g_set.lossyGridOverride = fsr4_settings::environment_flag("FSR4_LOSSY_GRID");
@@ -408,6 +411,7 @@ extern "C" const char *fsr4_live_model_version(void) {
     if (version && *version && strcmp(version, "4.1.1") && strcmp(version, "4.1.2")) return version;
     int profile = 5;
     fsr4_live_get_profile(&profile);
+    if (profile == FSR4_PROFILE_METALFX_V4 || profile == FSR4_PROFILE_METALFX_BBR) return "metalfx";
     return profile == 9 ? "netal" : profile == 3 ? "4.0.2" : profile >= 5 && profile <= 8 ? "4.1.2" : "4.1.1";
 }
 
@@ -419,7 +423,7 @@ extern "C" void fsr4_live_select_global_profile(int profile) {
 }
 
 extern "C" void fsr4_live_set_profile(int profile) {
-    if (profile < 0 || profile > 9) return;
+    if (profile < 0 || profile > FSR4_PROFILE_METALFX_BBR) return;
     std::lock_guard<std::mutex> lk(g_set_mu);
     settings_load_locked();
     settings_read_file_locked();
@@ -452,6 +456,29 @@ extern "C" void fsr4_live_set_inactive(const char *reason) {
         g_status.active = 0;
         snprintf(g_status.reason, sizeof g_status.reason, "%s", reason ? reason : "");
         g_status.encodes++;
+    }
+    fsr4_panel_publish();
+}
+
+extern "C" void fsr4_live_report_metalfx(const char *variant, const char *reason,
+                                         uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh) {
+    {
+        static double lastFrame = 0;
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        const double time = now_ms(), interval = time - lastFrame;
+        // A long gap means another mode was running, not one slow frame.
+        if (lastFrame > 0 && interval < 1000)
+            g_status.frameMs = g_status.frameMs > 0 ? 0.9f * g_status.frameMs + 0.1f * (float)interval : (float)interval;
+        lastFrame = time;
+        g_status.active = 1;
+        g_status.encodes++;
+        g_status.rw = rw; g_status.rh = rh;
+        g_status.uw = g_status.uwA = uw; g_status.uh = g_status.uhA = uh;
+        g_status.sharpness = 0;
+        snprintf(g_status.reason, sizeof g_status.reason, "%s", reason ? reason : "");
+        snprintf(g_status.model, sizeof g_status.model, "metalfx");
+        snprintf(g_status.preset, sizeof g_status.preset, "%s", preset_for(rw, uw));
+        snprintf(g_status.variant, sizeof g_status.variant, "%s", variant ? variant : "");
     }
     fsr4_panel_publish();
 }
@@ -1464,6 +1491,7 @@ int fsr4_encode_live_frame_with_fence_v2(const Fsr4LiveFrameV2 *v2, void *fence)
         return !after.active && after.reason[0] && after.encodes != before.encodes ? 0 : -1;
     };
     const char *version = fsr4_live_model_version();
+    if (!strcmp(version, "metalfx")) return fail_reason("MetalFX is selected in the panel");
     if (!strcmp(version, "netal")) {
         invalidate_legacy_input(f);
         if (fsr411_invalidate_owner) fsr411_invalidate_owner(f->device, f->owner);

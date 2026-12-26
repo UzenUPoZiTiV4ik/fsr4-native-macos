@@ -40,6 +40,7 @@ static std::string receipt_fixture(const std::string &base, const char *schema =
 }
 
 int main() { @autoreleasepool { try {
+    setenv("FSR4_PANEL_LANG", "en", 1);
     char temporary[] = "/tmp/fsr4-panel-settings-XXXXXX";
     require(mkdtemp(temporary), "cannot create temporary root");
     g_root = temporary;
@@ -51,25 +52,24 @@ int main() { @autoreleasepool { try {
     for (const char *key : {"FSR4_PROFILE", "FSR4_NEW_LOOK", "FSR4_LOSSY_GRID", "FSR4_LOSSY_GRID_DIV",
                             "FSR4_LOSSY_FILTER_WIDTH", "FSR4_LOSSY_FRAME_SKIP",
                             "FSR4_LOSSY_FAST_HISTORY", "FSR4_LOSSY_SKIP_RULES"}) unsetenv(key);
-    g_has402 = g_has_lossy2 = false;
+    g_has_lossy2 = false;
     g_has_lite_lossy = has_lite_lossy();
     require(!g_has_lite_lossy, "missing weights offered legacy Lite Lossy");
     check_grid(false, 0, 0, 0);
     require(read_new_look(), "missing settings did not enable new-look");
-    require(stop_for_profile(4) == -1 && stop_for_profile(7) == -1 && stop_for_profile(8) == -1,
-            "full-grid Lossy stops offered without weights");
+    require(!offers_profile(4) && !offers_profile(7) && !offers_profile(8), "full-grid Lossy modes offered without weights");
 
-    // Without weights, only opting into Beta (saved or pinned) unlocks both Lossy stops.
+    // Without weights, only opting into Beta (saved or pinned) unlocks both Lossy modes.
     for (bool savedGrid : {false, true}) {
         const bool savedLook = !savedGrid;
         require(write_settings(.5f, true, 7, false, .5f, savedLook, savedGrid), "cannot save Lossy preferences");
-        require((stop_for_profile(4) >= 0) == savedGrid && (stop_for_profile(7) >= 0) == savedGrid,
-                "saved Beta preference did not control Lossy stops");
+        require(offers_profile(4) == savedGrid && offers_profile(7) == savedGrid,
+                "saved Beta preference did not control Lossy modes");
         require(read_new_look() == savedLook, "saved new-look preference ignored");
         setenv("FSR4_LOSSY_GRID", savedGrid ? "0" : "1", 1);
         setenv("FSR4_NEW_LOOK", savedLook ? "0" : "1", 1);
-        require((stop_for_profile(4) >= 0) == !savedGrid && (stop_for_profile(7) >= 0) == !savedGrid
-                && stop_for_profile(8) == -1, "grid pin did not control Lossy stops");
+        require(offers_profile(4) == !savedGrid && offers_profile(7) == !savedGrid
+                && !offers_profile(8), "grid pin did not control Lossy modes");
         require(read_new_look() == !savedLook, "new-look pin ignored");
         require(write_settings(.6f, true, 7, false, .5f), "cannot save sharpness while pinned");
         auto saved = read_kv(dist_path("panel.conf"));
@@ -79,7 +79,6 @@ int main() { @autoreleasepool { try {
         unsetenv("FSR4_NEW_LOOK");
     }
     require(unlink(dist_path("panel.conf").c_str()) == 0, "cannot restore settings defaults");
-    require(mode_profile(-1) == 5, "documented unselected fallback changed");
     fixture(base + "/initializers-lite-lossy.bin", "weights");
     require(!has_lite_lossy(), "initializer without receipt offered Lite Lossy");
     unlink((base + "/initializers-lite-lossy.bin").c_str());
@@ -103,30 +102,31 @@ int main() { @autoreleasepool { try {
     require(!has_lite_lossy(), "production pin accepted self-consistent replacement weights");
     g_has_lite_lossy = has_lite_lossy(fixturePin.c_str());
     require(g_has_lite_lossy, "both required inputs did not enable Lite Lossy");
-    require(mode_profile(stop_for_profile(7)) == 7, "Lite Lossy stop ID mismatch");
-    require(stop_for_profile(8) == -1, "tiled is still offered in the panel");
+    require(offers_profile(7), "Lite Lossy is not offered with its weights");
     {
         int modes[8]; const int count = panel_modes(modes);
-        require(count == 3 && modes[0] == 2 && modes[1] == 5 && modes[2] == 7,
-                "quality/performance stops have the wrong order");
-        require(stop_for_profile(6) == stop_for_profile(5), "pixelization fix must reuse the Lite stop");
-        for (int optional = 0; optional < 4; ++optional) {
-            g_has402 = (optional & 1) != 0; g_has_lossy2 = (optional & 2) != 0;
+        require(count == 5 && modes[0] == 2 && modes[1] == 5 && modes[2] == 7 && modes[3] == kMetalFXV4 && modes[4] == kMetalFXBBR,
+                "the mode list has the wrong order");
+        require(offers_profile(6), "the pixelization fix must stay part of Lite");
+        for (bool hasLossy : {false, true}) {
+            g_has_lossy2 = hasLossy;
             const int available = panel_modes(modes);
-            require((stop_for_profile(4) >= 0) == g_has_lossy2, "full-grid Lossy stop did not follow its weights");
-            require(modes[0] == 2 && modes[available - 1] == 7, "slider endpoints changed");
+            require(offers_profile(4) == hasLossy, "full-grid Lossy did not follow its weights");
             for (int i = 0; i < available; ++i) {
-                require(modes[i] != 8, "tiled is selectable");
-                require(mode_profile(i) == modes[i] && stop_for_profile(modes[i]) == i, "stop/ID round trip failed");
+                require(modes[i] != 3 && modes[i] != 8, "FSR 4.0.2 or tiled is selectable");
+                require(profile_from_name(profile_label(modes[i]), 99) == modes[i], "mode does not survive panel.conf");
+                require(strcmp(mode_title(modes[i], true), mode_title(0)), "a listed mode has no title");
             }
         }
-        g_has402 = g_has_lossy2 = false;
-        require(profile_after_change(8, stop_for_profile(5), false, true) == 8, "sharpness edit silently replaced tiled");
-        require(profile_after_change(7, -1, true, false) == 7, "invalid stop replaced the saved mode");
-        require(profile_after_change(8, stop_for_profile(5), true, false) == 5, "explicit mode switch failed");
-        require(profile_after_change(2, stop_for_profile(5), true, true) == 6, "Lite switch lost the pixelization fix");
-        require(profile_after_change(6, stop_for_profile(2), true, true) == 2, "fix forced the wrong model");
-        require(profile_after_change(6, -1, false, false) == 5, "disabling the fix did not return to Lite");
+        g_has_lossy2 = false;
+        require(profile_after_change(8, 5, false, true) == 8, "sharpness edit silently replaced tiled");
+        require(profile_after_change(3, 5, false, true) == 3, "sharpness edit silently replaced FSR 4.0.2");
+        require(profile_after_change(7, 3, true, false) == 7, "a mode outside the list replaced the saved one");
+        require(profile_after_change(8, 5, true, false) == 5, "explicit mode switch failed");
+        require(profile_after_change(2, 5, true, true) == 6, "Lite switch lost the pixelization fix");
+        require(profile_after_change(6, 2, true, true) == 2, "fix forced the wrong model");
+        require(profile_after_change(6, kMetalFXBBR, true, true) == kMetalFXBBR, "fix forced the wrong upscaler");
+        require(profile_after_change(6, 5, false, false) == 5, "disabling the fix did not return to Lite");
         require([kModeExplanation containsString:@"Render and output resolution stay unchanged"], "resolution disclaimer missing");
         require([kModeExplanation containsString:@"stutters or pauses"] && [kModeExplanation containsString:@"Try different modes"],
                 "switching guidance missing");
@@ -157,7 +157,7 @@ int main() { @autoreleasepool { try {
         float sharp, strength; bool rcas, fix; int profile;
         read_settings(sharp, rcas, profile, fix, strength);
         require(profile == id && fabs(sharp - .6f) < 1e-4 && !rcas && !fix, "unavailable saved mode was discarded");
-        require(stop_for_profile(profile) == -1, "unavailable legacy mode remains selectable");
+        require(!offers_profile(profile), "unavailable legacy mode remains selectable");
         fixture(base + "/initializers-lite-lossy.bin", "weights");
         g_has_lite_lossy = has_lite_lossy(fixturePin.c_str());
     }
