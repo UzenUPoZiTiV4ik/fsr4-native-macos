@@ -26,6 +26,56 @@ The model's internal output, dispatch sizes, `width`, `height`, `scale` and
 normalization still uses the logical output extent. The public output texture
 and its copied content region retain the requested logical dimensions.
 
+## Invalid colour and motion values
+
+Input colour is sanitized where each stage loads it. No pass, texture or
+read is added.
+
+| Stage | Guarded load |
+| --- | --- |
+| PRE | `LoadInputColor` |
+| POST and its derived variants | `ApplyMuLaw411` |
+| Auto exposure | `SpdLoadSourceImage` |
+| Reduced grid | `sanitizeColor` in `fsr41x_reduced_grid.metal` |
+
+Per channel, values in `[0, 65000]` pass bit for bit, finite values above
+65000 clamp to 65000, and negative, NaN and infinite values become 0.
+Metal's `max` and `clamp` are undefined for NaN and fast math may remove
+`isnan`, so the test is an unsigned compare of the IEEE bit pattern:
+`[+0, 65000]` is exactly `[0, 0x477DE800]`.
+
+POST also replaces NaN and infinite channels with 0 when it stores history.
+Every finite value is stored unchanged. The reduced-grid resolve has no such
+store guard.
+
+Motion was already guarded: PRE zeroes a non-finite velocity or one above
+1e6 and treats the pixel as disoccluded, and the reduced-grid reprojection
+does the same with a bit-level test. Exposure textures are not sanitized
+beyond the zero-means-one convention.
+
+FSR 4.1.2 uses the same auto-exposure kernels, so it gets that guard too. Its
+own PRE and POST are unchanged: invalid pixels there stay local and fade within
+a few frames.
+
+One invalid pixel used to spoil the measured exposure and with it the whole
+frame. Eight 640x360 to 1280x720 frames with invalid pixels in one of them, all
+models with auto exposure:
+
+| | Before | After |
+| --- | ---: | ---: |
+| Damaged output pixels in that frame | 921600 (all) | 428-603 |
+| Valid input | | byte-identical in all 144 frames |
+
+The guards cost 0.3-1.5% of upscaler GPU time on an M5 at 720p to 1080p
+(5-30 microseconds per frame, eight interleaved rounds on battery).
+
+`make test-invalid-color` checks this on the GPU. The guards come from
+[testamanesca](https://github.com/testamanesca)'s OmniScale
+[PR #4](https://github.com/mfxswitch/omniscale/pull/4).
+
+`tools/fsr411/input_sanitize.py` applies the HLSL guards to the generated
+include tree and fails the build on an unguarded `r_input_color` read.
+
 ## Content regions and temporal history
 
 The V1 `Fsr4LiveFrame` layout is preserved. V2 adds an explicit version and

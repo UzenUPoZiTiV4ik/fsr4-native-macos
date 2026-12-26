@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse, fcntl, hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fsr411.input_sanitize import REVISION as INPUT_SANITIZE_REVISION
 from fsr412.optimization import (
     REVISION, POST_TILE_SIDE, POST_WIDE_SIDE, input_color_cache, color_cache_source,
     direct_color_tile, pixelization_fix, ct2d_float_dot, post_color_tile, post_exposure, pre_quad_routing,
@@ -74,6 +75,8 @@ def support_bundle(root, builddir, colorspace, auto_exposure, source_only=False)
         try:
             manifest = json.loads(path.read_text())
             if manifest.get("colorspace") != colorspace or manifest.get("auto_exposure") != auto_exposure or manifest.get("auto_exposure_dispatches") != 2:
+                continue
+            if manifest.get("input_sanitize_revision") != INPUT_SANITIZE_REVISION:
                 continue
             suffix = ".metal" if source_only else ".metallib"
             libraries = [path.parent / manifest["kernels"][name]["library"] for name in names]

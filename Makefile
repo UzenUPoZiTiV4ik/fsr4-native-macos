@@ -112,6 +112,7 @@ test-fsr411-gpu:
 	$(MAKE) test-fsr411-cache-gpu
 	$(MAKE) test-fsr411-live
 	$(MAKE) test-fsr411-cli
+	$(MAKE) test-invalid-color
 
 build-fsr411-tests: build/tests/fsr411_native_test build/tests/fsr411_runtime_test build/tests/fsr411_lossy_cadence_test dist/crossover/fsr411_live_regions_test
 
@@ -222,6 +223,10 @@ test-fsr411-lossy:
 
 test-fsr411-cli: $(BINDIR)/fsr4mac
 	python3 tests/fsr411/runners/run_fsr411_cli.py
+
+.PHONY: test-invalid-color
+test-invalid-color: $(BINDIR)/fsr4mac
+	python3 tests/fsr411/runners/run_invalid_color.py
 
 test-fsr411-autoexposure:
 	python3 tests/fsr411/runners/run_fsr411_autoexposure.py

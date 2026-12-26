@@ -24,6 +24,7 @@ if str(TOOLS_ROOT) not in sys.path:
 
 from fsr402.compile_variant import build_shadow_tree, parse_signature, patch_spv, wgsize
 from fsr411.portability import apply_portability_fixes
+from fsr411.input_sanitize import REVISION as INPUT_SANITIZE_REVISION, sanitize_color_inputs
 from fsr411.fsr411_msl import buffer_integer_constants
 from fsr411.lossy import apply_hlsl_lossy
 from fsr411.lossy2 import apply_source as apply_lossy2_source, load as load_lossy2_weights
@@ -56,6 +57,9 @@ def portability_source(text: str, keep_unroll: bool = False) -> str:
     # The full ML2Code unroll exceeds the Metal driver's pipeline compiler
     # budget. Keeping loop order also gives a stable reference for A/B checks.
     text = apply_portability_fixes(text)
+    # Last source transform: the derived POST variants are generated from
+    # this output and match ApplyMuLaw411's call sites verbatim.
+    text = sanitize_color_inputs(text)
     text = text.replace('"../pre_rev_411/ffx_fsr4_gpu_colorspace_common.h"',
                         '"ffx_fsr4_gpu_colorspace_common.h"')
     return text if keep_unroll else re.sub(r"\[\s*unroll[^\]]*\]", "[loop]", text)
@@ -173,6 +177,7 @@ def input_hash(root: Path, options: dict, source_only=False) -> str:
     paths.append(root / "tools/fsr411/temporal_quality.py")
     paths.append(root / "tools/fsr411/pre_optimization.py")
     paths.append(root / "tools/fsr411/post_mpp.py")
+    paths.append(root / "tools/fsr411/input_sanitize.py")
     for directory in ("third_party/fsr411/shaders", "third_party/fsr411/ultraperformance", "third_party/fsr4/dx12",
                       "third_party/fsr4/include/gpu", "third_party/fsr4/api/internal/gpu"):
         paths.extend(p for p in (root / directory).rglob("*") if p.is_file())
@@ -351,6 +356,7 @@ def build(args) -> dict:
                   "scratch_bytes": imported["scratch_arena"]["size"],
                   "post_pixels_per_group": POST_PIXELS_PER_GROUP if args.optimize and args.external_post_cnb else 32,
                   "auto_exposure_dispatches": 2,
+                  "input_sanitize_revision": INPUT_SANITIZE_REVISION,
                   "separate_reuse_pre": bool(separate_reuse_pre),
                   "order": [s["name"] for s in stages if 0 <= s["index"] <= 26],
                   "kernels": kernels}
