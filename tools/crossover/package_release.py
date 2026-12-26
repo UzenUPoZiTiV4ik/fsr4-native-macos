@@ -34,8 +34,9 @@ EXCLUDE_PREFIXES = (
 
 
 def included(path: str) -> bool:
-    # Ship the two Markdown reports linked directly from the release README.
-    if path in ("docs/benchmarks/m5-pr-integration.md", "docs/benchmarks/lite-direct-color-m5.md"):
+    # Ship the Markdown reports linked directly from the release README.
+    if path in ("docs/benchmarks/m5-pr-integration.md", "docs/benchmarks/lite-direct-color-m5.md",
+                "docs/benchmarks/fsr402-fp16-vs-v5.3-m5.md"):
         return True
     # The installer builds this check into the panel.
     if path == "tools/installer/TemporalProbe.m":

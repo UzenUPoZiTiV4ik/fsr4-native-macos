@@ -1,0 +1,232 @@
+{
+  "date": "2026-12-26",
+  "device": "Apple M5",
+  "machine": "Mac17,4 (MacBook Air, fanless)",
+  "os": "Version 27.0.1 (Build 26A434)",
+  "power": "AC, charging",
+  "commit": "f7213ec",
+  "render": [
+    1280,
+    720
+  ],
+  "output": [
+    1920,
+    1080
+  ],
+  "rounds_per_run": 6,
+  "frames_per_round": 64,
+  "run_order": [
+    {
+      "backend": "fp16",
+      "date_utc": "2026-12-26T15:43:32Z",
+      "warmup_s": 25.1,
+      "thermal_states": [
+        0
+      ]
+    },
+    {
+      "backend": "mpp",
+      "date_utc": "2026-12-26T15:44:05Z",
+      "warmup_s": 25.1,
+      "thermal_states": [
+        0
+      ]
+    },
+    {
+      "backend": "mpp",
+      "date_utc": "2026-12-26T15:44:37Z",
+      "warmup_s": 25.0,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "backend": "fp16",
+      "date_utc": "2026-12-26T15:45:09Z",
+      "warmup_s": 25.1,
+      "thermal_states": [
+        1
+      ]
+    }
+  ],
+  "fixture": "deterministic 0x4128 LCG color/noise, stepped inverted depth, nonzero motion; identical resident inputs for all models",
+  "auto_exposure": true,
+  "rcas": false,
+  "reduced_grid": "shipped defaults, no skipped frames",
+  "models": {
+    "FSR 4.0.2 FP16": {
+      "median_round_mean_ms": 16.289,
+      "run_medians_ms": [
+        15.444,
+        17.735
+      ],
+      "round_range_ms": [
+        15.3953,
+        18.2575
+      ],
+      "round_means_ms": [
+        [
+          15.6625,
+          15.4035,
+          15.5967,
+          15.4497,
+          15.3953,
+          15.4378
+        ],
+        [
+          16.9155,
+          18.2575,
+          16.9979,
+          18.2113,
+          18.1282,
+          17.3423
+        ]
+      ]
+    },
+    "Full": {
+      "median_round_mean_ms": 3.928,
+      "run_medians_ms": [
+        3.884,
+        4.136
+      ],
+      "round_range_ms": [
+        3.7479,
+        4.4147
+      ],
+      "round_means_ms": [
+        [
+          3.9032,
+          3.94,
+          3.8656,
+          3.8599,
+          3.7479,
+          3.9155
+        ],
+        [
+          4.3308,
+          3.9633,
+          4.4147,
+          4.1775,
+          4.095,
+          3.8124
+        ]
+      ]
+    },
+    "Lite": {
+      "median_round_mean_ms": 2.502,
+      "run_medians_ms": [
+        2.407,
+        2.658
+      ],
+      "round_range_ms": [
+        2.336,
+        2.8759
+      ],
+      "round_means_ms": [
+        [
+          2.3373,
+          2.336,
+          2.4279,
+          2.3865,
+          2.4681,
+          2.5219
+        ],
+        [
+          2.7062,
+          2.7477,
+          2.61,
+          2.5518,
+          2.8759,
+          2.4816
+        ]
+      ]
+    },
+    "Lite RG": {
+      "median_round_mean_ms": 2.318,
+      "run_medians_ms": [
+        2.24,
+        2.384
+      ],
+      "round_range_ms": [
+        1.9592,
+        2.4885
+      ],
+      "round_means_ms": [
+        [
+          2.2156,
+          2.1726,
+          2.2645,
+          2.3167,
+          1.9592,
+          2.3987
+        ],
+        [
+          2.4885,
+          2.2901,
+          2.4346,
+          2.3674,
+          2.4003,
+          2.3185
+        ]
+      ]
+    },
+    "Full RG": {
+      "median_round_mean_ms": 2.758,
+      "run_medians_ms": [
+        2.715,
+        2.815
+      ],
+      "round_range_ms": [
+        2.5471,
+        3.2626
+      ],
+      "round_means_ms": [
+        [
+          2.81,
+          2.9686,
+          2.6432,
+          2.6238,
+          2.7858,
+          2.5471
+        ],
+        [
+          3.2626,
+          2.7297,
+          2.591,
+          2.7109,
+          2.9002,
+          3.0951
+        ]
+      ]
+    },
+    "FSR 4.0.2 INT8": {
+      "median_round_mean_ms": 6.385,
+      "run_medians_ms": [
+        6.347,
+        6.575
+      ],
+      "round_range_ms": [
+        6.0429,
+        7.45
+      ],
+      "round_means_ms": [
+        [
+          6.3392,
+          6.354,
+          6.3186,
+          6.3873,
+          6.4124,
+          6.0429
+        ],
+        [
+          7.45,
+          6.2497,
+          6.4182,
+          6.7492,
+          6.3817,
+          6.7313
+        ]
+      ]
+    }
+  }
+}

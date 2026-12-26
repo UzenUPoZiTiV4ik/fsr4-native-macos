@@ -66,10 +66,10 @@ struct Mode {
 }
 
 int main(int argc, char **argv) { @autoreleasepool { try {
-    require(argc >= 2, "usage: fsr_modes_thermal ROOT --size RW RH UW UH [--simd --rounds N --frames-per-round N --warmup-seconds N --legacy --reverse --report FILE]");
+    require(argc >= 2, "usage: fsr_modes_thermal ROOT --size RW RH UW UH [--simd --rounds N --frames-per-round N --warmup-seconds N --legacy --reverse --only NAME,NAME --report FILE]");
     const std::string root = argv[1]; std::string report = root + "/build/fsr-modes-thermal.json";
     unsigned rw = 1280, rh = 720, uw = 1920, uh = 1080, rounds = 6, frames = 64;
-    double warmupSeconds = 120; bool legacy = false, reverse = false, allowCompile = true, useSimd = false;
+    double warmupSeconds = 120; bool legacy = false, reverse = false, allowCompile = true, useSimd = false; std::string only;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--size" && i + 4 < argc) { rw=std::stoul(argv[++i]); rh=std::stoul(argv[++i]); uw=std::stoul(argv[++i]); uh=std::stoul(argv[++i]); }
@@ -77,6 +77,7 @@ int main(int argc, char **argv) { @autoreleasepool { try {
         else if (a == "--frames-per-round" && i + 1 < argc) frames=std::stoul(argv[++i]);
         else if (a == "--warmup-seconds" && i + 1 < argc) warmupSeconds=std::stod(argv[++i]);
         else if (a == "--report" && i + 1 < argc) report=argv[++i];
+        else if (a == "--only" && i + 1 < argc) only=argv[++i];
         else if (a == "--legacy") legacy=true;
         else if (a == "--reverse") reverse=true;
         else if (a == "--no-compile") allowCompile=false;
@@ -124,6 +125,15 @@ int main(int argc, char **argv) { @autoreleasepool { try {
     add("lossy2-temporal1", "Lossy + Temporal quality 1 (CLI only)", fsr411::Profile::Lossy2, false, 1);
     add("lossy2-temporal2", "Lossy + Temporal quality 2 (CLI only)", fsr411::Profile::Lossy2, false, 2);
     if (legacy) add("fsr4-legacy", "FSR 4.0.2 (optional legacy model)", fsr411::Profile::Exact, false).legacy=true;
+    if (!only.empty()) {
+        // Shipped Reduced Grid defaults without skipped frames. The full series predates these modes.
+        add("lite-rg", "FSR 4.1.2 Lite RG", fsr411::Profile::Int8LiteLossy, true).options.reducedGrid.enabled=true;
+        add("full-rg", "FSR 4.1.1 Full RG", fsr411::Profile::Lossy2, false).options.reducedGrid.enabled=true;
+        const std::string names = "," + only + ",";
+        modes.erase(std::remove_if(modes.begin(),modes.end(),[&](const auto &m) {
+            return names.find("," + m->name + ",") == std::string::npos; }),modes.end());
+        require(!modes.empty(),"--only matches no models");
+    }
     if (reverse) std::reverse(modes.begin(),modes.end());
     auto encode = [&](Mode &m, unsigned index, bool reset) -> double { @autoreleasepool {
         const auto f = frame(in,m.output,rw,rh,uw,uh,index,reset);
